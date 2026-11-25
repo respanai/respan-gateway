@@ -70,8 +70,9 @@ pub use usage::{Totals, Usage};
 #[non_exhaustive]
 pub struct GenerationOptions {
     /// The processing tier asked for, as OpenAI names it.
-    // WARN: Anthropic, Gemini and Converse have tiers under fields of their
-    // own (Anthropic's names differ too); they drop it.
+    // WARN: Gemini says `default`, `flex` and `priority` alone; Anthropic and
+    // Converse have tiers under fields of their own (Anthropic's names differ
+    // too), and drop it.
     pub service_tier: Option<String>,
     /// Maximum generated tokens.
     pub max_output_tokens: Option<u64>,

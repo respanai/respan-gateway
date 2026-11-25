@@ -266,6 +266,38 @@ fn an_allowed_tool_set_narrows_the_tools_where_a_format_can() {
 }
 
 #[test]
+fn a_service_tier_reaches_gemini_by_its_own_name() {
+    let chat = |tier: &str| {
+        OpenAiChat
+            .decode_json(
+                &json!({ "messages": [{ "role": "user", "content": "x" }], "service_tier": tier }),
+            )
+            .expect("read")
+    };
+    let tier = |tier: &str| {
+        GeminiGenerate
+            .encode_request(&chat(tier))
+            .expect("gemini")
+            .get("serviceTier")
+            .cloned()
+    };
+    assert_eq!(tier("flex"), Some(json!("flex")));
+    assert_eq!(tier("default"), Some(json!("standard")));
+    assert_eq!(tier("auto"), None);
+    let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }], "serviceTier": "standard" });
+    let input = GeminiGenerate.decode_json(&v).expect("read");
+    assert!(input.native.is_empty());
+    assert_eq!(
+        GeminiGenerate.encode_request(&input).expect("gemini")["serviceTier"],
+        "standard"
+    );
+    assert_eq!(
+        OpenAiChat.encode_request(&input).expect("chat")["service_tier"],
+        "default"
+    );
+}
+
+#[test]
 fn whether_claude_shows_its_thinking_is_the_kinds() {
     let v = json!({ "model": "claude-opus-5-5", "max_tokens": 64,
         "thinking": { "type": "adaptive", "display": "omitted" },
