@@ -250,9 +250,18 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         return Ok(());
     }
     let choice = match &chat.options.tool_choice {
-        None | Some(ToolChoice::Auto) => None,
+        // WARN: Converse cannot narrow the tools; any is allowed.
+        None
+        | Some(
+            ToolChoice::Auto
+            | ToolChoice::Allowed {
+                required: false, ..
+            },
+        ) => None,
         Some(ToolChoice::None) => return Ok(()),
-        Some(ToolChoice::Required) => Some(json!({ "any": {} })),
+        Some(ToolChoice::Required | ToolChoice::Allowed { required: true, .. }) => {
+            Some(json!({ "any": {} }))
+        }
         Some(ToolChoice::Tool(name)) => Some(json!({ "tool": { "name": name } })),
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };

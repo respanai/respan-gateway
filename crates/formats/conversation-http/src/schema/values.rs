@@ -518,6 +518,30 @@ pub(crate) fn write_search<C: Schema>(tool: &ProviderTool) -> Result<Map<String,
     Ok(C::fields(native).clone())
 }
 
+/// The tools `allowed` names, each by `name`, and whether it says a call is
+/// `required` (else `auto`); `None` if it says more.
+pub(crate) fn allowed_choice(
+    allowed: &Value,
+    name: fn(&Value) -> Option<&str>,
+) -> Option<ToolChoice> {
+    if !only(allowed, &["mode", "tools"]) {
+        return None;
+    }
+    let required = match allowed["mode"].as_str()? {
+        "auto" => false,
+        "required" => true,
+        _ => return None,
+    };
+    let names = allowed["tools"]
+        .as_array()?
+        .iter()
+        .map(|t| name(t).map(Into::into));
+    Some(ToolChoice::Allowed {
+        names: names.collect::<Option<_>>()?,
+        required,
+    })
+}
+
 /// The end user an OpenAI request names, by `user` or else by the newer
 /// `safety_identifier`, out of the request's `native`.
 pub(crate) fn read_user<C: Schema>(v: &Value, input: &mut Input) {

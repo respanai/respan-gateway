@@ -7,10 +7,10 @@
 use crate::Schema;
 use crate::fields::media_url;
 use crate::schema::{
-    FAILED_RESULT_PREFIX, Names, Own, base64_field, data_media, decode_tools, each_tool,
-    edit_native, effort_for, effort_name, encode_content, encode_message, merge_missing, only,
-    read_search, remainder, required_str, rest_of, set, source_url, take_strict, unless_file_id,
-    unreadable_media, untranslatable, write_search,
+    FAILED_RESULT_PREFIX, Names, Own, allowed_choice, base64_field, data_media, decode_tools,
+    each_tool, edit_native, effort_for, effort_name, encode_content, encode_message, merge_missing,
+    only, read_search, remainder, required_str, rest_of, set, source_url, take_strict,
+    unless_file_id, unreadable_media, untranslatable, write_search,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use respan_gateway_conversation::{
@@ -21,6 +21,12 @@ use respan_gateway_core::Fault;
 use serde_json::{Map, Value, json};
 
 use crate::openai::{OpenAiChat, sign, take_signature};
+
+/// The name of a function an `allowed_tools` choice lists.
+fn allowed_function(t: &Value) -> Option<&str> {
+    let named = t["type"] == "function" && only(t, &["type", "function"]);
+    (named && only(&t["function"], &["name"])).then(|| t["function"]["name"].as_str())?
+}
 
 /// OpenAI's function tools, choice, `parallel_tool_calls` and
 /// `web_search_options`, as the kind's.
@@ -74,6 +80,10 @@ fn openai_choice(choice: &Value) -> Option<ToolChoice> {
             }
             ToolChoice::Tool(choice["function"]["name"].as_str()?.into())
         }
+        choice if choice["type"] == "allowed_tools" && only(choice, &["type", "allowed_tools"]) => {
+            let allowed = &choice["allowed_tools"];
+            allowed_choice(allowed, allowed_function)?
+        }
         _ => return None,
     })
 }
@@ -111,6 +121,16 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
         Some(ToolChoice::Required) => Some("required".into()),
         Some(ToolChoice::Tool(name)) => {
             Some(json!({ "type": "function", "function": { "name": name } }))
+        }
+        Some(ToolChoice::Allowed { names, required }) => {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({ "type": "function", "function": { "name": n } }))
+                .collect();
+            let mode = if *required { "required" } else { "auto" };
+            Some(
+                json!({ "type": "allowed_tools", "allowed_tools": { "mode": mode, "tools": tools } }),
+            )
         }
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };

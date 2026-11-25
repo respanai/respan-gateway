@@ -551,6 +551,10 @@ fn choice_of(config: &Value) -> Option<ToolChoice> {
         ("NONE", []) => Some(ToolChoice::None),
         ("ANY", []) => Some(ToolChoice::Required),
         ("ANY", [name]) => Some(ToolChoice::Tool((*name).into())),
+        ("ANY", names) => Some(ToolChoice::Allowed {
+            names: names.iter().map(|n| (*n).into()).collect(),
+            required: true,
+        }),
         _ => None,
     }
 }
@@ -629,6 +633,12 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         Some(ToolChoice::Tool(name)) => {
             Some(json!({ "mode": "ANY", "allowedFunctionNames": [name] }))
         }
+        Some(ToolChoice::Allowed {
+            names,
+            required: true,
+        }) => Some(json!({ "mode": "ANY", "allowedFunctionNames": names })),
+        // WARN: Gemini narrows the tools only when a call is required.
+        Some(ToolChoice::Allowed { .. }) => Some(json!({ "mode": "AUTO" })),
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
     let mut config = native("toolConfig").unwrap_or_else(|| json!({}));

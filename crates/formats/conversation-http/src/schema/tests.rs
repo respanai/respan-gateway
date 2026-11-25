@@ -233,6 +233,39 @@ fn a_newer_claude_is_sent_no_sampling_it_refuses_by_another_formats_client() {
 }
 
 #[test]
+fn an_allowed_tool_set_narrows_the_tools_where_a_format_can() {
+    let function = |n: &str| json!({ "type": "function", "function": { "name": n } });
+    let v = json!({ "messages": [{ "role": "user", "content": "x" }],
+        "tools": [function("a"), function("b"), function("c")],
+        "tool_choice": { "type": "allowed_tools", "allowed_tools": {
+            "mode": "required", "tools": [function("a"), function("b")] } } });
+    let input = OpenAiChat.decode_json(&v).expect("read");
+    assert!(input.native.is_empty());
+    assert_eq!(
+        OpenAiChat.encode_request(&input).expect("chat")["tool_choice"],
+        v["tool_choice"]
+    );
+    let responses = OpenAiResponses.encode_request(&input).expect("responses");
+    assert_eq!(
+        responses["tool_choice"],
+        json!({ "type": "allowed_tools", "mode": "required", "tools": [
+            { "type": "function", "name": "a" }, { "type": "function", "name": "b" }] })
+    );
+    let gemini = GeminiGenerate.encode_request(&input).expect("gemini");
+    assert_eq!(
+        gemini["toolConfig"]["functionCallingConfig"],
+        json!({ "mode": "ANY", "allowedFunctionNames": ["a", "b"] })
+    );
+    let anthropic = AnthropicMessages.encode_request(&input).expect("anthropic");
+    assert_eq!(anthropic["tool_choice"], json!({ "type": "any" }));
+    let back = GeminiGenerate.decode_json(&gemini.into()).expect("read");
+    assert_eq!(
+        OpenAiChat.encode_request(&back).expect("chat")["tool_choice"],
+        v["tool_choice"]
+    );
+}
+
+#[test]
 fn whether_claude_shows_its_thinking_is_the_kinds() {
     let v = json!({ "model": "claude-opus-5-5", "max_tokens": 64,
         "thinking": { "type": "adaptive", "display": "omitted" },

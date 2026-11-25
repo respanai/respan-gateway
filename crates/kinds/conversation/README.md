@@ -43,7 +43,8 @@ history. Assembly checks block consistency; the reader checks stream completion.
 `Output::is_content` selects starts, block events and finishes; usage and opaque
 events are excluded. Policies may instead select specific variants.
 
-Tools are typed too: a request's `Tool`s and `ToolChoice`, an assistant's
+Tools are typed too: a request's `Tool`s and `ToolChoice` (auto, none,
+required, one tool, or a set the model may call alone, `Allowed`), an assistant's
 `Content::ToolCall` and its `Content::ToolResult`, and a response's
 `Block::ToolCall`, whose arguments stream as `Delta::Arguments` of JSON text.
 A call the gateway ran itself, as its tool loop does, is a

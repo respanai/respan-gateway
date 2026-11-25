@@ -112,6 +112,10 @@ pub(crate) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         Some(ToolChoice::None) => Some(json!({ "type": "none" })),
         Some(ToolChoice::Required) => Some(json!({ "type": "any" })),
         Some(ToolChoice::Tool(name)) => Some(json!({ "type": "tool", "name": name })),
+        // WARN: Anthropic cannot narrow the tools; any is allowed.
+        Some(ToolChoice::Allowed { required, .. }) => {
+            Some(json!({ "type": if *required { "any" } else { "auto" } }))
+        }
         None => one_at_a_time.then(|| json!({ "type": "auto" })),
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };

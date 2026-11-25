@@ -468,6 +468,16 @@ pub enum ToolChoice {
     Required,
     /// The tool of this name.
     Tool(String),
+    /// A tool of these names alone, if the model calls one, or, `required`,
+    /// one of them.
+    // WARN: Anthropic and Converse cannot narrow the tools, and Gemini only
+    // when a call is required: they write `Auto` or `Required`.
+    Allowed {
+        /// The tools it may call.
+        names: Vec<String>,
+        /// Whether it must call one.
+        required: bool,
+    },
 }
 
 impl From<&str> for Content {

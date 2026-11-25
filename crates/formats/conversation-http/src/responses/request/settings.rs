@@ -5,8 +5,8 @@ use super::{read::read_media, write::write_media};
 use crate::Schema;
 use crate::responses::OpenAiResponses;
 use crate::schema::{
-    Own, decode_tools, each_tool, edit_native, effort_for, effort_name, only, parse_effort,
-    read_search, rest_of, set, take_strict, untranslatable, write_search,
+    Own, allowed_choice, decode_tools, each_tool, edit_native, effort_for, effort_name, only,
+    parse_effort, read_search, rest_of, set, take_strict, untranslatable, write_search,
 };
 use respan_gateway_conversation::{
     Content, Effort, Input, ProviderTool, Reasoning, ResponseFormat, Tool, ToolChoice,
@@ -58,6 +58,12 @@ fn web_search(tool: &Value) -> Option<ProviderTool> {
         .then(|| read_search::<OpenAiResponses>(rest_of(tool, &[])))
 }
 
+/// The name of a function an `allowed_tools` choice lists.
+fn allowed_function(t: &Value) -> Option<&str> {
+    let named = t["type"] == "function" && only(t, &["type", "name"]);
+    named.then(|| t["name"].as_str())?
+}
+
 fn read_choice(choice: &Value) -> Option<ToolChoice> {
     Some(match choice {
         Value::String(choice) => match choice.as_str() {
@@ -68,6 +74,10 @@ fn read_choice(choice: &Value) -> Option<ToolChoice> {
         },
         choice if choice["type"] == "function" && only(choice, &["type", "name"]) => {
             ToolChoice::Tool(choice["name"].as_str()?.into())
+        }
+        choice if choice["type"] == "allowed_tools" => {
+            let fields = rest_of(choice, &["type"]).into();
+            allowed_choice(&fields, allowed_function)?
         }
         _ => return None,
     })
@@ -105,6 +115,14 @@ pub(in crate::responses) fn write_tools(
         Some(ToolChoice::None) => Some("none".into()),
         Some(ToolChoice::Required) => Some("required".into()),
         Some(ToolChoice::Tool(name)) => Some(json!({ "type": "function", "name": name })),
+        Some(ToolChoice::Allowed { names, required }) => {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({ "type": "function", "name": n }))
+                .collect();
+            let mode = if *required { "required" } else { "auto" };
+            Some(json!({ "type": "allowed_tools", "mode": mode, "tools": tools }))
+        }
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
     set(v, "tool_choice", choice);
