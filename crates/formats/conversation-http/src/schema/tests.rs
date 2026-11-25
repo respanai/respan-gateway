@@ -169,6 +169,39 @@ fn a_searchs_bounds_and_hints_go_only_to_its_own_format() {
 }
 
 #[test]
+fn a_searchs_domains_and_place_reach_each_format_that_has_them() {
+    let place = json!({ "type": "approximate", "city": "Paris", "country": "FR", "timezone": "Europe/Paris" });
+    let search = json!({ "type": "web_search_20250305", "name": "web_search",
+        "allowed_domains": ["example.com"], "user_location": place, "max_uses": 2 });
+    let v = json!({ "messages": [{ "role": "user", "content": "hi" }], "tools": [search] });
+    let input = AnthropicMessages.decode_json(&v).expect("read");
+    assert_eq!(
+        AnthropicMessages.encode_request(&input).expect("anthropic")["tools"],
+        json!([search])
+    );
+    let responses = OpenAiResponses.encode_request(&input).expect("responses");
+    assert_eq!(
+        responses["tools"],
+        json!([{ "type": "web_search", "filters": { "allowed_domains": ["example.com"] }, "user_location": place }])
+    );
+    let chat = OpenAiChat.encode_request(&input).expect("chat");
+    assert_eq!(
+        chat["web_search_options"],
+        json!({ "user_location": { "type": "approximate", "approximate": {
+            "city": "Paris", "country": "FR", "timezone": "Europe/Paris" } } })
+    );
+    let back = OpenAiResponses
+        .decode_json(&responses.into())
+        .expect("read");
+    let anthropic = AnthropicMessages.encode_request(&back).expect("anthropic");
+    assert_eq!(
+        anthropic["tools"][0]["allowed_domains"],
+        json!(["example.com"])
+    );
+    assert_eq!(anthropic["tools"][0]["user_location"], place);
+}
+
+#[test]
 fn a_google_search_beside_another_google_tool_stays_geminis_own() {
     let v = json!({
         "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],

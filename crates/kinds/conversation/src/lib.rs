@@ -449,12 +449,37 @@ impl Tool {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ProviderTool {
-    /// A search of the web. What bounds it, such as its domains, is its
-    /// format's `native`, which only that format sends.
+    /// A search of the web, bounded by its domains and where the user is.
+    /// What else bounds it is its format's `native`, which only that format
+    /// sends.
     WebSearch {
+        /// The only domains searched, if any.
+        // WARN: Chat Completions and Gemini have none.
+        allowed_domains: Vec<String>,
+        /// Domains not searched.
+        // WARN: only Anthropic has them.
+        blocked_domains: Vec<String>,
+        /// Roughly where the user is, for local results.
+        // WARN: Gemini has none.
+        user_location: Option<Location>,
         /// Its fields the kind has no place for.
         native: Native,
     },
+}
+
+/// Roughly where someone is, each part as its vendors name it: a city, a
+/// region, an ISO 3166-1 country code and an IANA time zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Location {
+    /// The city.
+    pub city: Option<String>,
+    /// The region or state.
+    pub region: Option<String>,
+    /// The two-letter country code.
+    pub country: Option<String>,
+    /// The time zone.
+    pub timezone: Option<String>,
 }
 
 /// Whether, or which, tool the model must call.

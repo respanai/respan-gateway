@@ -6,10 +6,10 @@ use crate::fields::{self, base64_bytes, data_url};
 use respan_gateway_conversation::{
     Block, Content, Delta, Finish, Input, Message, Output, ProviderTool, Role, Tool, ToolChoice,
 };
-use respan_gateway_conversation::{Effort, GenerationOptions, MediaSource, Start, Usage};
+use respan_gateway_conversation::{Effort, GenerationOptions, Location, MediaSource, Start, Usage};
 use respan_gateway_core::{Fault, Native};
 use respan_gateway_http_faults as faults;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
@@ -500,17 +500,90 @@ pub(crate) fn each_tool(
     (v.is_null() || v.is_array()).then_some(out)
 }
 
-/// A web search of `C`, `fields` its native.
-pub(crate) fn read_search<C: Schema>(fields: Map<String, Value>) -> ProviderTool {
+/// A web search of `C`: what the kind says of it, and `fields` its native.
+pub(crate) fn search_of<C: Schema>(
+    allowed_domains: Vec<String>,
+    blocked_domains: Vec<String>,
+    user_location: Option<Location>,
+    fields: Map<String, Value>,
+) -> ProviderTool {
     ProviderTool::WebSearch {
+        allowed_domains,
+        blocked_domains,
+        user_location,
         native: C::native(fields),
+    }
+}
+
+/// The list of strings at `key` of `fields`, out of them; one of another
+/// shape stays there.
+pub(crate) fn take_strings(fields: &mut Map<String, Value>, key: &str) -> Vec<String> {
+    let strings = fields.get(key).and_then(Value::as_array).and_then(|a| {
+        a.iter()
+            .map(|s| s.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+    });
+    if strings.is_some() {
+        fields.shift_remove(key);
+    }
+    strings.unwrap_or_default()
+}
+
+/// The approximate `user_location` of `fields`, out of them, its parts at
+/// its top or, `nested`, under `approximate`; one that says more stays.
+pub(crate) fn take_location(fields: &mut Map<String, Value>, nested: bool) -> Option<Location> {
+    let place = fields.get("user_location")?;
+    let parts = if nested { &place["approximate"] } else { place };
+    let outer: &[&str] = if nested {
+        &["type", "approximate"]
+    } else {
+        &[]
+    };
+    let known = ["type", "city", "region", "country", "timezone"];
+    let plain = place["type"] == "approximate"
+        && (!nested || only(place, outer))
+        && only(parts, if nested { &known[1..] } else { &known })
+        && known[1..]
+            .iter()
+            .all(|k| parts.get(*k).is_none_or(Value::is_string));
+    if !plain {
+        return None;
+    }
+    let part = |k: &str| parts[k].as_str().map(str::to_owned);
+    let mut location = Location::default();
+    location.city = part("city");
+    location.region = part("region");
+    location.country = part("country");
+    location.timezone = part("timezone");
+    fields.shift_remove("user_location");
+    Some(location)
+}
+
+/// `location` as an approximate `user_location`, its parts at its top or,
+/// `nested`, under `approximate`.
+pub(crate) fn location_value(location: &Location, nested: bool) -> Value {
+    let mut parts = Map::new();
+    for (key, part) in [
+        ("city", &location.city),
+        ("region", &location.region),
+        ("country", &location.country),
+        ("timezone", &location.timezone),
+    ] {
+        set(&mut parts, key, part.clone().map(Into::into));
+    }
+    match nested {
+        true => json!({ "type": "approximate", "approximate": parts }),
+        false => {
+            parts.insert("type".into(), "approximate".into());
+            parts.into()
+        }
     }
 }
 
 /// The fields of a provider tool to write in `C`: a web search's own,
 /// its hints among them.
 pub(crate) fn write_search<C: Schema>(tool: &ProviderTool) -> Result<Map<String, Value>, Fault> {
-    let ProviderTool::WebSearch { native } = tool else {
+    let ProviderTool::WebSearch { native, .. } = tool else {
         return Err(untranslatable(
             "a provider tool this format has no form for",
         ));

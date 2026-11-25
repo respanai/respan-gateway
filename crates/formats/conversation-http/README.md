@@ -130,8 +130,9 @@ messages.
 What the kind has no form for stays native and is dropped in translation:
 `previous_response_id` and `conversation` (another provider cannot resolve
 them), `store: false`, `include`, `truncation`, the rest of `reasoning`
-(a summary but `auto`), `metadata`, built-in tools (web search, file search, computer use,
-code interpreter, MCP) and the items they make (but the gateway's own calls,
+(a summary but `auto`), `metadata`, built-in tools (file search, computer use,
+code interpreter, MCP; a web search is the kind's, with its allowed domains
+and the user's location, its other options its own) and the items they make (but the gateway's own calls,
 [below](#calls-the-gateway-ran)), refusals, and annotations. A
 relay in this format sends them back. A function tool's `strict` is the kind's,
 as Chat Completions and Anthropic say it too: a tool that does not say it

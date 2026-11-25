@@ -5,8 +5,9 @@
 
 use crate::schema::{
     EFFORT_BUDGETS, GATEWAY_SERVER, arguments_object, base64_field, decode_content, decode_tools,
-    each_tool, edit_native, effort_for, encode_content, merge_missing, only, read_search,
-    remainder, required_str, rest_of, set, take_native, take_strict, untranslatable, write_search,
+    each_tool, edit_native, effort_for, encode_content, location_value, merge_missing, only,
+    remainder, required_str, rest_of, search_of, set, take_location, take_native, take_strict,
+    take_strings, untranslatable, write_search,
 };
 use crate::schema::{Own, Schema};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -54,8 +55,16 @@ fn anthropic_tool(tool: &Value) -> Option<Tool> {
 /// Anthropic's web search tool, of any dated `type`.
 fn web_search(tool: &Value) -> Option<ProviderTool> {
     let dated = tool["type"].as_str()?.starts_with("web_search_");
-    let fields = rest_of(tool, &["name"]);
-    (dated && tool["name"] == "web_search").then(|| read_search::<AnthropicMessages>(fields))
+    if !dated || tool["name"] != "web_search" {
+        return None;
+    }
+    let mut fields = rest_of(tool, &["name"]);
+    let allowed = take_strings(&mut fields, "allowed_domains");
+    let blocked = take_strings(&mut fields, "blocked_domains");
+    let location = take_location(&mut fields, false);
+    Some(search_of::<AnthropicMessages>(
+        allowed, blocked, location, fields,
+    ))
 }
 
 /// Anthropic's `tool_choice`, and whether calls may be parallel if it says.
@@ -102,6 +111,19 @@ pub(crate) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         let mut search = Map::new();
         search.insert("type".into(), "web_search_20250305".into());
         search.insert("name".into(), "web_search".into());
+        if let ProviderTool::WebSearch {
+            allowed_domains,
+            blocked_domains,
+            user_location,
+            ..
+        } = provided
+        {
+            let domains = |d: &Vec<String>| (!d.is_empty()).then(|| d.clone().into());
+            set(&mut search, "allowed_domains", domains(allowed_domains));
+            set(&mut search, "blocked_domains", domains(blocked_domains));
+            let location = user_location.as_ref().map(|l| location_value(l, false));
+            set(&mut search, "user_location", location);
+        }
         search.extend(write_search::<AnthropicMessages>(provided)?);
         tools.push(search.into());
     }

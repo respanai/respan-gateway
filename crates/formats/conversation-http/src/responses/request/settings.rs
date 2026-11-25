@@ -5,8 +5,9 @@ use super::{read::read_media, write::write_media};
 use crate::Schema;
 use crate::responses::OpenAiResponses;
 use crate::schema::{
-    Own, allowed_choice, decode_tools, each_tool, edit_native, effort_for, effort_name, only,
-    parse_effort, read_search, rest_of, set, take_strict, untranslatable, write_search,
+    Own, allowed_choice, decode_tools, each_tool, edit_native, effort_for, effort_name,
+    location_value, only, parse_effort, rest_of, search_of, set, take_location, take_strict,
+    take_strings, untranslatable, write_search,
 };
 use respan_gateway_conversation::{
     Content, Effort, Input, ProviderTool, Reasoning, ResponseFormat, Tool, ToolChoice,
@@ -54,8 +55,24 @@ fn function_tool(tool: &Value) -> Option<Tool> {
 fn web_search(tool: &Value) -> Option<ProviderTool> {
     let kind = tool["type"].as_str()?;
     let search = kind == "web_search" || kind.starts_with("web_search_");
-    (search && kind != "web_search_call")
-        .then(|| read_search::<OpenAiResponses>(rest_of(tool, &[])))
+    if !search || kind == "web_search_call" {
+        return None;
+    }
+    let mut fields = rest_of(tool, &[]);
+    let mut allowed = Vec::new();
+    if let Some(Value::Object(filters)) = fields.get_mut("filters") {
+        allowed = take_strings(filters, "allowed_domains");
+        if filters.is_empty() {
+            fields.shift_remove("filters");
+        }
+    }
+    let location = take_location(&mut fields, false);
+    Some(search_of::<OpenAiResponses>(
+        allowed,
+        Vec::new(),
+        location,
+        fields,
+    ))
 }
 
 /// The name of a function an `allowed_tools` choice lists.
@@ -105,6 +122,22 @@ pub(in crate::responses) fn write_tools(
     let mut tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     for provided in &chat.provider_tools {
         let mut search = Map::from_iter([("type".into(), "web_search".into())]);
+        // WARN: a search's blocked domains have no field here; dropped.
+        if let ProviderTool::WebSearch {
+            allowed_domains,
+            user_location,
+            ..
+        } = provided
+        {
+            if !allowed_domains.is_empty() {
+                search.insert(
+                    "filters".into(),
+                    json!({ "allowed_domains": allowed_domains }),
+                );
+            }
+            let location = user_location.as_ref().map(|l| location_value(l, false));
+            set(&mut search, "user_location", location);
+        }
         search.extend(write_search::<OpenAiResponses>(provided)?);
         tools.push(search.into());
     }

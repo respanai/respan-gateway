@@ -8,9 +8,10 @@ use crate::Schema;
 use crate::fields::media_url;
 use crate::schema::{
     FAILED_RESULT_PREFIX, Names, Own, allowed_choice, base64_field, data_media, decode_tools,
-    each_tool, edit_native, effort_for, effort_name, encode_content, encode_message, merge_missing,
-    only, read_search, remainder, required_str, rest_of, set, source_url, take_strict,
-    unless_file_id, unreadable_media, untranslatable, write_search,
+    each_tool, edit_native, effort_for, effort_name, encode_content, encode_message,
+    location_value, merge_missing, only, remainder, required_str, rest_of, search_of, set,
+    source_url, take_location, take_strict, unless_file_id, unreadable_media, untranslatable,
+    write_search,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use respan_gateway_conversation::{
@@ -44,7 +45,9 @@ pub(crate) fn read_openai_tools(v: &Value, chat: &mut Input) {
     decode_tools::<OpenAiChat>(chat, tools, choice, parallel, keys);
     // Any object asks for a search, an empty one too.
     if let Some(Value::Object(options)) = v.get("web_search_options") {
-        let search = read_search::<OpenAiChat>(options.clone());
+        let mut options = options.clone();
+        let location = take_location(&mut options, true);
+        let search = search_of::<OpenAiChat>(Vec::new(), Vec::new(), location, options);
         chat.provider_tools.push(search);
         edit_native::<OpenAiChat, _>(&mut chat.native, |n| n.shift_remove("web_search_options"));
     }
@@ -108,11 +111,15 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
     let tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));
     // WARN: Chat has one search; the others are dropped.
-    if let Some(search @ ProviderTool::WebSearch { .. }) = chat.provider_tools.first() {
-        v.insert(
-            "web_search_options".into(),
-            write_search::<OpenAiChat>(search)?.into(),
-        );
+    // WARN: a search's domains have no field here; dropped.
+    if let Some(search @ ProviderTool::WebSearch { user_location, .. }) =
+        chat.provider_tools.first()
+    {
+        let mut options = Map::new();
+        let location = user_location.as_ref().map(|l| location_value(l, true));
+        set(&mut options, "user_location", location);
+        options.extend(write_search::<OpenAiChat>(search)?);
+        v.insert("web_search_options".into(), options.into());
     }
     let choice = match &chat.options.tool_choice {
         None => None,

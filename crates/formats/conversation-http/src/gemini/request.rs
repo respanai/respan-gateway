@@ -491,6 +491,9 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>)> {
     for tool in tools.as_array()? {
         if *tool == json!({ "googleSearch": {} }) {
             provided.push(ProviderTool::WebSearch {
+                allowed_domains: Vec::new(),
+                blocked_domains: Vec::new(),
+                user_location: None,
                 native: Native::default(),
             });
             continue;
