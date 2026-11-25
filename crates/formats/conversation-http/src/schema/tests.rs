@@ -331,6 +331,34 @@ fn a_service_tier_reaches_gemini_by_its_own_name() {
 }
 
 #[test]
+fn an_images_detail_reaches_each_format_that_reads_it_finely() {
+    let image = |detail: &str| {
+        json!({ "messages": [{ "role": "user", "content": [
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=", "detail": detail } }] }] })
+    };
+    let input = OpenAiChat.decode_json(&image("high")).expect("read");
+    assert_eq!(
+        OpenAiChat.encode_request(&input).expect("chat")["messages"],
+        image("high")["messages"]
+    );
+    let gemini = GeminiGenerate.encode_request(&input).expect("gemini");
+    assert_eq!(
+        gemini["contents"][0]["parts"][0]["mediaResolution"],
+        json!({ "level": "MEDIA_RESOLUTION_HIGH" })
+    );
+    let responses = OpenAiResponses.encode_request(&input).expect("responses");
+    assert_eq!(responses["input"][0]["content"][0]["detail"], "high");
+    let mut finest = gemini.clone();
+    finest["contents"][0]["parts"][0]["mediaResolution"] =
+        json!({ "level": "MEDIA_RESOLUTION_ULTRA_HIGH" });
+    let back = GeminiGenerate.decode_json(&finest.into()).expect("read");
+    assert_eq!(
+        OpenAiChat.encode_request(&back).expect("chat")["messages"][0]["content"][0]["image_url"]["detail"],
+        "high"
+    );
+}
+
+#[test]
 fn whether_claude_shows_its_thinking_is_the_kinds() {
     let v = json!({ "model": "claude-opus-5-5", "max_tokens": 64,
         "thinking": { "type": "adaptive", "display": "omitted" },

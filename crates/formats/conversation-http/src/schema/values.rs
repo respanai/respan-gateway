@@ -6,7 +6,9 @@ use crate::fields::{self, base64_bytes, data_url};
 use respan_gateway_conversation::{
     Block, Content, Delta, Finish, Input, Message, Output, ProviderTool, Role, Tool, ToolChoice,
 };
-use respan_gateway_conversation::{Effort, GenerationOptions, Location, MediaSource, Start, Usage};
+use respan_gateway_conversation::{
+    Detail, Effort, GenerationOptions, Location, MediaSource, Start, Usage,
+};
 use respan_gateway_core::{Fault, Native};
 use respan_gateway_http_faults as faults;
 use serde_json::{Map, Value, json};
@@ -613,6 +615,26 @@ pub(crate) fn allowed_choice(
         names: names.collect::<Option<_>>()?,
         required,
     })
+}
+
+/// An image detail as OpenAI names it, `low` or `high`; `auto`, its
+/// default, says nothing.
+pub(crate) fn openai_detail(name: &Value) -> Option<Detail> {
+    match name.as_str()? {
+        "low" => Some(Detail::Low),
+        "high" => Some(Detail::High),
+        _ => None,
+    }
+}
+
+/// OpenAI's name of `detail`: its highest, `high`, for `Max`, and none for
+/// `Medium`.
+pub(crate) fn openai_detail_name(detail: Detail) -> Option<&'static str> {
+    match detail {
+        Detail::Low => Some("low"),
+        Detail::High | Detail::Max => Some("high"),
+        _ => None,
+    }
 }
 
 /// The end user an OpenAI request names, by `user` or else by the newer

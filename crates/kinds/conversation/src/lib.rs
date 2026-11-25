@@ -62,7 +62,7 @@ mod dropped {
         IgnoredAny::deserialize(d).map(|_| Native::default())
     }
 }
-pub use media::{Media, MediaSource};
+pub use media::{Detail, Media, MediaSource};
 pub use usage::{Totals, Usage};
 
 /// Provider-neutral generation settings, independent of response framing.

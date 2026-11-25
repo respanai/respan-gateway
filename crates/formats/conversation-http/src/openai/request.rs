@@ -13,6 +13,7 @@ use crate::schema::{
     source_url, take_location, take_strict, unless_file_id, unreadable_media, untranslatable,
     write_search,
 };
+use crate::schema::{openai_detail, openai_detail_name};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use respan_gateway_conversation::{
     Content, Effort, Input, Media, MediaSource, Message, ProviderTool, ResponseFormat, Role, Tool,
@@ -341,13 +342,18 @@ fn is_format_name(format: &str) -> bool {
 /// A part the kind has a form for: an image, audio, or a file of data, `None`
 /// for one it has no form for. One whose media cannot be read is refused.
 pub(crate) fn decode_part(v: &Value) -> Result<Option<Content>, Fault> {
+    let mut detail = None;
     let (kind, mime, source, mut fields, name) = match v["type"].as_str() {
         Some("image_url") => {
             let image = &v["image_url"];
             let field = "`image_url.url`";
             let (mime, src) = source_url(required_str(&image["url"], field)?, "image/*", field)?;
             let mut fields = remainder(v, &["type", "image_url"]);
-            let nested = remainder(image, &["url"]);
+            let mut nested = remainder(image, &["url"]);
+            detail = nested.get("detail").and_then(openai_detail);
+            if detail.is_some() || nested.get("detail") == Some(&json!("auto")) {
+                nested.shift_remove("detail");
+            }
             if !nested.is_empty() {
                 fields.insert("image_url".into(), nested.into());
             }
@@ -397,6 +403,7 @@ pub(crate) fn decode_part(v: &Value) -> Result<Option<Content>, Fault> {
     };
     let mut media = Media::new(mime, source);
     media.name = name;
+    media.detail = detail;
     media.native = OpenAiChat::native(std::mem::take(&mut fields));
     Ok(Some(match kind {
         0 => Content::Image(media),
@@ -418,7 +425,13 @@ pub(crate) fn encode_part(c: &Content) -> Result<Value, Fault> {
     let native = OpenAiChat::fields(&media.native).clone();
     let url = || media_url(media);
     let mut v = match kind {
-        "image" => json!({"type":"image_url","image_url":{"url":url()}}),
+        "image" => {
+            let mut v = json!({"type":"image_url","image_url":{"url":url()}});
+            if let Some(detail) = media.detail.and_then(openai_detail_name) {
+                v["image_url"]["detail"] = detail.into();
+            }
+            v
+        }
         "document" => {
             if matches!(media.source, MediaSource::Url(_)) {
                 return Ok(Value::Null);

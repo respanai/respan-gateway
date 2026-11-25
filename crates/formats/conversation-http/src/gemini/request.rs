@@ -6,7 +6,9 @@
 
 use crate::Schema;
 use crate::gemini::GeminiGenerate;
+use crate::schema::only;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use respan_gateway_conversation::Detail;
 use respan_gateway_conversation::{
     Content, Effort, Input, Media, MediaSource, Message, ProviderTool, Reasoning, ResponseFormat,
     Role, Tool, ToolChoice,
@@ -219,6 +221,19 @@ fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
         fields.insert(which.into(), nested.into());
     }
     let mut media = Media::new(mime, source);
+    media.detail = fields
+        .get("mediaResolution")
+        .filter(|r| only(r, &["level"]))
+        .and_then(|r| match r["level"].as_str()? {
+            "MEDIA_RESOLUTION_LOW" => Some(Detail::Low),
+            "MEDIA_RESOLUTION_MEDIUM" => Some(Detail::Medium),
+            "MEDIA_RESOLUTION_HIGH" => Some(Detail::High),
+            "MEDIA_RESOLUTION_ULTRA_HIGH" => Some(Detail::Max),
+            _ => None,
+        });
+    if media.detail.is_some() {
+        fields.shift_remove("mediaResolution");
+    }
     media.native = GeminiGenerate::native(fields);
     Ok(match mime.split('/').next() {
         Some("image") => Some(Content::Image(media)),
@@ -444,6 +459,16 @@ fn write_media(media: &Media, in_result: bool) -> Value {
     let data = part.as_object_mut().and_then(|p| p.values_mut().next());
     if let (Some(name), Some(Value::Object(data)), true) = (&media.name, data, in_result) {
         data.insert("displayName".into(), name.as_str().into());
+    }
+    let level = media.detail.and_then(|d| match d {
+        Detail::Low => Some("MEDIA_RESOLUTION_LOW"),
+        Detail::Medium => Some("MEDIA_RESOLUTION_MEDIUM"),
+        Detail::High => Some("MEDIA_RESOLUTION_HIGH"),
+        Detail::Max => Some("MEDIA_RESOLUTION_ULTRA_HIGH"),
+        _ => None,
+    });
+    if let (Some(level), Some(part)) = (level, part.as_object_mut()) {
+        part.insert("mediaResolution".into(), json!({ "level": level }));
     }
     merge_fields(&mut part, &GeminiGenerate::fields(&media.native).clone());
     part

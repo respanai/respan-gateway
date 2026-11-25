@@ -4,6 +4,7 @@ use super::super::decode::SEALED;
 use super::{ITEM_ROLE, MESSAGE, ROLES};
 use crate::Schema;
 use crate::responses::OpenAiResponses;
+use crate::schema::openai_detail;
 use crate::schema::{
     GATEWAY_SERVER, Own, data_media, only, remainder, says, source_url, unless_file_id,
     unreadable_media,
@@ -58,9 +59,11 @@ pub(super) fn read_media(p: &Value) -> Result<Option<Content>, Fault> {
         _ => return Ok(None),
     };
     fields.retain(|_, v| !v.is_null());
+    let mut detail = None;
     let mut media = if p["type"] == "input_image" {
+        detail = fields.get("detail").and_then(openai_detail);
         // The default detail says nothing.
-        if fields.get("detail") == Some(&json!("auto")) {
+        if detail.is_some() || fields.get("detail") == Some(&json!("auto")) {
             fields.shift_remove("detail");
         }
         let Some(url) = p["image_url"].as_str() else {
@@ -88,6 +91,7 @@ pub(super) fn read_media(p: &Value) -> Result<Option<Content>, Fault> {
         media.name = p["filename"].as_str().map(str::to_owned);
         media
     };
+    media.detail = detail;
     media.native = OpenAiResponses::native(fields);
     Ok(Some(match p["type"] == "input_image" {
         true => Content::Image(media),

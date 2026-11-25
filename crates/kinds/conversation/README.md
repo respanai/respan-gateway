@@ -91,8 +91,9 @@ budgets the gateway gives a Claude's efforts (a plugin that wants another policy
 the one the provider takes, in a filter). A vendor's value the kind has no
 name for (such as a Responses summary of `detailed`) stays native to its format.
 `Content` includes text, reasoning, tool calls/results, images, audio, documents,
-and native values. A `Media` has a MIME type, URL or bytes, optional name, and
-optional native fields. Formats do not fetch URLs.
+and native values. A `Media` has a MIME type, URL or bytes, optional name, an
+optional `Detail` (how finely it is read: OpenAI's `detail`, Gemini's
+`mediaResolution`), and optional native fields. Formats do not fetch URLs.
 
 Transport preferences are the formats', not `Input`'s, such as whether a
 provider is asked to stream.
