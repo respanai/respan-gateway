@@ -497,7 +497,7 @@ on its international API, as a provider only. A provider's base URL is
   repeat the whole audio, is asked not to (`exclude_aggregated_audio`). `wav`
   (whose streamed header has no length) and `flac` are asked whole. The
   `extra_info` (the characters billed, the audio's length) is a native
-  `{"extra_info": {..}}`.
+  `{"extra_info": {..}}`. A whole answer without audio is a provider fault.
 - MiniMax answers an error as a success whose `base_resp.status_code` is not
   0: it is a 400 for a parameter or voice refused (2013, 1042, 2054), 401 for
   a key (1004, 2049), 402 for a balance (1008), 429 for a limit (1002, 1039),
