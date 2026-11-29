@@ -84,13 +84,16 @@ pub struct GenerationOptions {
     // only for a Claude.
     pub top_k: Option<u64>,
     /// A seed, for samples that repeat.
-    // WARN: Anthropic, Responses and Converse have none.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini takes
+    // only one of 32 bits.
     pub seed: Option<i64>,
     /// A penalty on each token already in the answer.
-    // WARN: Anthropic, Responses and Converse have none.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini's
+    // models refuse one.
     pub presence_penalty: Option<f64>,
     /// A penalty on each token by how often it is already in the answer.
-    // WARN: Anthropic, Responses and Converse have none.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini's
+    // models refuse one.
     pub frequency_penalty: Option<f64>,
     /// How hard the model thinks before it answers.
     pub reasoning: Option<Reasoning>,

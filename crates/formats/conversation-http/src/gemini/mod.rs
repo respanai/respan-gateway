@@ -25,7 +25,7 @@
 //! declarations, their `parameters` (or `parametersJsonSchema`) JSON Schema;
 //! `toolConfig` gives the tool choice;
 //! `generationConfig` the output limit, `temperature`, `topP`, `topK`, `seed`,
-//! the presence and frequency penalties, stop sequences, structured output (`responseMimeType` with a schema) and
+//! stop sequences, structured output (`responseMimeType` with a schema) and
 //! `thinkingConfig`: `thinkingLevel` is an effort, `thinkingBudget` a token
 //! budget (`0` is off), `includeThoughts` the summary. A `thinkingBudget`
 //! beside a `thinkingLevel`, or a dynamic one (`-1`), stays native.

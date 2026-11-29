@@ -186,23 +186,16 @@ fn a_google_search_beside_another_google_tool_stays_geminis_own() {
 fn sampling_beyond_temperature_reaches_each_format_that_has_it() {
     let v = json!({
         "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
-        "generationConfig": { "topK": 40, "seed": 7, "presencePenalty": 0.5, "frequencyPenalty": 0.25 },
+        "generationConfig": { "topK": 40, "seed": 7, "presencePenalty": 0.5 },
     });
     let input = GeminiGenerate.decode_json(&v).expect("read");
-    assert!(input.native.is_empty());
     assert_eq!(
         GeminiGenerate.encode_request(&input).expect("gemini")["generationConfig"],
         v["generationConfig"]
     );
     let chat = OpenAiChat.encode_request(&input).expect("chat");
-    assert_eq!(
-        (
-            &chat["seed"],
-            &chat["presence_penalty"],
-            &chat["frequency_penalty"]
-        ),
-        (&json!(7), &json!(0.5), &json!(0.25))
-    );
+    assert_eq!(chat["seed"], 7);
+    assert!(chat.get("presence_penalty").is_none());
     assert!(chat.get("top_k").is_none());
     let anthropic = AnthropicMessages.encode_request(&input).expect("anthropic");
     assert_eq!(anthropic["top_k"], 40);
@@ -211,11 +204,13 @@ fn sampling_beyond_temperature_reaches_each_format_that_has_it() {
         .decode_json(&json!({ "messages": [{ "role": "user", "content": "hi" }],
             "seed": 3, "presence_penalty": 0, "frequency_penalty": 0.1 }))
         .expect("read");
+    assert_eq!(input.options.frequency_penalty, Some(0.1));
     let gemini = GeminiGenerate.encode_request(&input).expect("gemini");
-    assert_eq!(
-        gemini["generationConfig"],
-        json!({ "seed": 3, "frequencyPenalty": 0.1 })
-    );
+    assert_eq!(gemini["generationConfig"], json!({ "seed": 3 }));
+    let mut wide = input.clone();
+    wide.options.seed = Some(1 << 40);
+    let gemini = GeminiGenerate.encode_request(&wide).expect("gemini");
+    assert!(gemini.get("generationConfig").is_none());
 }
 
 #[test]
