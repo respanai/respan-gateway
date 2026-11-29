@@ -2,8 +2,8 @@
 
 use super::{
     Fields, Form, as_usage_extras, b64, bind_client, bind_provider, invalid, json_bytes,
-    merge_missing, missing, post_to, rest_of, sends, set, take_count, take_string, unb64,
-    unreadable, whole_json,
+    merge_missing, missing, post_to, rest_of, sends, sent_fields, set, take_count, take_string,
+    unb64, unreadable, whole_json,
 };
 use crate::edge::floats;
 use respan_gateway_conversation::{Media, MediaSource, Usage};
@@ -89,6 +89,7 @@ impl Format<ProviderIo, Output, Input> for OpenAiEmbeddings {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         // How many vectors the call asks for, from the input it was made of.
+        let vendor = io.vendor().map(str::to_owned);
         let asked = Arc::new(OnceLock::new());
         let seen = Arc::clone(&asked);
         Ok(bind_provider(
@@ -96,7 +97,7 @@ impl Format<ProviderIo, Output, Input> for OpenAiEmbeddings {
             NAME,
             move |head, input: &Input| {
                 _ = seen.set(vectors_for(&input.items));
-                post(head, input)
+                post(head, input, vendor.as_deref())
             },
             move |_, _| Some(read_response(asked.get().copied().flatten())),
         ))
@@ -215,13 +216,17 @@ fn text_of(item: &Item) -> Option<&str> {
 }
 
 /// The call of `input`, in JSON.
-fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn post(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, EMBEDDINGS, "application/json")?;
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("input".into(), items_json(&input.items)?);
     set(&mut v, "dimensions", input.dimensions);
-    merge_missing(&mut v, input.native.fields::<Key>());
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), vendor));
     Ok(sends(json_bytes(&v)?))
 }
 

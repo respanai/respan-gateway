@@ -124,8 +124,13 @@ covers, such as a video's size, is set by that field only.
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
 | `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
 
-A format that speaks OpenAI's own spec at a vendor, such as `openai-speech`,
-still receives `provider` with the request's other extra fields.
+`provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,
+`openai-transcriptions`, `openai-images`, `openai-videos`, `openai-embeddings`,
+at OpenAI or any vendor, a dialect of it included) never sends it on, whatever
+the vendor, so no setting for another provider leaves the gateway. Such a
+vendor already receives the request's other extra fields at the top level, so
+it needs no entry of its own. OpenRouter is the one exception: `provider` is its
+own field and is sent as it is.
 
 ## Base URLs
 

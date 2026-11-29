@@ -3,8 +3,8 @@
 
 use super::{
     Fields, Form, as_usage_extras, b64, event_json, invalid, json_bytes, merge_missing, missing,
-    post_to, read_usage, respond_client, sends, set, sse_event, streams, take_number, take_string,
-    unb64, unreadable, usage_extras, write_usage,
+    post_to, read_usage, respond_client, sends, sent_fields, set, sse_event, streams, take_number,
+    take_string, unb64, unreadable, usage_extras, write_usage,
 };
 use crate::edge::{bind_provider, ended_events};
 use futures::{Sink, ready};
@@ -79,10 +79,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiSpeech {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let stream = streams(&io, &[SPEECH], asks_events);
+        let vendor = io.vendor().map(str::to_owned);
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream),
+            move |head, input| post(head, input, stream, vendor.as_deref()),
             |head, _| Some(read_response(head)),
         ))
     }
@@ -120,6 +121,7 @@ fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
+    vendor: Option<&str>,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, SPEECH, "application/json")?;
     let mut v = Map::new();
@@ -130,7 +132,7 @@ fn post(
     let format = input.audio_format.as_deref().unwrap_or("mp3");
     v.insert("response_format".into(), format.into());
     set(&mut v, "speed", input.speed);
-    merge_missing(&mut v, input.native.fields::<Key>());
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), vendor));
     if stream {
         v.insert("stream_format".into(), "sse".into());
     }
@@ -356,5 +358,33 @@ impl Encoder<Output> for StreamEncoder {
 
     fn end(&mut self, end: Result<(), Fault>, frames: &mut Vec<Bytes>) -> Result<(), Fault> {
         crate::edge::frame(frames, |out| self.end_into(&end, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Natives;
+    use serde_json::json;
+
+    #[test]
+    fn a_call_does_not_carry_the_clients_provider_field_on() {
+        let mut input = Input::new("hi");
+        input.native = OpenAiSpeech::with_fields(&Native::default(), |f| {
+            f.insert(
+                "provider".into(),
+                json!({ "options": { "minimax": { "pitch": 3 } } }),
+            );
+            f.insert("user".into(), "u".into());
+        });
+        for (vendor, carried) in [(Some("openai"), false), (Some("openrouter"), true)] {
+            let mut head = http::Request::new(()).into_parts().0;
+            let mut out = Vec::new();
+            let mut call = post(&mut head, &input, false, vendor).expect("a call");
+            call.encode(&input, &mut out).expect("a body");
+            let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+            assert_eq!(sent.get("provider").is_some(), carried);
+            assert_eq!(sent["user"], "u");
+        }
     }
 }

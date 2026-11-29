@@ -6,8 +6,8 @@
 use super::{
     Fields, Form, as_usage_extras, bind_client, bind_provider, bytes_of, event_json, file_name,
     invalid, is_true, json_bytes, merge_missing, missing, post_to, read_usage, rest_of,
-    seconds_json, sends, set, sse_event, streams, take_number, take_string, unreadable,
-    usage_extras, whole_json, write_field, write_usage,
+    seconds_json, sends, sent_fields, set, sse_event, streams, take_number, take_string,
+    unreadable, usage_extras, whole_json, write_field, write_usage,
 };
 use crate::edge::ended_events;
 use crate::multipart::{self, Writer};
@@ -90,10 +90,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiTranscriptions {
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let paths = [TRANSCRIPTIONS, TRANSLATIONS];
         let stream = streams(&io, &paths, |f| is_true(f.get("stream")));
+        let vendor = io.vendor().map(str::to_owned);
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream),
+            move |head, input| post(head, input, stream, vendor.as_deref()),
             |head, _| Some(read_response(head)),
         ))
     }
@@ -127,6 +128,7 @@ fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
+    vendor: Option<&str>,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     let path = match input.task {
         Task::Translate => TRANSLATIONS,
@@ -143,7 +145,7 @@ fn post(
     set(&mut v, "language", input.language.clone());
     set(&mut v, "prompt", input.prompt.clone());
     set(&mut v, "temperature", input.temperature);
-    merge_missing(&mut v, input.native.fields::<Key>());
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), vendor));
     if stream {
         v.insert("stream".into(), true.into());
     }

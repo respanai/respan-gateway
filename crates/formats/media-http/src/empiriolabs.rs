@@ -232,7 +232,10 @@ impl Format<ProviderIo, image::Output, image::Input> for EmpirioLabsImages {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<image::Output, image::Input>, Fault> {
-        let call = |head: &mut RequestHead, input: &image::Input| images::post(head, input, false);
+        let vendor = io.vendor().map(str::to_owned);
+        let call = move |head: &mut RequestHead, input: &image::Input| {
+            images::post(head, input, false, vendor.as_deref())
+        };
         Ok(bind_waited(
             io,
             OpenAiImages::NAME,

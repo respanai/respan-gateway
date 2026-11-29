@@ -101,6 +101,11 @@ reads of a request. The keys:
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
 
+The OpenAI formats never send `provider` on to a provider, so no vendor sees
+another's settings; the one exception is OpenRouter, whose own field it is.
+A vendor of an OpenAI format, a dialect of it included, takes the request's
+other extra fields at the top level, and needs no `provider.options` entry.
+
 Vendors' fields the kind has no form for (Groq's `x_groq`, Together's
 `steps`) stay native, so a relay in the same format keeps them.
 
