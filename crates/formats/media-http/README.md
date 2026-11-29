@@ -261,8 +261,11 @@ a follow-up by.
   as a `resolution` (`<short side>p`, for 360, 480,
   540, 720, 768 or 1080) and an `aspect_ratio` (16:9, 9:16, 1:1, 4:3, 3:4,
   3:2, 2:3 or 21:9, the nearest within 5%), and its `empiriolabs-videos`
-  native fields (`mode`) as they are. Its audio switch is `audio` or another
-  key by model, so `generate_audio` is not sent. Any other `size` is
+  native fields (`mode`) as they are. Its audio switch is named by model, so
+  `generate_audio` is written as the model's own (`audio` on Pixverse v5.6
+  and Wan 2.6 and 3.0, `generate_audio_switch` on Pixverse v6 and C1,
+  `generate_audio` on Seedance 2, `sound` on Kling v3 and O3), and is not
+  sent to a model with none. Any other `size` is
   refused, 400, before any call; a model that lacks the
   resolution answers with its own error.
 - `GET /v1/jobs/{id}` polls it: `processing`, `completed` and `failed` are
