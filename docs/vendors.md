@@ -87,6 +87,46 @@ draws (within 5%, else 400) and a `resolution`, `2k` above 1024 pixels on the
 long side, else `1k`. xAI takes no form, so an edit's images are sent in JSON
 as data URLs of their bytes.
 
+## Provider settings from OpenAI clients
+
+A client of `openai-speech`, `openai-transcriptions` or `openai-videos` can
+set what only one provider has in a top-level `provider` field, as OpenRouter
+takes it: `{"options": {"<vendor id>": {"<key>": <value>}}}`, each vendor by
+its id in the tables above. A call to a provider of that vendor carries those
+settings, where its format says; another vendor's are ignored. A form's
+`provider` is the same object as JSON text.
+
+```json
+{
+  "model": "speech-2.8-hd",
+  "input": "Hello",
+  "voice": "English_expressive_narrator",
+  "provider": {"options": {"minimax": {"pitch": 3, "language_boost": "English"}}}
+}
+```
+
+Each format lets through only the keys below. Any other key for the vendor
+the call goes to, or a key whose field the gateway already maps from the
+request (a `size`, `seconds`, `voice` or `language`), is refused, 400, naming
+`provider.options.<vendor>.<key>`. A setting a typed field of the request
+covers, such as a video's size, is set by that field only.
+
+| Format | Vendor id | Keys |
+| --- | --- | --- |
+| `minimax-speech` | `minimax` | `vol`, `pitch`, `emotion` (in `voice_setting`), `language_boost`, `pronunciation_dict`, `text_normalization_mode`, `voice_modify` |
+| `minimax-videos` | `minimax` | `extra` |
+| `dashscope-transcriptions` | `qwen` | `asr_options` (an object, joined field by field to the `language` the request gave) |
+| `dashscope-videos` | `qwen` | `prompt_extend`, `watermark`, `shot_type` (in `parameters`) |
+| `dashscope-speech` | `qwen` | none |
+| `gemini-speech` | `gemini` | none |
+| `zai-videos` | `zai` | `fps`, `quality` |
+| `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
+| `empiriolabs-videos` | `empiriolabs` | `mode` |
+| `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
+
+A format that speaks OpenAI's own spec at a vendor, such as `openai-speech`,
+still receives `provider` with the request's other extra fields.
+
 ## Base URLs
 
 A provider's `base_url` is the one its own SDK takes. OpenAI-compatible ones

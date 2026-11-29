@@ -36,6 +36,7 @@ pub mod minimax;
 mod multipart;
 pub mod openai;
 pub mod openrouter;
+mod options;
 pub mod together;
 pub mod zai;
 

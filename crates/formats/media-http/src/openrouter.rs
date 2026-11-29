@@ -1,8 +1,10 @@
 //! OpenRouter's video generation, over HTTP: a provider format of the
 //! [`video`](respan_gateway_media::video) kind, [`OpenRouterVideos`].
 
+use crate::Natives;
 use crate::edge::{bind_provider, content, gets, posts, unsupported, video_at};
-use respan_gateway_conversation_http::fields::{media_url, merge_missing};
+use crate::openai::OpenAiVideos;
+use respan_gateway_conversation_http::fields::{invalid, media_url, merge_missing};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::request::Parts as RequestHead;
@@ -38,6 +40,8 @@ const CONTENT: &str = "/content";
 ///
 /// Another format's operation, such as OpenAI's remix, delete, list or
 /// thumbnail, is refused, 400, before any call.
+///
+/// A client's `provider`, which is OpenRouter's own field, goes as it is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenRouterVideos;
 
@@ -102,8 +106,24 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
             "image_url": { "url": media_url(reference) } });
         v.insert("frame_images".into(), vec![frame].into());
     }
+    if let Some(provider) = OpenAiVideos::fields(&create.native).get("provider") {
+        v.insert("provider".into(), provider_of(provider)?);
+    }
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
+}
+
+/// A client's `provider`, OpenRouter's own field, as an object: a form
+/// gives it as JSON text.
+fn provider_of(provider: &Value) -> Result<Value, Fault> {
+    let parsed = match provider {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
+        other => other.clone(),
+    };
+    match parsed.is_object() {
+        true => Ok(parsed),
+        false => Err(invalid("provider", "must be an object")),
+    }
 }
 
 /// The job of an answer `raw`.
@@ -245,5 +265,22 @@ mod tests {
         };
         assert_eq!(job.status, Status::Failed);
         assert_eq!(job.error, Some(JobError::new(None, "cancelled")));
+    }
+
+    #[test]
+    fn a_clients_provider_object_is_openrouters_own_and_goes_as_it_is() {
+        use crate::openai::OpenAiVideos;
+        let mut create = Create::new("a cat");
+        create.model = Some("x-ai/grok-imagine-video-1.5-lite".into());
+        let provider = json!({ "options": { "google-vertex": { "parameters": { "x": 1 } } } });
+        create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+            f.insert("provider".into(), provider.clone());
+        });
+        let body = create_body(&create).expect("written");
+        assert_eq!(body["provider"], provider);
+        create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+            f.insert("provider".into(), 1.into());
+        });
+        assert!(create_body(&create).is_err());
     }
 }

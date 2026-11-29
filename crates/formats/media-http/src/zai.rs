@@ -2,6 +2,8 @@
 //! [`video`](respan_gateway_media::video) kind, [`ZaiVideos`].
 
 use crate::edge::{bind_provider, gets, job_of, posts, unsupported, video_at};
+use crate::openai::OpenAiVideos;
+use crate::options::{Setting, pass};
 use percent_encoding::percent_decode_str;
 use respan_gateway_conversation_http::fields::{media_url, merge_missing, set};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
@@ -15,6 +17,9 @@ use serde_json::{Map, Value, json};
 const NAME: &str = "zai-videos";
 
 type Key = crate::Own<ZaiVideos>;
+
+/// What `provider.options.zai` lets through, and where it goes.
+const OPTIONS: [Setting; 2] = [("fps", &[]), ("quality", &[])];
 
 /// What starts the id of a job of Z.ai's: its own ids are bare numbers.
 pub(crate) const PREFIX: &str = "zai_";
@@ -33,6 +38,10 @@ pub(crate) const PREFIX: &str = "zai_";
 /// is the `url` of its `video_result` ([`Job::videos`]). It serves the video
 /// only there, so content, like another format's operation, such as OpenAI's
 /// remix, delete, list or thumbnail, is refused, 400, before any call.
+///
+/// A client of OpenAI's endpoint may send the `provider.options.zai`
+/// settings of this vendor (`fps` and `quality`), which join the body; another key, or one
+/// a field the request already maps holds, is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZaiVideos;
 
@@ -58,6 +67,9 @@ impl Format<ProviderIo, Output, Input> for ZaiVideos {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| call(head, input, vendor.as_deref());
         Ok(bind_provider(io, NAME, call, |_, sent| {
             // A poll's answer need not repeat its id: it is the one asked for.
             let asked = (sent.uri().path().rsplit_once("/async-result/"))
@@ -69,9 +81,13 @@ impl Format<ProviderIo, Output, Input> for ZaiVideos {
 }
 
 /// The call of `input`: its method and path, and its body's encoder.
-fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn call(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     match input {
-        Input::Create(create) => posts(head, "/videos/generations", &create_body(create)?),
+        Input::Create(create) => posts(head, "/videos/generations", &create_body(create, vendor)?),
         Input::Retrieve { id } => {
             let id = job_of("Z.ai", PREFIX, id)?;
             gets(head, &format!("/async-result/{}", escape(id)))
@@ -81,7 +97,7 @@ fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 }
 
 /// A creation's JSON body.
-fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
+fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Value>, Fault> {
     let model = create.model.as_deref();
     let model =
         model.ok_or_else(|| Fault::bad_request("a video needs a model, such as cogvideox-3"))?;
@@ -93,6 +109,7 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
     if let Some(reference) = &create.reference {
         v.insert("image_url".into(), json!([media_url(reference)]));
     }
+    pass::<OpenAiVideos>(&create.native, vendor, "Z.ai video", &OPTIONS, &mut v)?;
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
 }
@@ -142,14 +159,14 @@ mod tests {
             "image/png",
             MediaSource::Url("https://a.example/cat.png".into()),
         ));
-        let body = create_body(&create).expect("written");
+        let body = create_body(&create, None).expect("written");
         assert_eq!(
             Value::Object(body),
             json!({ "model": "cogvideox-3", "prompt": "a wave", "duration": 5,
                 "size": "1280x720", "image_url": ["https://a.example/cat.png"] })
         );
         create.model = None;
-        assert!(create_body(&create).is_err());
+        assert!(create_body(&create, None).is_err());
     }
 
     #[test]
@@ -158,14 +175,14 @@ mod tests {
         let retrieve = Input::Retrieve {
             id: "zai_8868".into(),
         };
-        call(&mut head, &retrieve).expect("a call");
+        call(&mut head, &retrieve, None).expect("a call");
         assert_eq!(head.method, Method::GET);
         assert_eq!(head.uri.path(), "/async-result/8868");
         let content = Input::Content {
             id: "zai_8868".into(),
             url: None,
         };
-        let refused = call(&mut head, &content).err().expect("refused");
+        let refused = call(&mut head, &content, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
     }
 
@@ -193,5 +210,28 @@ mod tests {
             ("zai_8868", &Status::Completed)
         );
         assert_eq!(job.video_url(), Some("https://a.example/v.mp4"));
+    }
+
+    #[test]
+    fn provider_options_of_this_vendor_join_the_body_and_a_mapped_one_is_refused() {
+        use crate::Natives;
+        use crate::openai::OpenAiVideos;
+        let options = |settings: Value| {
+            let provider = json!({ "options": { "zai": settings, "other": { "x": 1 } } });
+            let mut create = Create::new("a cat");
+            create.model = Some("cogvideox-3".into());
+            create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+                f.insert("provider".into(), provider);
+            });
+            create
+        };
+        let create = options(json!({ "fps": 30 }));
+        let body = create_body(&create, Some("zai")).expect("written");
+        assert_eq!(body["fps"], 30);
+        let body = create_body(&create, Some("other-vendor")).expect("written");
+        assert!(body.get("fps").is_none());
+        let create = options(json!({ "with_audio": "x" }));
+        let fault = create_body(&create, Some("zai")).expect_err("refused");
+        assert!(fault.message().contains("provider.options.zai.with_audio"));
     }
 }

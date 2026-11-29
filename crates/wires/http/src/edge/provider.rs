@@ -84,6 +84,12 @@ impl ProviderIo {
         &self.extensions
     }
 
+    /// The id of the vendor this call goes to, if it has one.
+    pub fn vendor(&self) -> Option<&str> {
+        let id = self.extensions.get::<crate::VendorId>();
+        id.map(|id| id.0).filter(|id| !id.is_empty())
+    }
+
     /// The I/O of one more call of the same attempt, such as a poll of the
     /// job its call made: its sender, extensions and limit, and none of
     /// what this one was told of its own call and answer.

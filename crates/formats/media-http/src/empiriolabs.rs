@@ -7,7 +7,9 @@ use crate::edge::{
     Step, bind_jobs, bind_waited, dimensions, ended_as, gets, job_error, job_in, job_of,
     nearest_ratio, posts, unsupported, video_at,
 };
+use crate::openai::OpenAiVideos;
 use crate::openai::{OpenAiImages, images};
+use crate::options::{Setting, pass};
 use respan_gateway_conversation_http::fields::{invalid, media_url, merge_missing, set};
 use respan_gateway_conversation_http::read_provider_error;
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
@@ -23,6 +25,9 @@ use serde_json::{Map, Value, json};
 const NAME: &str = "empiriolabs-videos";
 
 type Key = crate::Own<EmpirioLabsVideos>;
+
+/// What `provider.options.empiriolabs` lets through, and where it goes.
+const OPTIONS: [Setting; 1] = [("mode", &[])];
 
 /// What starts the id of a job of EmpirioLabs AI's: its own ids are bare UUIDs.
 pub(crate) const PREFIX: &str = "empiriolabs_";
@@ -66,6 +71,10 @@ const ASPECTS: [(u32, u32); 8] = [
 /// It serves a video only there, so content, like another format's
 /// operation, such as OpenAI's remix, delete, list or thumbnail, is
 /// refused, 400, before any call.
+///
+/// A client of OpenAI's endpoint may send the `provider.options.empiriolabs`
+/// settings of this vendor (`mode`), which join the body; another key, or one
+/// a field the request already maps holds, is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmpirioLabsVideos;
 
@@ -91,14 +100,25 @@ impl Format<ProviderIo, Output, Input> for EmpirioLabsVideos {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| call(head, input, vendor.as_deref());
         Ok(bind_jobs(io, NAME, call, read_job))
     }
 }
 
 /// The call of `input`: its method and path, and its body's encoder.
-fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn call(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     match input {
-        Input::Create(create) => posts(head, "/v1/videos/generations", &create_body(create)?),
+        Input::Create(create) => posts(
+            head,
+            "/v1/videos/generations",
+            &create_body(create, vendor)?,
+        ),
         Input::Retrieve { id } => {
             let id = job_of("EmpirioLabs AI", PREFIX, id)?;
             gets(head, &format!("/v1/jobs/{}", escape(id)))
@@ -108,7 +128,7 @@ fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 }
 
 /// A creation's JSON body.
-fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
+fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Value>, Fault> {
     let model = create.model.as_deref();
     let model =
         model.ok_or_else(|| Fault::bad_request("a video needs a model, such as pixverse-v5"))?;
@@ -122,6 +142,13 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
         v.insert("aspect_ratio".into(), aspect.into());
     }
     set(&mut v, "image", create.reference.as_ref().map(media_url));
+    pass::<OpenAiVideos>(
+        &create.native,
+        vendor,
+        "EmpirioLabs video",
+        &OPTIONS,
+        &mut v,
+    )?;
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
 }
@@ -283,7 +310,7 @@ mod tests {
             "image/png",
             MediaSource::Url("https://a.example/cat.png".into()),
         ));
-        let body = create_body(&create).expect("written");
+        let body = create_body(&create, None).expect("written");
         assert_eq!(
             Value::Object(body),
             json!({ "model": "pixverse-v5", "prompt": "a wave", "duration": 5,
@@ -294,7 +321,7 @@ mod tests {
             f.insert("resolution".into(), "1080p".into());
             f.insert("mode".into(), "t2v".into());
         });
-        let body = create_body(&create).expect("written");
+        let body = create_body(&create, None).expect("written");
         assert_eq!(
             (&body["resolution"], &body["aspect_ratio"], &body["mode"]),
             (&json!("480p"), &json!("16:9"), &json!("t2v")),
@@ -302,11 +329,11 @@ mod tests {
         );
         for size in ["1000x1000", "1280x721x", "wide"] {
             create.size = Some(size.into());
-            assert!(create_body(&create).is_err(), "{size}");
+            assert!(create_body(&create, None).is_err(), "{size}");
         }
         create.size = None;
         create.model = None;
-        assert!(create_body(&create).is_err());
+        assert!(create_body(&create, None).is_err());
     }
 
     #[test]
@@ -315,14 +342,14 @@ mod tests {
         let retrieve = Input::Retrieve {
             id: "empiriolabs_f040-ec72".into(),
         };
-        call(&mut head, &retrieve).expect("a call");
+        call(&mut head, &retrieve, None).expect("a call");
         assert_eq!(head.method, Method::GET);
         assert_eq!(head.uri.path(), "/v1/jobs/f040-ec72");
         let content = Input::Content {
             id: "empiriolabs_f040-ec72".into(),
             url: None,
         };
-        let refused = call(&mut head, &content).err().expect("refused");
+        let refused = call(&mut head, &content, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
     }
 
@@ -360,6 +387,33 @@ mod tests {
         assert_eq!(
             job.error,
             Some(JobError::new(Some("content_policy".into()), "refused"))
+        );
+    }
+
+    #[test]
+    fn provider_options_of_this_vendor_join_the_body_and_a_mapped_one_is_refused() {
+        use crate::Natives;
+        use crate::openai::OpenAiVideos;
+        let options = |settings: Value| {
+            let provider = json!({ "options": { "empiriolabs": settings, "other": { "x": 1 } } });
+            let mut create = Create::new("a cat");
+            create.model = Some("pixverse-v5".into());
+            create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+                f.insert("provider".into(), provider);
+            });
+            create
+        };
+        let create = options(json!({ "mode": "t2v" }));
+        let body = create_body(&create, Some("empiriolabs")).expect("written");
+        assert_eq!(body["mode"], "t2v");
+        let body = create_body(&create, Some("other-vendor")).expect("written");
+        assert!(body.get("mode").is_none());
+        let create = options(json!({ "aspect_ratio": "x" }));
+        let fault = create_body(&create, Some("empiriolabs")).expect_err("refused");
+        assert!(
+            fault
+                .message()
+                .contains("provider.options.empiriolabs.aspect_ratio")
         );
     }
 }
