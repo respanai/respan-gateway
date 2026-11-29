@@ -2,8 +2,8 @@
 
 use super::{
     Fields, Form, as_usage_extras, b64, bind_client, bind_provider, invalid, json_bytes,
-    merge_missing, missing, post_to, rest_of, sends, set, take_count, take_string, unb64,
-    unreadable, whole_json,
+    merge_missing, missing, post_to, rest_of, sends, sent_fields, set, take_count, take_string,
+    unb64, unreadable, whole_json,
 };
 use crate::edge::floats;
 use respan_gateway_conversation::{Media, MediaSource, Usage};
@@ -93,6 +93,7 @@ impl Format<ProviderIo, Output, Input> for OpenAiEmbeddings {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         // How many vectors the call asks for, from the input it was made of.
+        let owned = io.owns("provider");
         let asked = Arc::new(OnceLock::new());
         let seen = Arc::clone(&asked);
         Ok(bind_provider(
@@ -100,7 +101,7 @@ impl Format<ProviderIo, Output, Input> for OpenAiEmbeddings {
             NAME,
             move |head, input: &Input| {
                 _ = seen.set(vectors_for(&input.items));
-                post(head, input)
+                post(head, input, owned)
             },
             move |_, _| Some(read_response(asked.get().copied().flatten())),
         ))
@@ -224,19 +225,23 @@ fn text_of(item: &Item) -> Option<&str> {
 }
 
 /// The call of `input`, in JSON.
-fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn post(
+    head: &mut RequestHead,
+    input: &Input,
+    owned: bool,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, EMBEDDINGS, "application/json")?;
-    Ok(sends(json_bytes(&fields(input)?)?))
+    Ok(sends(json_bytes(&fields(input, owned)?)?))
 }
 
 /// The fields of a call of `input`: its typed fields, then its native ones.
-fn fields(input: &Input) -> Result<Map<String, Value>, Fault> {
+fn fields(input: &Input, owned: bool) -> Result<Map<String, Value>, Fault> {
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("input".into(), items_json(&input.items)?);
     set(&mut v, "dimensions", input.dimensions);
     set(&mut v, "input_type", input.input_type.map(InputType::name));
-    merge_missing(&mut v, input.native.fields::<Key>());
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     Ok(v)
 }
 
@@ -501,7 +506,10 @@ mod tests {
         let input = request(json!({"input": "a", "input_type": "query"}));
         assert_eq!(input.input_type, Some(InputType::Query));
         assert!(input.native.fields::<Key>().is_empty());
-        assert_eq!(fields(&input).expect("fields")["input_type"], "query");
+        assert_eq!(
+            fields(&input, false).expect("fields")["input_type"],
+            "query"
+        );
         let input = request(json!({"input": "a", "input_type": "search_query"}));
         assert_eq!(input.input_type, None);
         assert_eq!(input.native.fields::<Key>()["input_type"], "search_query");

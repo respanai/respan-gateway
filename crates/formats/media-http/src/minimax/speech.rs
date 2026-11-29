@@ -2,6 +2,8 @@
 //! [`speech`](respan_gateway_media::speech) kind, [`MiniMaxSpeech`].
 
 use crate::edge::{bind_provider, ended_events, posts};
+use crate::openai::OpenAiSpeech;
+use crate::options::{Setting, pass};
 use respan_gateway_conversation_http::fields::{invalid, merge_missing, set};
 use respan_gateway_conversation_http::read_provider_error;
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
@@ -17,6 +19,17 @@ const NAME: &str = "minimax-speech";
 type Key = crate::Own<MiniMaxSpeech>;
 /// The audio formats MiniMax writes, of those a client names.
 const FORMATS: [&str; 5] = ["mp3", "pcm", "flac", "wav", "opus"];
+
+/// What `provider.options.minimax` lets through, and where it goes.
+const OPTIONS: [Setting; 7] = [
+    ("vol", &["voice_setting"]),
+    ("pitch", &["voice_setting"]),
+    ("emotion", &["voice_setting"]),
+    ("language_boost", &[]),
+    ("pronunciation_dict", &[]),
+    ("text_normalization_mode", &[]),
+    ("voice_modify", &[]),
+];
 
 /// MiniMax's speech synthesis on its international API (`speech-2.8-hd`): a
 /// `POST` of JSON to `/t2a_v2`, asked for the audio in hex, never as a URL.
@@ -44,6 +57,10 @@ const FORMATS: [&str; 5] = ["mp3", "pcm", "flac", "wav", "opus"];
 /// end fails `truncated`. MiniMax answers an error as a success with a
 /// `base_resp.status_code` but 0: it is the fault it says, a 400 for a
 /// parameter refused, 401, 429, or else a 502.
+///
+/// A client of OpenAI's endpoint may send the `provider.options.minimax`
+/// settings of this vendor (`vol`, `pitch` and `emotion` (in `voice_setting`), `language_boost`, `pronunciation_dict`, `text_normalization_mode` and `voice_modify`), which join the body; another key, or one
+/// a field the request already maps holds, is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MiniMaxSpeech;
 
@@ -69,7 +86,10 @@ impl Format<ProviderIo, Output, Input> for MiniMaxSpeech {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(bind_provider(io, NAME, post, |head, sent| {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| post(head, input, vendor.as_deref());
+        Ok(bind_provider(io, NAME, call, |head, sent| {
             // A stream refused is plain JSON, not events.
             let json = head.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
             let sent: Value = serde_json::from_slice(sent.body()).unwrap_or_default();
@@ -84,7 +104,11 @@ impl Format<ProviderIo, Output, Input> for MiniMaxSpeech {
 }
 
 /// The call of `input`.
-fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn post(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     let voice = input.voice.clone();
     let voice = voice.ok_or_else(|| invalid("voice", "is needed by MiniMax"))?;
     if input.instructions.is_some() {
@@ -126,6 +150,7 @@ fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
             json!({ "exclude_aggregated_audio": true }),
         );
     }
+    pass::<OpenAiSpeech>(&input.native, vendor, "MiniMax speech", &OPTIONS, &mut v)?;
     merge_missing(&mut v, &native);
     posts(head, "/t2a_v2", &v)
 }
@@ -225,7 +250,7 @@ mod tests {
     fn sent(input: &Input) -> Result<Value, Fault> {
         let mut head = http::Request::new(()).into_parts().0;
         let mut out = Vec::new();
-        post(&mut head, input)?.encode(input, &mut out)?;
+        post(&mut head, input, None)?.encode(input, &mut out)?;
         Ok(serde_json::from_slice(&out.concat()).expect("a JSON body"))
     }
 
@@ -323,5 +348,43 @@ mod tests {
 
     fn refused(input: &Input) -> bool {
         sent(input).expect_err("a refusal").is(FaultKind::Client)
+    }
+
+    #[test]
+    fn provider_options_of_this_vendor_join_the_body_and_a_mapped_one_is_refused() {
+        use crate::openai::OpenAiSpeech;
+        let with = |settings: Value| {
+            let mut input = Input::new("hi");
+            input.voice = Some("narrator".into());
+            input.native = OpenAiSpeech::with_fields(&Native::default(), |f| {
+                let provider = json!({ "options": { "minimax": settings, "other": { "x": 1 } } });
+                f.insert("provider".into(), provider);
+            });
+            input
+        };
+        let call = |input: &Input, vendor| {
+            let mut head = http::Request::new(()).into_parts().0;
+            let mut out = Vec::new();
+            post(&mut head, input, vendor)?.encode(input, &mut out)?;
+            Ok::<Value, Fault>(serde_json::from_slice(&out.concat()).expect("a JSON body"))
+        };
+        let input = with(json!({ "pitch": 3, "vol": 2, "language_boost": "English" }));
+        let v = call(&input, Some("minimax")).expect("a call");
+        assert_eq!(
+            v["voice_setting"],
+            json!({ "voice_id": "narrator", "pitch": 3, "vol": 2 })
+        );
+        assert_eq!(v["language_boost"], "English");
+        let v = call(&input, Some("other-vendor")).expect("a call");
+        assert!(v["voice_setting"].get("pitch").is_none() && v.get("language_boost").is_none());
+        for key in ["speed", "voice_id", "sample_rate", "model"] {
+            let input = with(json!({ key: 1 }));
+            let fault = call(&input, Some("minimax")).expect_err("refused");
+            assert!(
+                fault
+                    .message()
+                    .contains(&format!("provider.options.minimax.{key}"))
+            );
+        }
     }
 }

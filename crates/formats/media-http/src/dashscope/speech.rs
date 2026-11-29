@@ -4,6 +4,8 @@
 
 use super::{post_json, refusal, said_error, says_error};
 use crate::edge::{bind_provider_with, ended_events, sends};
+use crate::openai::OpenAiSpeech;
+use crate::options::pass;
 use respan_gateway_conversation::Usage;
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing, set};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
@@ -39,6 +41,8 @@ const FORMATS: [&str; 4] = ["mp3", "wav", "pcm", "opus"];
 /// [`Output::Native`] `{"usage": {..}}`, and a stream cut before it fails
 /// `truncated`. An error event, or a refusal written as one, is the fault
 /// it says, a 400 for a parameter refused.
+///
+/// It lets no `provider.options.qwen` setting through: any is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DashScopeSpeech;
 
@@ -64,14 +68,21 @@ impl Format<ProviderIo, Output, Input> for DashScopeSpeech {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(bind_provider_with(io, NAME, refusal, post, |_, _| {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| post(head, input, vendor.as_deref());
+        Ok(bind_provider_with(io, NAME, refusal, call, |_, _| {
             Some(ended_events(stream_event))
         }))
     }
 }
 
 /// The call of `input`, asked to stream.
-fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn post(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     let voice = input.voice.clone();
     let voice = voice.ok_or_else(|| invalid("voice", "is needed by DashScope"))?;
     let format = input.audio_format.as_deref();
@@ -91,6 +102,7 @@ fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
     set(&mut v, "instruction", input.instructions.clone());
     set(&mut v, "rate", input.speed);
     set(&mut v, "sample_rate", input.sample_rate);
+    pass::<OpenAiSpeech>(&input.native, vendor, "DashScope speech", &[], &mut v)?;
     merge_missing(&mut v, input.native.fields::<Key>());
     let mut body = Map::new();
     set(&mut body, "model", input.model.clone());
@@ -175,7 +187,7 @@ mod tests {
         input.sample_rate = Some(16000);
         let mut head = http::Request::new(()).into_parts().0;
         let mut out = Vec::new();
-        let mut encoder = post(&mut head, &input).expect("a call");
+        let mut encoder = post(&mut head, &input, None).expect("a call");
         encoder.encode(&input, &mut out).expect("a body");
         let v: Value = serde_json::from_slice(&out.concat()).expect("JSON");
         assert_eq!(v["input"]["sample_rate"], 16000);
@@ -190,5 +202,25 @@ mod tests {
             .map(|s| s.0);
         assert_eq!(status, Some(http::StatusCode::BAD_REQUEST));
         assert_eq!(fault.message(), "bad voice");
+    }
+
+    #[test]
+    fn a_setting_for_this_vendor_is_refused_as_it_lets_none_through() {
+        use crate::Natives;
+        use crate::openai::OpenAiSpeech;
+        let mut input = Input::new("hi");
+        input.voice = Some("Cherry".into());
+        input.native = OpenAiSpeech::with_fields(&Native::default(), |f| {
+            f.insert(
+                "provider".into(),
+                serde_json::json!({ "options": { "qwen": { "volume": 5 } } }),
+            );
+        });
+        let mut head = http::Request::new(()).into_parts().0;
+        let fault = post(&mut head, &input, Some("qwen"))
+            .err()
+            .expect("refused");
+        assert!(fault.message().contains("provider.options.qwen.volume"));
+        assert!(post(&mut head, &input, Some("other")).is_ok());
     }
 }

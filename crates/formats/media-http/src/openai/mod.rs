@@ -85,6 +85,23 @@ impl Form<'_> {
     }
 }
 
+/// A client's native fields as a call carries them: a `provider` is the
+/// gateway's own field (`provider.options`) and goes no further, but to a
+/// vendor whose own it is (`owned`, `ProviderIo::owns`).
+pub(crate) fn sent_fields(
+    fields: &Map<String, Value>,
+    owned: bool,
+) -> std::borrow::Cow<'_, Map<String, Value>> {
+    match fields.contains_key("provider") && !owned {
+        true => {
+            let mut sent = fields.clone();
+            sent.remove("provider");
+            std::borrow::Cow::Owned(sent)
+        }
+        false => std::borrow::Cow::Borrowed(fields),
+    }
+}
+
 /// The fields of a request of `headers` and body `raw`.
 fn parse_fields(headers: &HeaderMap, raw: &Bytes) -> Result<Fields, Fault> {
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
@@ -615,5 +632,14 @@ mod tests {
         assert_eq!(framing["stream"], "true", "the framing gets the text");
         let parsed = original.memo(|_| -> Result<Fields, Fault> { unreachable!("parsed again") });
         assert!(parsed.is_some_and(Result::is_ok), "both read the one parse");
+    }
+
+    #[test]
+    fn provider_goes_no_further_but_to_a_vendor_whose_own_it_is() {
+        let fields = serde_json::json!({ "provider": { "options": {} }, "user": "u" });
+        let fields = fields.as_object().cloned().unwrap_or_default();
+        let sent = sent_fields(&fields, false);
+        assert!(sent.get("provider").is_none() && sent["user"] == "u");
+        assert!(sent_fields(&fields, true).contains_key("provider"));
     }
 }

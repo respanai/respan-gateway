@@ -3,8 +3,8 @@
 
 use super::{
     Fields, Form, as_usage_extras, b64, event_json, invalid, json_bytes, merge_missing, missing,
-    post_to, read_usage, respond_client, sends, set, sse_event, streams, take_count, take_number,
-    take_string, unb64, unreadable, usage_extras, write_usage,
+    post_to, read_usage, respond_client, sends, sent_fields, set, sse_event, streams, take_count,
+    take_number, take_string, unb64, unreadable, usage_extras, write_usage,
 };
 use crate::edge::{bind_provider, ended_events};
 use futures::{Sink, ready};
@@ -79,10 +79,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiSpeech {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let stream = streams(&io, &[SPEECH], asks_events);
+        let owned = io.owns("provider");
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream),
+            move |head, input| post(head, input, stream, owned),
             |head, _| Some(read_response(head)),
         ))
     }
@@ -121,6 +122,7 @@ fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, SPEECH, "application/json")?;
     let mut v = Map::new();
@@ -132,7 +134,7 @@ fn post(
     v.insert("response_format".into(), format.into());
     set(&mut v, "speed", input.speed);
     set(&mut v, "sample_rate", input.sample_rate);
-    merge_missing(&mut v, input.native.fields::<Key>());
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     if stream {
         v.insert("stream_format".into(), "sse".into());
     }
@@ -364,6 +366,8 @@ impl Encoder<Output> for StreamEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Natives;
+    use serde_json::json;
 
     #[test]
     fn a_sample_rate_is_the_kinds_and_written_back() {
@@ -380,7 +384,7 @@ mod tests {
         assert!(input.native.fields::<Key>().is_empty());
         let mut head = head;
         let mut out = Vec::new();
-        post(&mut head, &input, false)
+        post(&mut head, &input, false, false)
             .expect("a call")
             .encode(&input, &mut out)
             .expect("a body");
@@ -388,11 +392,32 @@ mod tests {
         assert_eq!(sent["sample_rate"], 16000);
         input.sample_rate = None;
         out.clear();
-        post(&mut head, &input, false)
+        post(&mut head, &input, false, false)
             .expect("a call")
             .encode(&input, &mut out)
             .expect("a body");
         let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
         assert!(sent.get("sample_rate").is_none());
+    }
+
+    #[test]
+    fn a_call_does_not_carry_the_clients_provider_field_on() {
+        let mut input = Input::new("hi");
+        input.native = OpenAiSpeech::with_fields(&Native::default(), |f| {
+            f.insert(
+                "provider".into(),
+                json!({ "options": { "minimax": { "pitch": 3 } } }),
+            );
+            f.insert("user".into(), "u".into());
+        });
+        for carried in [false, true] {
+            let mut head = http::Request::new(()).into_parts().0;
+            let mut out = Vec::new();
+            let mut call = post(&mut head, &input, false, carried).expect("a call");
+            call.encode(&input, &mut out).expect("a body");
+            let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+            assert_eq!(sent.get("provider").is_some(), carried);
+            assert_eq!(sent["user"], "u");
+        }
     }
 }
