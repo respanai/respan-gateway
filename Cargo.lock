@@ -2130,6 +2130,7 @@ dependencies = [
  "respan-gateway-core",
  "respan-gateway-decision-http",
  "respan-gateway-http",
+ "respan-gateway-media",
  "respan-gateway-media-http",
  "respan-gateway-realtime-ws",
  "respan-gateway-vendor-kit",

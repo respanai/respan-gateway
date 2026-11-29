@@ -4,7 +4,7 @@
 //! ([`EmpirioLabsImages`]).
 
 use crate::edge::{
-    Step, bind_jobs, bind_waited, dimensions, ended_as, gets, job_error, job_in, job_of,
+    Step, bind_jobs, bind_waited, derived, dimensions, ended_as, gets, job_error, job_in, job_of,
     nearest_ratio, posts, unsupported, video_at,
 };
 use crate::openai::{OpenAiImages, images};
@@ -49,10 +49,9 @@ const ASPECTS: [(u32, u32); 8] = [
 ///
 /// A creation needs a model (`pixverse-v5`); its `seconds` go as its
 /// `duration`, its reference image, a URL or a data URL of its bytes, as its
-/// `image`, its `size` as a `resolution` and an `aspect_ratio`, and its
-/// native fields of this format, such as `generate_audio` or `mode`, as
-/// they are, which fill what the `size` does not say (its own wins over a
-/// native `resolution` or `aspect_ratio`). A `size` whose short side is not
+/// `image`, its `aspect_ratio` and `resolution` as they are, else its `size`
+/// as those, and its native fields of this format, such as `mode`, as they
+/// are, which fill what neither says. A `size` whose short side is not
 /// one its models document (360, 480, 540, 720, 768 or 1080) or whose shape
 /// is not a documented ratio (16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3 or 21:9) is
 /// refused, 400, before any call; a model that lacks the resolution
@@ -116,11 +115,13 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
     v.insert("model".into(), model.into());
     v.insert("prompt".into(), create.prompt.clone().into());
     set(&mut v, "duration", create.seconds);
-    if let Some(size) = &create.size {
-        let (resolution, aspect) = shape_of(size)?;
-        v.insert("resolution".into(), resolution.into());
-        v.insert("aspect_ratio".into(), aspect.into());
-    }
+    let said = (create.resolution.is_some(), create.aspect_ratio.is_some());
+    let shape = derived(create.size.as_deref(), said, shape_of)?;
+    let resolution = (create.resolution.as_ref()).map(|r| r.to_ascii_lowercase());
+    let resolution = resolution.or(shape.as_ref().map(|(r, _)| r.clone()));
+    let aspect = (create.aspect_ratio.clone()).or(shape.map(|(_, a)| a));
+    set(&mut v, "resolution", resolution);
+    set(&mut v, "aspect_ratio", aspect);
     set(&mut v, "image", create.reference.as_ref().map(media_url));
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
@@ -272,6 +273,26 @@ mod tests {
         let mut out = Vec::new();
         read_job(Bytes::from(raw.to_string()), &mut out).expect("read");
         out
+    }
+
+    #[test]
+    fn the_kinds_shape_is_written_as_given_and_a_size_fills_the_rest() {
+        let mut create = Create::new("a wave");
+        create.model = Some("pixverse-v5".into());
+        create.size = Some("1280x720".into());
+        create.aspect_ratio = Some("1:1".into());
+        let body = Value::Object(create_body(&create).expect("written"));
+        assert_eq!(body["aspect_ratio"], "1:1");
+        assert_eq!(body["resolution"], "720p");
+        create.resolution = Some("1080P".into());
+        create.size = Some("odd".into());
+        let body = Value::Object(create_body(&create).expect("written"));
+        assert_eq!(body["resolution"], "1080p");
+        create.aspect_ratio = None;
+        assert!(
+            create_body(&create).is_ok(),
+            "a size none can say is ignored"
+        );
     }
 
     #[test]

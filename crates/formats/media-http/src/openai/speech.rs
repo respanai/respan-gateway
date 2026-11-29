@@ -3,8 +3,8 @@
 
 use super::{
     Fields, Form, as_usage_extras, b64, event_json, invalid, json_bytes, merge_missing, missing,
-    post_to, read_usage, respond_client, sends, set, sse_event, streams, take_number, take_string,
-    unb64, unreadable, usage_extras, write_usage,
+    post_to, read_usage, respond_client, sends, set, sse_event, streams, take_count, take_number,
+    take_string, unb64, unreadable, usage_extras, write_usage,
 };
 use crate::edge::{bind_provider, ended_events};
 use futures::{Sink, ready};
@@ -108,6 +108,7 @@ fn decode_request(_: &RequestHead, form: &Form) -> Result<Input, Fault> {
     input.instructions = take_string(&mut map, "instructions")?;
     input.speed = take_number(&mut map, "speed")?;
     input.audio_format = take_string(&mut map, "response_format")?;
+    input.sample_rate = take_count(&mut map, "sample_rate")?;
     map.remove("stream_format");
     input.native = Native::json::<Key>(map);
     Ok(input)
@@ -130,6 +131,7 @@ fn post(
     let format = input.audio_format.as_deref().unwrap_or("mp3");
     v.insert("response_format".into(), format.into());
     set(&mut v, "speed", input.speed);
+    set(&mut v, "sample_rate", input.sample_rate);
     merge_missing(&mut v, input.native.fields::<Key>());
     if stream {
         v.insert("stream_format".into(), "sse".into());
@@ -356,5 +358,41 @@ impl Encoder<Output> for StreamEncoder {
 
     fn end(&mut self, end: Result<(), Fault>, frames: &mut Vec<Bytes>) -> Result<(), Fault> {
         crate::edge::frame(frames, |out| self.end_into(&end, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_rate_is_the_kinds_and_written_back() {
+        let body = serde_json::json!({"input": "hi", "voice": "alloy", "sample_rate": 16000});
+        let head = http::Request::post(SPEECH).body(()).unwrap_or_default();
+        let (head, raw) = (head.into_parts().0, Bytes::from(body.to_string()));
+        let form = Form {
+            headers: &head.headers,
+            raw: &raw,
+            original: None,
+        };
+        let mut input = decode_request(&head, &form).expect("a request");
+        assert_eq!(input.sample_rate, Some(16000));
+        assert!(input.native.fields::<Key>().is_empty());
+        let mut head = head;
+        let mut out = Vec::new();
+        post(&mut head, &input, false)
+            .expect("a call")
+            .encode(&input, &mut out)
+            .expect("a body");
+        let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+        assert_eq!(sent["sample_rate"], 16000);
+        input.sample_rate = None;
+        out.clear();
+        post(&mut head, &input, false)
+            .expect("a call")
+            .encode(&input, &mut out)
+            .expect("a body");
+        let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+        assert!(sent.get("sample_rate").is_none());
     }
 }

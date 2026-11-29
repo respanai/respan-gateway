@@ -254,6 +254,30 @@ fn take_count(map: &mut Map<String, Value>, key: &str) -> Result<Option<u32>, Fa
         .ok_or_else(|| invalid(key, "must be a whole number"))
 }
 
+/// The integer field `key`, taken from `map`, such as a seed.
+fn take_integer(map: &mut Map<String, Value>, key: &str) -> Result<Option<i64>, Fault> {
+    let number = match map.remove(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(_) => None,
+    };
+    number
+        .map(Some)
+        .ok_or_else(|| invalid(key, "must be a whole number"))
+}
+
+/// The boolean field `key`, taken from `map`: JSON's, or a form's text of
+/// one.
+fn take_flag(map: &mut Map<String, Value>, key: &str) -> Result<Option<bool>, Fault> {
+    match map.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => boolean(&v)
+            .map(Some)
+            .ok_or_else(|| invalid(key, "must be true or false")),
+    }
+}
+
 /// Whether a field says true: JSON's `true`, or a form's `true`.
 fn is_true(v: Option<&Value>) -> bool {
     v.and_then(boolean).unwrap_or(false)
