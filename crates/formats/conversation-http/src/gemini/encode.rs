@@ -10,7 +10,9 @@ use respan_gateway_http::Encoder;
 use respan_gateway_http::bytes::{Bytes, BytesMut};
 use respan_gateway_sse::{event, event_data};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
+use super::decode::Chunk;
 use super::request::is_synthetic;
 use super::{BLOCKED, FINISH, GeminiGenerate, SIGNATURE, USAGE, usage_body};
 
@@ -203,6 +205,16 @@ pub(super) struct EventStream {
     // WARN: a call the gateway ran and its result are dropped.
     steps: GatewaySteps,
     gate: Gate,
+    chunk: Option<PendingChunk>,
+    native_finish: bool,
+}
+
+/// A native frame whose canonical events are still being delivered.
+#[derive(Debug)]
+struct PendingChunk {
+    chunk: Arc<Chunk>,
+    seen: usize,
+    translated: BytesMut,
 }
 
 impl EventStream {
@@ -219,11 +231,7 @@ impl EventStream {
             v.extend(own_fields::<GeminiGenerate>(self.start.as_ref()));
         }
         let mut candidate = Map::new();
-        if !parts.is_empty() || last.is_none() {
-            candidate.insert("content".into(), json!({ "role": "model", "parts": parts }));
-        } else {
-            candidate.insert("content".into(), json!({ "role": "model", "parts": [] }));
-        }
+        candidate.insert("content".into(), json!({ "role": "model", "parts": parts }));
         candidate.insert("index".into(), 0.into());
         let mut blocked = false;
         if let Some(finish) = last {
@@ -345,8 +353,39 @@ impl EventStream {
         if self.steps.leaves_out(reply) {
             return Ok(());
         }
+        if let Some(mut pending) = self.chunk.take() {
+            if pending.chunk.events.get(pending.seen) == Some(reply) {
+                self.write(reply, &mut pending.translated)?;
+                pending.seen += 1;
+                if pending.seen == pending.chunk.events.len() {
+                    self.native_finish |= pending
+                        .chunk
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Output::Finish(_)));
+                    self.gate
+                        .pass(reply, event(None, &pending.chunk.response).as_bytes(), out);
+                } else {
+                    self.gate.pass(reply, &[], out);
+                    self.chunk = Some(pending);
+                }
+                return Ok(());
+            }
+            self.gate.pass(reply, &pending.translated, out);
+        }
         let mut made = BytesMut::new();
-        self.write(reply, &mut made)?;
+        match Chunk::of(reply) {
+            Some(chunk) if !chunk.events.is_empty() => {
+                self.chunk = Some(PendingChunk {
+                    chunk: chunk.clone(),
+                    seen: 0,
+                    translated: BytesMut::new(),
+                });
+                return Ok(());
+            }
+            Some(chunk) => made.extend_from_slice(event(None, &chunk.response).as_bytes()),
+            None => self.write(reply, &mut made)?,
+        }
         self.gate.pass(reply, &made, out);
         Ok(())
     }
@@ -358,8 +397,17 @@ impl EventStream {
     ) -> Result<(), Fault> {
         if end.is_ok() {
             self.gate.release(out);
+            if let Some(pending) = self.chunk.take() {
+                out.extend_from_slice(&pending.translated);
+            }
         }
-        self.write_end(end, out)
+        if !self.native_finish && (end.is_ok() || self.finish.is_some()) {
+            self.finish(out)?;
+        }
+        if let Err(fault) = end {
+            crate::schema::write_error::<GeminiGenerate>(None, fault, out);
+        }
+        Ok(())
     }
 }
 
@@ -385,6 +433,7 @@ impl EventStream {
                 check_usage(&self.usage, USAGE)?;
             }
             Output::Finish(finish) => {
+                self.native_finish = false;
                 reason_of(finish)?;
                 self.finish = Some(finish.clone());
             }
@@ -420,24 +469,5 @@ impl EventStream {
             _ => return Err(unwritable_content()),
         }
         Ok(())
-    }
-
-    fn write_end(&mut self, end: &Result<(), Fault>, out: &mut BytesMut) -> Result<(), Fault> {
-        if let Err(f) = end {
-            // What the provider finished before it broke off is kept.
-            if self.finish.is_some() {
-                self.finish(out)?;
-            }
-            let body = match f
-                .get::<respan_gateway_http::raw::RawReply>()
-                .map(|r| r.0.body())
-            {
-                Some(raw) => String::from_utf8_lossy(raw).into_owned(),
-                None => GeminiGenerate::error_body(f).to_string(),
-            };
-            out.extend_from_slice(event(None, &body).as_bytes());
-            return Ok(());
-        }
-        self.finish(out)
     }
 }
