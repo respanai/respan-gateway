@@ -96,11 +96,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiImages {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let stream = streams(&io, &[GENERATIONS, EDITS], |f| is_true(f.get("stream")));
-        let vendor = io.vendor().map(str::to_owned);
+        let owned = io.owns("provider");
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream, vendor.as_deref()),
+            move |head, input| post(head, input, stream, owned),
             read_response,
         ))
     }
@@ -165,9 +165,9 @@ pub(crate) fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
-    vendor: Option<&str>,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
-    let mut v = fields(input, stream, vendor);
+    let mut v = fields(input, stream, owned);
     let count = match v.get("n") {
         Some(Value::String(count)) => count.trim().parse::<u32>().ok(),
         Some(count) => count.as_u64().and_then(|n| u32::try_from(n).ok()),
@@ -210,13 +210,13 @@ pub(crate) fn post(
 
 /// The fields of a call but its images: its typed fields, then its native
 /// ones.
-fn fields(input: &Input, stream: bool, vendor: Option<&str>) -> Map<String, Value> {
+fn fields(input: &Input, stream: bool, owned: bool) -> Map<String, Value> {
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("prompt".into(), input.prompt.clone().into());
     set(&mut v, "n", input.count);
     set(&mut v, "size", input.size.clone());
-    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), vendor));
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     if stream {
         v.insert("stream".into(), true.into());
     }
@@ -573,7 +573,7 @@ mod tests {
             json!({"mask": body["mask"], "quality": "high"})
         );
         let mut head = http::Request::new(()).into_parts().0;
-        let encoder = post(&mut head, &input, false, None).expect("a call");
+        let encoder = post(&mut head, &input, false, false).expect("a call");
         assert_eq!(head.uri.path(), EDITS);
         assert_eq!(head.headers[http::header::CONTENT_TYPE], "application/json");
         let written = {
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(written, body);
         // Of bytes alone, it is a form, its mask a file.
         input.images.pop();
-        let mut encoder = post(&mut head, &input, false, None).expect("a call");
+        let mut encoder = post(&mut head, &input, false, false).expect("a call");
         let written = encoder.encode_all(&[input]).unwrap_or_default();
         let written = String::from_utf8_lossy(&written);
         assert!(

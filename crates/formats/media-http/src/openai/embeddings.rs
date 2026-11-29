@@ -89,7 +89,7 @@ impl Format<ProviderIo, Output, Input> for OpenAiEmbeddings {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         // How many vectors the call asks for, from the input it was made of.
-        let vendor = io.vendor().map(str::to_owned);
+        let owned = io.owns("provider");
         let asked = Arc::new(OnceLock::new());
         let seen = Arc::clone(&asked);
         Ok(bind_provider(
@@ -97,7 +97,7 @@ impl Format<ProviderIo, Output, Input> for OpenAiEmbeddings {
             NAME,
             move |head, input: &Input| {
                 _ = seen.set(vectors_for(&input.items));
-                post(head, input, vendor.as_deref())
+                post(head, input, owned)
             },
             move |_, _| Some(read_response(asked.get().copied().flatten())),
         ))
@@ -219,14 +219,14 @@ fn text_of(item: &Item) -> Option<&str> {
 fn post(
     head: &mut RequestHead,
     input: &Input,
-    vendor: Option<&str>,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, EMBEDDINGS, "application/json")?;
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("input".into(), items_json(&input.items)?);
     set(&mut v, "dimensions", input.dimensions);
-    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), vendor));
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     Ok(sends(json_bytes(&v)?))
 }
 

@@ -90,11 +90,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiTranscriptions {
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let paths = [TRANSCRIPTIONS, TRANSLATIONS];
         let stream = streams(&io, &paths, |f| is_true(f.get("stream")));
-        let vendor = io.vendor().map(str::to_owned);
+        let owned = io.owns("provider");
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream, vendor.as_deref()),
+            move |head, input| post(head, input, stream, owned),
             |head, _| Some(read_response(head)),
         ))
     }
@@ -128,7 +128,7 @@ fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
-    vendor: Option<&str>,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     let path = match input.task {
         Task::Translate => TRANSLATIONS,
@@ -145,7 +145,7 @@ fn post(
     set(&mut v, "language", input.language.clone());
     set(&mut v, "prompt", input.prompt.clone());
     set(&mut v, "temperature", input.temperature);
-    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), vendor));
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     if stream {
         v.insert("stream".into(), true.into());
     }

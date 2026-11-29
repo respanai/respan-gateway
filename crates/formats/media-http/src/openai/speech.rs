@@ -79,11 +79,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiSpeech {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let stream = streams(&io, &[SPEECH], asks_events);
-        let vendor = io.vendor().map(str::to_owned);
+        let owned = io.owns("provider");
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream, vendor.as_deref()),
+            move |head, input| post(head, input, stream, owned),
             |head, _| Some(read_response(head)),
         ))
     }
@@ -121,7 +121,7 @@ fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
-    vendor: Option<&str>,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, SPEECH, "application/json")?;
     let mut v = Map::new();
@@ -132,7 +132,7 @@ fn post(
     let format = input.audio_format.as_deref().unwrap_or("mp3");
     v.insert("response_format".into(), format.into());
     set(&mut v, "speed", input.speed);
-    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), vendor));
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     if stream {
         v.insert("stream_format".into(), "sse".into());
     }
@@ -377,10 +377,10 @@ mod tests {
             );
             f.insert("user".into(), "u".into());
         });
-        for (vendor, carried) in [(Some("openai"), false), (Some("openrouter"), true)] {
+        for carried in [false, true] {
             let mut head = http::Request::new(()).into_parts().0;
             let mut out = Vec::new();
-            let mut call = post(&mut head, &input, false, vendor).expect("a call");
+            let mut call = post(&mut head, &input, false, carried).expect("a call");
             call.encode(&input, &mut out).expect("a body");
             let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
             assert_eq!(sent.get("provider").is_some(), carried);

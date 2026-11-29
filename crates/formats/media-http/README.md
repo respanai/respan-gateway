@@ -102,7 +102,8 @@ reads of a request. The keys:
 own field.
 
 The OpenAI formats never send `provider` on to a provider, so no vendor sees
-another's settings; the one exception is OpenRouter, whose own field it is.
+another's settings; the one exception is a vendor whose dialect names `provider`
+among its own fields (`Dialect::own_fields`), which is OpenRouter.
 A vendor of an OpenAI format, a dialect of it included, takes the request's
 other extra fields at the top level, and needs no `provider.options` entry.
 

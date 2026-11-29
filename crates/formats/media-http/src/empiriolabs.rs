@@ -232,9 +232,9 @@ impl Format<ProviderIo, image::Output, image::Input> for EmpirioLabsImages {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<image::Output, image::Input>, Fault> {
-        let vendor = io.vendor().map(str::to_owned);
+        let owned = io.owns("provider");
         let call = move |head: &mut RequestHead, input: &image::Input| {
-            images::post(head, input, false, vendor.as_deref())
+            images::post(head, input, false, owned)
         };
         Ok(bind_waited(
             io,

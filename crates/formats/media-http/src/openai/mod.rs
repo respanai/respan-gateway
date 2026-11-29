@@ -85,14 +85,14 @@ impl Form<'_> {
     }
 }
 
-/// A client's native fields as a call to `vendor` carries them: a `provider`
-/// is the gateway's own field (`provider.options`) and goes no further, but
-/// to OpenRouter, whose own it is.
-pub(crate) fn sent_fields<'a>(
-    fields: &'a Map<String, Value>,
-    vendor: Option<&str>,
-) -> std::borrow::Cow<'a, Map<String, Value>> {
-    match fields.contains_key("provider") && vendor != Some("openrouter") {
+/// A client's native fields as a call carries them: a `provider` is the
+/// gateway's own field (`provider.options`) and goes no further, but to a
+/// vendor whose own it is (`owned`, `ProviderIo::owns`).
+pub(crate) fn sent_fields(
+    fields: &Map<String, Value>,
+    owned: bool,
+) -> std::borrow::Cow<'_, Map<String, Value>> {
+    match fields.contains_key("provider") && !owned {
         true => {
             let mut sent = fields.clone();
             sent.remove("provider");
@@ -611,13 +611,11 @@ mod tests {
     }
 
     #[test]
-    fn provider_goes_no_further_but_to_openrouter() {
+    fn provider_goes_no_further_but_to_a_vendor_whose_own_it_is() {
         let fields = serde_json::json!({ "provider": { "options": {} }, "user": "u" });
         let fields = fields.as_object().cloned().unwrap_or_default();
-        for vendor in [None, Some("openai"), Some("minimax")] {
-            let sent = sent_fields(&fields, vendor);
-            assert!(sent.get("provider").is_none() && sent["user"] == "u");
-        }
-        assert!(sent_fields(&fields, Some("openrouter")).contains_key("provider"));
+        let sent = sent_fields(&fields, false);
+        assert!(sent.get("provider").is_none() && sent["user"] == "u");
+        assert!(sent_fields(&fields, true).contains_key("provider"));
     }
 }
