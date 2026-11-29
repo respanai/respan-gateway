@@ -204,6 +204,17 @@ fn a_gemini_function_beside_a_google_tool_still_reaches_another_format() {
             { "type": "web_search_20250305", "name": "web_search" },
         ])
     );
+    let mut added = input.clone();
+    added.tools.push(respan_gateway_conversation::Tool::new(
+        "lookup",
+        Value::Null,
+    ));
+    let sent = GeminiGenerate.encode_request(&added).expect("gemini");
+    assert_eq!(sent["tools"].as_array().map(Vec::len), Some(4));
+    assert_eq!(
+        sent["tools"][3],
+        json!({ "functionDeclarations": [{ "name": "lookup" }] })
+    );
 }
 
 #[test]

@@ -625,8 +625,24 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         write_search::<GeminiGenerate>(provided)?;
         tools.push(json!({ "googleSearch": {} }));
     }
-    // A request of this format keeps its whole list, the kind's part of it too.
-    let tools = native("tools").or_else(|| (!tools.is_empty()).then(|| tools.into()));
+    // A request of this format keeps its whole list, the kind's part of it
+    // too, then any function the list does not name, such as a plugin's.
+    let tools = match native("tools") {
+        Some(Value::Array(mut own)) => {
+            let listed = |name: &Value| {
+                let declared = |t: &Value| t["functionDeclarations"].as_array().cloned();
+                (own.iter().filter_map(declared).flatten()).any(|d| d["name"] == *name)
+            };
+            let added: Vec<Value> = (declarations.into_iter())
+                .filter(|d| !listed(&d["name"]))
+                .collect();
+            if !added.is_empty() {
+                own.push(json!({ "functionDeclarations": added }));
+            }
+            Some(own.into())
+        }
+        own => own.or_else(|| (!tools.is_empty()).then(|| tools.into())),
+    };
     set(v, "tools", tools);
     // WARN: Gemini cannot turn off parallel tool calls; the ask is dropped.
     let mode = match &chat.options.tool_choice {
