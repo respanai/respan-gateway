@@ -62,7 +62,7 @@ mod dropped {
         IgnoredAny::deserialize(d).map(|_| Native::default())
     }
 }
-pub use media::{Media, MediaSource};
+pub use media::{Detail, Media, MediaSource};
 pub use usage::{Totals, Usage};
 
 /// Provider-neutral generation settings, independent of response framing.
@@ -70,8 +70,9 @@ pub use usage::{Totals, Usage};
 #[non_exhaustive]
 pub struct GenerationOptions {
     /// The processing tier asked for, as OpenAI names it.
-    // WARN: Anthropic, Gemini and Converse have tiers under fields of their
-    // own (Anthropic's names differ too); they drop it.
+    // WARN: Gemini says `default`, `flex` and `priority` alone; Anthropic and
+    // Converse have tiers under fields of their own (Anthropic's names differ
+    // too), and drop it.
     pub service_tier: Option<String>,
     /// Maximum generated tokens.
     pub max_output_tokens: Option<u64>,
@@ -79,6 +80,22 @@ pub struct GenerationOptions {
     pub temperature: Option<f64>,
     /// Nucleus sampling cutoff.
     pub top_p: Option<f64>,
+    /// Sampling from only the `top_k` likeliest tokens.
+    // WARN: Chat Completions and Responses have none, and Converse has one
+    // only for a Claude.
+    pub top_k: Option<u64>,
+    /// A seed, for samples that repeat.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini takes
+    // only one of 32 bits.
+    pub seed: Option<i64>,
+    /// A penalty on each token already in the answer.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini's
+    // models refuse one.
+    pub presence_penalty: Option<f64>,
+    /// A penalty on each token by how often it is already in the answer.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini's
+    // models refuse one.
+    pub frequency_penalty: Option<f64>,
     /// How hard the model thinks before it answers.
     pub reasoning: Option<Reasoning>,
     /// Stop sequences.
@@ -151,6 +168,9 @@ pub enum Effort {
     /// More thinking than [`Effort::High`].
     // WARN: Gemini has none.
     XHigh,
+    /// The most thinking the model can do.
+    // WARN: Chat Completions writes its nearest, `xhigh`, and Gemini `high`.
+    Max,
 }
 
 /// A common structured-output requirement.
@@ -169,6 +189,10 @@ pub enum ResponseFormat {
         description: Option<String>,
         /// JSON Schema definition.
         schema: Value,
+        /// Whether the answer must hold to the schema exactly.
+        // WARN: only OpenAI's two formats say it; Anthropic, Gemini and
+        // Converse hold the answer to the schema, and drop it.
+        strict: Option<bool>,
     },
 }
 
@@ -425,12 +449,37 @@ impl Tool {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ProviderTool {
-    /// A search of the web. What bounds it, such as its domains, is its
-    /// format's `native`, which only that format sends.
+    /// A search of the web, bounded by its domains and where the user is.
+    /// What else bounds it is its format's `native`, which only that format
+    /// sends.
     WebSearch {
+        /// The only domains searched, if any.
+        // WARN: Chat Completions and Gemini have none.
+        allowed_domains: Vec<String>,
+        /// Domains not searched.
+        // WARN: only Anthropic has them.
+        blocked_domains: Vec<String>,
+        /// Roughly where the user is, for local results.
+        // WARN: Gemini has none.
+        user_location: Option<Location>,
         /// Its fields the kind has no place for.
         native: Native,
     },
+}
+
+/// Roughly where someone is, each part as its vendors name it: a city, a
+/// region, an ISO 3166-1 country code and an IANA time zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Location {
+    /// The city.
+    pub city: Option<String>,
+    /// The region or state.
+    pub region: Option<String>,
+    /// The two-letter country code.
+    pub country: Option<String>,
+    /// The time zone.
+    pub timezone: Option<String>,
 }
 
 /// Whether, or which, tool the model must call.
@@ -445,6 +494,16 @@ pub enum ToolChoice {
     Required,
     /// The tool of this name.
     Tool(String),
+    /// A tool of these names alone, if the model calls one, or, `required`,
+    /// one of them.
+    // WARN: Anthropic and Converse cannot narrow the tools, and Gemini only
+    // when a call is required: they write `Auto` or `Required`.
+    Allowed {
+        /// The tools it may call.
+        names: Vec<String>,
+        /// Whether it must call one.
+        required: bool,
+    },
 }
 
 impl From<&str> for Content {
