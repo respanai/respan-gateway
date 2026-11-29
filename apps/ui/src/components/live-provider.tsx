@@ -57,7 +57,6 @@ export function LiveProvider({ children }: { children: ReactNode }) {
           headers: { accept: "text/event-stream" },
         });
         if (!res.body) throw new Error("event stream has no body");
-        attempt = 0;
         setMode("live");
         // Catch up on anything that happened before the stream opened.
         void queryClient.invalidateQueries({ queryKey: queryKeys.requests });
@@ -68,7 +67,11 @@ export function LiveProvider({ children }: { children: ReactNode }) {
           } catch {
             // A malformed event is skipped; the next poll or event repairs it.
           }
-        }, feed);
+        }, () => {
+          // A successful HTTP status alone can still leave the stream empty.
+          attempt = 0;
+          feed();
+        });
       } catch {
         // Fall through to polling and a retry.
       }
