@@ -86,6 +86,26 @@ describe("VideoTab", () => {
     expect(polls(calls)).toHaveLength(1);
   });
 
+  it("retries a failed status check without starting another video", async () => {
+    const calls = serve({
+      "GET /v1/models": models,
+      "POST /v1/videos": job("queued"),
+      "GET /v1/videos/v_1": poll(
+        () => json({ error: { message: "temporarily unavailable" } }, 502),
+        job("completed"),
+      ),
+      "GET /v1/videos/v_1/content": mp4,
+    });
+    create();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Lost track of the job");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const posts = () => calls.filter((c) => c.key === "POST /v1/videos");
+    await waitFor(() => expect(posts().length + polls(calls).length).toBeGreaterThan(2));
+    expect(posts()).toHaveLength(1);
+    expect(polls(calls)).toHaveLength(2);
+    expect(await screen.findByLabelText("Generated video")).toBeInTheDocument();
+  });
+
   it("offers a retry of the download when a finished video's file fails", async () => {
     let attempts = 0;
     const calls = serve({
