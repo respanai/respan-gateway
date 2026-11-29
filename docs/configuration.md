@@ -178,6 +178,10 @@ from a price you declare:
 pricing = { input = 1.0, output = 2.0, cached_input = 0.5 }   # $ per million tokens
 ```
 
+The gateway also lists declared models at `GET /v1/models`, including models
+from WebSocket-only providers that have no HTTP model endpoint. Set
+`kind = "realtime"` when the model name does not indicate its kind.
+
 A request's cost is the sum over its calls, retries and tool-loop steps
 included. The request log and the UI show it.
 
