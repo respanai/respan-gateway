@@ -37,10 +37,11 @@ const OPTIONS: [Setting; 7] = [
 /// The text and model, the voice (as `voice_setting.voice_id`), speed (as
 /// `voice_setting.speed`) and audio format (as `audio_setting.format`) are
 /// its body, with the input's native fields: `voice_setting` and
-/// `audio_setting` ones, such as `vol`, `pitch` and `sample_rate`, join
-/// theirs, the rest, such as `language_boost`, sit at the top. A voice is
+/// `audio_setting` ones, such as `vol` and `pitch`, join theirs, the rest,
+/// such as `language_boost`, sit at the top; the input's `sample_rate` is
+/// `audio_setting.sample_rate`. A voice is
 /// needed; an audio format of `mp3` (unless asked), `pcm`, `flac`, `wav` or
-/// `opus` (`pcm` and `opus` at 24 kHz unless a `sample_rate` is native, as
+/// `opus` (`pcm` and `opus` at 24 kHz unless a `sample_rate` is asked, as
 /// MiniMax refuses Opus at its own 32 kHz), and no `instructions`: another
 /// is refused, 400, before the call. Speech asked as `mp3`, `pcm` or `opus`
 /// is streamed; `wav` (whose streamed header has no length) and `flac` are
@@ -130,6 +131,7 @@ fn post(
     voice_setting.insert("voice_id".into(), voice.into());
     set(&mut voice_setting, "speed", input.speed);
     audio_setting.insert("format".into(), format.into());
+    set(&mut audio_setting, "sample_rate", input.sample_rate);
     if matches!(format, "pcm" | "opus") {
         // MiniMax's own 32 kHz is refused for Opus, and is not OpenAI's 24 kHz PCM.
         audio_setting.entry("sample_rate").or_insert(24000.into());
@@ -278,6 +280,22 @@ mod tests {
         );
         input.audio_format = Some("wav".into());
         assert_eq!(sent(&input).expect("a call")["stream"], false);
+    }
+
+    #[test]
+    fn a_sample_rate_is_the_audio_settings() {
+        let mut input = Input::new("hi");
+        input.voice = Some("narrator".into());
+        input.audio_format = Some("pcm".into());
+        input.sample_rate = Some(16000);
+        let v = sent(&input).expect("a call");
+        assert_eq!(v["audio_setting"]["sample_rate"], 16000);
+        input.audio_format = None;
+        let v = sent(&input).expect("a call");
+        assert_eq!(
+            v["audio_setting"],
+            json!({"format": "mp3", "sample_rate": 16000})
+        );
     }
 
     #[test]

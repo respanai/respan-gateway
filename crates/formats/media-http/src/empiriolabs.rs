@@ -4,7 +4,7 @@
 //! ([`EmpirioLabsImages`]).
 
 use crate::edge::{
-    Step, bind_jobs, bind_waited, dimensions, ended_as, gets, job_error, job_in, job_of,
+    Step, bind_jobs, bind_waited, derived, dimensions, ended_as, gets, job_error, job_in, job_of,
     nearest_ratio, posts, unsupported, video_at,
 };
 use crate::openai::OpenAiVideos;
@@ -54,10 +54,12 @@ const ASPECTS: [(u32, u32); 8] = [
 ///
 /// A creation needs a model (`pixverse-v5`); its `seconds` go as its
 /// `duration`, its reference image, a URL or a data URL of its bytes, as its
-/// `image`, its `size` as a `resolution` and an `aspect_ratio`, and its
-/// native fields of this format, such as `generate_audio` or `mode`, as
-/// they are, which fill what the `size` does not say (its own wins over a
-/// native `resolution` or `aspect_ratio`). A `size` whose short side is not
+/// `image`, its `generate_audio` as the model's own audio switch (`audio` on
+/// Pixverse v5.6 and Wan 2.6 and 3.0, `generate_audio_switch` on Pixverse
+/// v6, `generate_audio` on Seedance 2, `sound` on Kling v3 and O3; a model
+/// with none is sent none), its `aspect_ratio` and `resolution` as they are, else its `size`
+/// as those, and its native fields of this format, such as `mode`, as they
+/// are, which fill what neither says. A `size` whose short side is not
 /// one its models document (360, 480, 540, 720, 768 or 1080) or whose shape
 /// is not a documented ratio (16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3 or 21:9) is
 /// refused, 400, before any call; a model that lacks the resolution
@@ -136,10 +138,15 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
     v.insert("model".into(), model.into());
     v.insert("prompt".into(), create.prompt.clone().into());
     set(&mut v, "duration", create.seconds);
-    if let Some(size) = &create.size {
-        let (resolution, aspect) = shape_of(size)?;
-        v.insert("resolution".into(), resolution.into());
-        v.insert("aspect_ratio".into(), aspect.into());
+    let said = (create.resolution.is_some(), create.aspect_ratio.is_some());
+    let shape = derived(create.size.as_deref(), said, shape_of)?;
+    let resolution = (create.resolution.as_ref()).map(|r| r.to_ascii_lowercase());
+    let resolution = resolution.or(shape.as_ref().map(|(r, _)| r.clone()));
+    let aspect = (create.aspect_ratio.clone()).or(shape.map(|(_, a)| a));
+    set(&mut v, "resolution", resolution);
+    set(&mut v, "aspect_ratio", aspect);
+    if let Some(switch) = audio_switch(model) {
+        set(&mut v, switch, create.generate_audio);
     }
     set(&mut v, "image", create.reference.as_ref().map(media_url));
     pass::<OpenAiVideos>(
@@ -151,6 +158,22 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
     )?;
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
+}
+
+/// The key of a model's audio switch, a boolean, if it has one: the models'
+/// own documented names, matched on the id or an alias, its separators
+/// left out.
+fn audio_switch(model: &str) -> Option<&'static str> {
+    let id: String = model.chars().filter(char::is_ascii_alphanumeric).collect();
+    let id = id.to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|n| id.contains(n));
+    match () {
+        _ if has(&["seedance20", "seedance25"]) => Some("generate_audio"),
+        _ if has(&["pixversev6", "pixversec1"]) => Some("generate_audio_switch"),
+        _ if has(&["pixversev56", "wan26", "wan30"]) => Some("audio"),
+        _ if ["klingv3", "klingklingv3", "klingo3"].contains(&id.as_str()) => Some("sound"),
+        _ => None,
+    }
 }
 
 /// Its resolution and aspect ratio of a size `WxH`: the resolution is the
@@ -302,6 +325,54 @@ mod tests {
         let mut out = Vec::new();
         read_job(Bytes::from(raw.to_string()), &mut out).expect("read");
         out
+    }
+
+    #[test]
+    fn generated_audio_is_the_models_own_switch() {
+        let body = |model: &str| {
+            let mut create = Create::new("a wave");
+            create.model = Some(model.into());
+            create.generate_audio = Some(false);
+            Value::Object(create_body(&create, None).expect("written"))
+        };
+        assert_eq!(body("pixverse-v5.6")["audio"], false);
+        assert_eq!(body("pixverse-v5-6")["audio"], false);
+        assert_eq!(body("pixverse/v6")["generate_audio_switch"], false);
+        assert_eq!(body("seedance-2.0-pro")["generate_audio"], false);
+        assert_eq!(body("alibaba/wan-2.6")["audio"], false);
+        assert_eq!(body("kling-v3")["sound"], false);
+        let none = [
+            "pixverse-v5",
+            "kling-3-0-turbo",
+            "minimax-h3",
+            "kling-v3-motion-control",
+        ];
+        for model in none {
+            let sent = body(model);
+            for key in ["audio", "generate_audio", "generate_audio_switch", "sound"] {
+                assert!(sent.get(key).is_none(), "{model} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_kinds_shape_is_written_as_given_and_a_size_fills_the_rest() {
+        let mut create = Create::new("a wave");
+        create.model = Some("pixverse-v5".into());
+        create.size = Some("1280x720".into());
+        create.aspect_ratio = Some("1:1".into());
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        assert_eq!(body["aspect_ratio"], "1:1");
+        assert_eq!(body["resolution"], "720p");
+        create.resolution = Some("1080P".into());
+        create.size = Some("odd".into());
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        assert_eq!(body["resolution"], "1080p");
+        create.aspect_ratio = None;
+        assert!(
+            create_body(&create, None).is_ok(),
+            "a size none can say is ignored"
+        );
     }
 
     #[test]

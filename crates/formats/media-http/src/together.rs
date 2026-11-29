@@ -6,7 +6,7 @@ use crate::edge::{
 };
 use crate::openai::OpenAiVideos;
 use crate::options::{Setting, pass};
-use respan_gateway_conversation_http::fields::{media_url, merge_missing};
+use respan_gateway_conversation_http::fields::{media_url, merge_missing, set};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::request::Parts as RequestHead;
@@ -40,9 +40,9 @@ const VIDEOS: &str = "/v2/videos";
 /// A creation needs a model (`google/veo-3.1-lite`); its `seconds` go as
 /// they are, as text, its `size` as its `width` and `height`, its reference
 /// image, a URL or a data URL of its bytes, as the first of the media's
-/// `frame_images`, and its native fields of this format, such as
-/// `resolution`, `ratio`, `generate_audio` or `negative_prompt`, as they
-/// are.
+/// `frame_images`, its `aspect_ratio` as a `ratio`, its `resolution`,
+/// `generate_audio`, `negative_prompt` and `seed` as they are, and its
+/// native fields of this format as they are.
 ///
 /// A job's id is Together's after `together_`. It is `queued`, `in_progress`,
 /// `completed` once its video is made, or `failed` with the error Together
@@ -124,6 +124,11 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
         v.insert("width".into(), width.into());
         v.insert("height".into(), height.into());
     }
+    set(&mut v, "ratio", create.aspect_ratio.clone());
+    set(&mut v, "resolution", create.resolution.clone());
+    set(&mut v, "generate_audio", create.generate_audio);
+    set(&mut v, "negative_prompt", create.negative_prompt.clone());
+    set(&mut v, "seed", create.seed);
     if let Some(reference) = &create.reference {
         let frame = json!({ "input_image": media_url(reference), "frame": "first" });
         v.insert("media".into(), json!({ "frame_images": [frame] }));
@@ -180,6 +185,21 @@ mod tests {
         let mut out = Vec::new();
         read_job(Bytes::from(raw.to_string()), &mut out).expect("read");
         out
+    }
+
+    #[test]
+    fn the_kinds_shape_audio_prompt_and_seed_are_written_as_given() {
+        let mut create = Create::new("a wave");
+        create.model = Some("google/veo-3.1-lite".into());
+        create.aspect_ratio = Some("9:16".into());
+        create.resolution = Some("720p".into());
+        create.generate_audio = Some(false);
+        create.negative_prompt = Some("blur".into());
+        create.seed = Some(5);
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        let want = json!({ "model": "google/veo-3.1-lite", "prompt": "a wave", "ratio": "9:16",
+            "resolution": "720p", "generate_audio": false, "negative_prompt": "blur", "seed": 5 });
+        assert_eq!(body, want);
     }
 
     #[test]

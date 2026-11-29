@@ -150,9 +150,9 @@ impl Dialect for OpenRouterImages {
 
 /// `input` with its images in `input_references`, and no mask.
 fn referenced(input: &mut image::Input) -> Result<(), Fault> {
+    // WARN: OpenRouter takes no mask; it is dropped.
+    input.mask = None;
     input.native = OpenAiImages::with_fields(&input.native, |fields| {
-        // WARN: OpenRouter takes no mask; it is dropped.
-        fields.shift_remove("mask");
         if !input.images.is_empty() {
             let references = input
                 .images
@@ -278,9 +278,8 @@ mod tests {
             "image/png",
             MediaSource::Url("https://a.example/cat.png".into()),
         )];
-        let mask = json!({ "mask": { "image_url": "https://a.example/mask.png" } });
-        input.native =
-            OpenAiImages::with_fields(&input.native, |f| *f = from_value(mask).expect("an object"));
+        let mask = MediaSource::Url("https://a.example/mask.png".into());
+        input.mask = Some(Media::new("image/png", mask));
         referenced(&mut input).expect("taken");
         assert!(input.images.is_empty());
         let fields = OpenAiImages::fields(&input.native);
@@ -288,7 +287,7 @@ mod tests {
             fields["input_references"],
             json!([{ "type": "image_url", "image_url": { "url": "https://a.example/cat.png" } }])
         );
-        assert!(!fields.contains_key("mask"), "a mask is dropped");
+        assert!(input.mask.is_none(), "a mask is dropped");
     }
 
     #[test]

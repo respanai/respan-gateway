@@ -5,7 +5,7 @@ use super::says_error;
 use crate::edge::{bind_jobs, ended_as, gets, job_error, job_of, posts, unsupported, video_at};
 use crate::openai::OpenAiVideos;
 use crate::options::{Setting, pass};
-use respan_gateway_conversation_http::fields::{media_url, merge_missing, set};
+use respan_gateway_conversation_http::fields::{invalid, media_url, merge_missing, set};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::{HeaderName, HeaderValue};
@@ -41,7 +41,8 @@ const SYNTHESIS: &str = "/services/aigc/video-generation/video-synthesis";
 /// A creation needs a model (`wan2.2-t2v-plus`). Its prompt and reference
 /// image, a URL or a data URL of its bytes, are the `input`'s `prompt` and
 /// `img_url`; its `seconds` and `size` (written `832*480`) the
-/// `parameters`' `duration` and `size`. Its native fields of this format
+/// `parameters`' `duration` and `size`, its `negative_prompt` the `input`'s
+/// and its `seed` a parameter. Its native fields of this format
 /// are the body's, an `input` or `parameters` object laid into those
 /// field by field, such as `negative_prompt` or `resolution`.
 ///
@@ -130,8 +131,20 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
         "img_url",
         create.reference.as_ref().map(media_url),
     );
+    set(
+        &mut input,
+        "negative_prompt",
+        create.negative_prompt.clone(),
+    );
     let mut parameters = Map::new();
     set(&mut parameters, "duration", create.seconds);
+    if let Some(seed) = create.seed {
+        let seed = u32::try_from(seed)
+            .ok()
+            .filter(|seed| *seed <= i32::MAX as u32)
+            .ok_or_else(|| invalid("seed", "must be between 0 and 2147483647"))?;
+        parameters.insert("seed".into(), seed.into());
+    }
     let size = create.size.as_ref().map(|size| size.replace('x', "*"));
     set(&mut parameters, "size", size);
     let mut v = Map::new();
@@ -201,6 +214,19 @@ mod tests {
         let mut out = Vec::new();
         read_job(Bytes::from(raw.to_string()), &mut out).expect("read");
         out
+    }
+
+    #[test]
+    fn a_negative_prompt_and_a_seed_are_the_tasks() {
+        let mut create = Create::new("a wave");
+        create.model = Some("wan2.2-t2v-plus".into());
+        create.negative_prompt = Some("blur".into());
+        create.seed = Some(7);
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        assert_eq!(body["input"]["negative_prompt"], "blur");
+        assert_eq!(body["parameters"]["seed"], 7);
+        create.seed = Some(-1);
+        assert!(create_body(&create, None).is_err());
     }
 
     #[test]

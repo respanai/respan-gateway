@@ -32,14 +32,21 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   and `stream_format` are framing, not part of an `Input`.
 - An edit goes to `/images/edits` as a form of its images' bytes, or in JSON
   if one, or the mask, is a URL. An image a client names by file id cannot be
-  relayed and is refused. The mask is `openai-images`' native field
-  (`mask: {"image_url"}`, a data URL of a form's file): another format drops
-  it.
+  relayed and is refused. The mask is the image kind's `mask`
+  (`mask: {"image_url"}`, a data URL of a form's file, or a form's file).
 - An answer's image is of its `output_format`, else of the type its bytes
   say, else PNG.
-- An image request's `quality`, `output_format` and `user`, and an answer's
-  `created`, `revised_prompt` and streamed partial images, are
-  `openai-images`' native fields: another format drops them.
+- An image request's `aspect_ratio`, `resolution`, `seed`,
+  `negative_prompt` and `output_format` (extra keys compatible vendors take
+  under the kind's names) are the kind's, and written back under the same
+  names; its `quality` and `user`, and an answer's `created`,
+  `revised_prompt` and streamed partial images, are `openai-images`' native
+  fields: another format drops them.
+- A video request's `aspect_ratio`, `resolution`, `generate_audio`,
+  `negative_prompt` and `seed`, a speech request's `sample_rate` and an
+  embeddings request's `input_type` (`query`, `document`, `classification`
+  or `clustering`) are read the same way, and written back under the same
+  names.
 - A file's type is its part's, unless that says none or
   `application/octet-stream`, which OpenAI refuses for images; then its
   name's, then its first bytes'.
@@ -123,7 +130,9 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 
 - A call is `POST /models/{model}:generateContent`, one user turn of the
   images to edit (`inlineData`, or `fileData` for one named by URL) and the
-  prompt. Its `size` is the `imageConfig` of the nearest aspect ratio
+  prompt. Its `aspect_ratio` is the `imageConfig`'s `aspectRatio` and its
+  `resolution` the `imageSize` (`1K`, `2K`, `4K`), as given; what they do
+  not say its `size` does, as the nearest aspect ratio
   Gemini draws (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9;
   within 5%, else 400), with an `imageSize` of `2K` or `4K` above 1K; its
   count `candidateCount`, which Gemini's image models refuse above 1. As
@@ -135,8 +144,9 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 - A client of it, served by any provider of the kind: a `POST` to
   `.../models/{model}:generateContent` or `:streamGenerateContent`, one
   user turn of text and images; a history is refused, 400.
-  `generationConfig`'s `candidateCount` is the count, its `imageConfig`
-  of one of those aspect ratios (and `1K`, `2K` or `4K`) a size, about
+  `generationConfig`'s `candidateCount` is the count, its `imageConfig`'s
+  `aspectRatio` and `imageSize` the `aspect_ratio` and `resolution`, and, of
+  one of those aspect ratios (and `1K`, `2K` or `4K`), a size too, about
   Gemini's own (`1248x832` for 3:2); `responseModalities` is dropped, as
   the answer is images; the rest of it, and the body's other fields, are
   this format's native fields. The answer is one candidate of the images
@@ -154,10 +164,10 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 
 - A `Create` needs a Gemini Omni model (`gemini-omni-*`, else 400) and is
   `POST /interactions`: its prompt, after its reference image if any, the
-  `input`, its `size` the `response_format`'s `aspect_ratio` and `resolution`
-  (with no size, its native `aspectRatio` and `resolution`; 16:9 or 9:16,
-  else 400), its `seconds` the `duration` (`"8s"`); its other native fields
-  (`negativePrompt`, `personGeneration`) have no place, so they are dropped.
+  `input`, its `aspect_ratio` and `resolution` the `response_format`'s as
+  given, else its `size` those (16:9 or 9:16, else 400), its `seconds` the
+  `duration` (`"8s"`); its other native fields (`negativePrompt`,
+  `personGeneration`) have no place, so they are dropped.
   Its video is a file of the Files API, asked at a URI, and the file is its
   job: its name, `files/{id}`, in unpadded base64url after `omni_`
   (`GeminiOmni::job_id`, `GeminiOmni::file`), as a path segment holds it.
@@ -178,9 +188,9 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 - A client of it, served by any provider of the kind, in the Gemini API's
   long-running operation dialect: it creates with
   `POST .../models/{model}:predictLongRunning` (one instance; its prompt,
-  its base64 `image`; `aspectRatio` and `resolution` read as a size,
-  `durationSeconds` as seconds, its other parameters kept as `gemini-omni`
-  native fields). A job is answered as an operation named
+  its base64 `image`; `aspectRatio`, `resolution` and `negativePrompt` read
+  as the kind's, the first two as a size too, `durationSeconds` as seconds,
+  its other parameters kept as `gemini-omni` native fields). A job is answered as an operation named
   `models/{model}/operations/{job id}`, polled at `GET .../{name}`, so a
   follow-up reaches the job's provider by its id; done, it names its video
   at the gateway, `GET .../files/{job id}:download?alt=media`, never the
@@ -196,9 +206,10 @@ generation, as a provider only, its key a bearer token. Its job ids start
 `gen-vid-`, which `video::VideoJobs` routes a follow-up by.
 
 - `POST /videos` makes a job: the kind's `seconds` go as `duration`, its
-  `size` as it is, its reference image, a URL or a data URL of its bytes, as
-  the first of the `frame_images`, and its `openrouter-videos` native fields
-  (`resolution`, `aspect_ratio`, `generate_audio`, `seed`) as they are.
+  `size` as it is, its `aspect_ratio`, `resolution`, `generate_audio` and
+  `seed` as they are (it takes no negative prompt), its reference image, a
+  URL or a data URL of its bytes, as the first of the `frame_images`, and
+  its `openrouter-videos` native fields as they are.
 - `GET /videos/{id}` polls it: `pending` is `queued`, `in_progress`,
   `completed` and `failed` are the kind's, its error a string; `cancelled`
   and `expired` are `failed`, with that as the error unless one is said; its
@@ -220,9 +231,10 @@ Together's after `together_`, which `video::VideoJobs` routes a follow-up by.
 
 - `POST /v2/videos` makes a job: the kind's `seconds` go as they are, as
   text, its `size` as `width` and `height`, its reference image, a URL or a
-  data URL of its bytes, as the first of the media's `frame_images`, and its
-  `together-videos` native fields (`resolution`, `ratio`, `generate_audio`,
-  `negative_prompt`, `seed`) as they are.
+  data URL of its bytes, as the first of the media's `frame_images`, its
+  `aspect_ratio` as `ratio`, its `resolution`, `generate_audio`,
+  `negative_prompt` and `seed` as they are, and its `together-videos` native
+  fields as they are.
 - `GET /v2/videos/{id}` polls it: `queued`, `in_progress`, `completed` and
   `failed` are the kind's, its error `{code, message}`; `cancelled` is
   `failed`, with that as the error unless one is said; its model, size and length
@@ -279,11 +291,15 @@ a follow-up by.
 
 - `POST /v1/videos/generations` makes a job: the kind's `seconds` go as its
   `duration`, its reference image, a URL or a data URL of its bytes, as its
-  `image`, its `size` as a `resolution` (`<short side>p`, for 360, 480,
+  `image`, its `resolution` and `aspect_ratio` as they are, else its `size`
+  as a `resolution` (`<short side>p`, for 360, 480,
   540, 720, 768 or 1080) and an `aspect_ratio` (16:9, 9:16, 1:1, 4:3, 3:4,
   3:2, 2:3 or 21:9, the nearest within 5%), and its `empiriolabs-videos`
-  native fields (`generate_audio`, `mode`, and a `resolution` or
-  `aspect_ratio` the `size` does not say) as they are. Any other `size` is
+  native fields (`mode`) as they are. Its audio switch is named by model, so
+  `generate_audio` is written as the model's own (`audio` on Pixverse v5.6
+  and Wan 2.6 and 3.0, `generate_audio_switch` on Pixverse v6 and C1,
+  `generate_audio` on Seedance 2, `sound` on Kling v3 and O3), and is not
+  sent to a model with none. Any other `size` is
   refused, 400, before any call; a model that lacks the
   resolution answers with its own error.
 - `GET /v1/jobs/{id}` polls it: `processing`, `completed` and `failed` are
@@ -303,8 +319,9 @@ are Z.ai's after `zai_`, which `video::VideoJobs` routes a follow-up by.
 
 - `POST /videos/generations` makes a job: the kind's `seconds` go as
   `duration` and its `size` as `size`, as they are, its reference image, a
-  URL or a data URL of its bytes, as `image_url`, and its `zai-videos`
-  native fields (`quality`, `with_audio`, `fps`) as they are.
+  URL or a data URL of its bytes, as `image_url`, `generate_audio` as
+  `with_audio`, and its `zai-videos` native fields (`quality`, `fps`) as
+  they are.
 - `GET /async-result/{id}` polls it: `PROCESSING`, `SUCCESS` and `FAIL` are
   the kind's; the `url` of its `video_result` is its video.
 - It serves the video only at that URL, so content is refused, 400
@@ -335,12 +352,14 @@ which `video::VideoJobs` routes a follow-up by.
 
 - `POST /v2/video_generation` makes a job: the kind's `seconds` go as its
   `duration`, its prompt as the `text` of its `content`, its reference image
-  as the `first_frame` image there, its `size` as a `ratio` and a
+  as the `first_frame` image there, its `aspect_ratio` as `ratio`, its
+  `resolution` (upper case) and `generate_audio` as they are, else its
+  `size` as a `ratio` and a
   `resolution` (`480P` or `768P` by its short side, the ratio the one of
   MiniMax's nearest, within 5%: 864x480 is 16:9, 480P), and its
-  `minimax-videos` native fields (`resolution`, `ratio`, `generate_audio`,
-  `extra`) as they are, where the `size` has not said them. Any other
-  `size` is refused, 400, before any call.
+  `minimax-videos` native fields (`extra`) as they are. A `size` MiniMax
+  does not make is refused, 400, before any call, unless the request says
+  both `aspect_ratio` and `resolution`.
 - `GET /v2/query/video_generation/{id}` polls it: `queued`, `running`,
   `succeeded` and `failed` are the kind's, its error `{code, message}`;
   `cancelled` is `failed`, with that as the error unless one is said. The
@@ -360,7 +379,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   goes inline from its bytes (`inlineData`), or from its URL for Gemini to
   fetch (`fileData`) with its type, which may be a family's wildcard such as
   `image/*`; a URL of no type at all is refused, 400, before the call. An
-  item's native fields, such as `taskType`, go in its request.
+  item's native fields, such as `title`, go in its request; the `input_type`
+  is each request's `taskType` (`query` is `RETRIEVAL_QUERY`, `document`
+  `RETRIEVAL_DOCUMENT`, with `classification` and `clustering`).
 - Usage is `usageMetadata`'s `promptTokenCount`, which Gemini reports for
   some models only (not `gemini-embedding-001`); its OpenAI-compatible
   endpoint reports none. `promptTokenDetails` are the input tokens of each
@@ -372,8 +393,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   `:batchEmbedContents`, its `requests`. A request's `content` is an item:
   a text if it is one `text` part and says no more, else parts (`text`,
   `inlineData`, `fileData`). An `outputDimensionality` every request says
-  is the `dimensions`; a request's other fields, such as `taskType` and
-  `title`, and sizes that differ between requests, stay its item's, for a
+  is the `dimensions`, and a `taskType` every request says, if the kind has
+  it, the `input_type`; a request's other fields, such as `title`, and sizes
+  or task types that differ between requests, stay its item's, for a
   Gemini provider only: another provider is not sent them. The answer is
   `embedding`, or `embeddings`, and the usage as `usageMetadata`.
 
@@ -382,8 +404,10 @@ embedding models on InvokeModel, `POST /model/{model}/invoke`, as a provider
 only, its key a Bedrock API key as a bearer token.
 
 - Cohere Embed (`cohere.embed-*`) embeds every text in one call as a
-  `search_document`: a client's `input_type` is another format's native
-  field, so it is dropped; v4 takes `dimensions` as `output_dimension`.
+  `search_document` unless the request's `input_type` says another (`query`
+  is a `search_query`, with `classification` and `clustering`); v4 takes
+  `dimensions` as `output_dimension`. Titan has no input type, so one is
+  dropped.
 - Titan Text (`amazon.titan-embed-text-*`) and Titan Multimodal's texts
   (`amazon.titan-embed-image-v1`) embed one text per call, so a request of
   several is refused, 400; v2 and Multimodal take `dimensions`.
@@ -398,8 +422,9 @@ models on InvokeModel, `POST /model/{model}/invoke`, as a provider only, its
 key a Bedrock API key as a bearer token.
 
 - Stable Image Core and Ultra and Stable Diffusion 3.5 Large
-  (`stability.*`) draw from a prompt, with the nearest `aspect_ratio` of the
-  request's `size` (within 5%, else 400; `auto` sends none). Stable
+  (`stability.*`) draw from a prompt, with the request's `aspect_ratio` as
+  given, else the nearest of its `size` (within 5%, else 400; `auto` sends
+  none). Stable
   Diffusion 3.5 Large (with `mode`) and Ultra take an edit as an
   image-to-image, Core takes none.
 - The Image Services (`stability.stable-*`: inpaint, outpaint, erase object,
@@ -407,14 +432,13 @@ key a Bedrock API key as a bearer token.
   style guide, control sketch and structure, and the fast, creative and
   conservative upscales) edit the first image, sent as `image` (style
   transfer's `init_image`, with the second as `style_image`), and take no
-  generation. A mask, a `mask` native field as OpenAI's edits have it, goes as
-  `mask` to inpaint and erase, and is refused by the rest: it is Stability's,
-  white where it paints. An edit's `size` is dropped, but for style guide's
+  generation. The request's `mask` goes as `mask` to inpaint and erase, and is
+  refused by the rest: it is Stability's, white where it paints. An edit's `size` is dropped, but for style guide's
   `aspect_ratio`; the prompt is dropped where a service takes none (erase,
   remove background, fast upscale).
-- Stability's own fields are native fields of the request, sent as they are,
-  a form's numbers as numbers: `output_format`, `seed`, `negative_prompt`,
-  `style_preset`, `strength`, `search_prompt`, `select_prompt`, `grow_mask`,
+- The request's `seed`, `negative_prompt` and `output_format` are sent as
+  they are, and Stability's own fields are native fields of the request,
+  sent as they are, a form's numbers as numbers: `style_preset`, `strength`, `search_prompt`, `select_prompt`, `grow_mask`,
   `left`, `right`, `up`, `down`, `creativity`, `control_strength`,
   `fidelity`, `composition_fidelity`, `style_strength` and `change_strength`.
   Other fields of another format, such as a `quality` or `user`, are dropped.
@@ -438,8 +462,8 @@ its key a bearer token.
 - Speech (`qwen-audio-3.*-tts-*`) is a `POST` to
   `/services/audio/tts/SpeechSynthesizer`, asked to stream
   (`X-DashScope-SSE: enable`), as its whole answer names the audio at a URL.
-  The text, voice, `instructions` (as `instruction`), speed (as `rate`) and
-  audio format, `mp3` unless asked, are its `input`. Each event's base64
+  The text, voice, `instructions` (as `instruction`), speed (as `rate`),
+  `sample_rate` and audio format, `mp3` unless asked, are its `input`. Each event's base64
   `output.audio.data` is the next chunk of audio; the last event's
   (`finish_reason: "stop"`) usage is its tokens, the rest of it, such as
   the `characters` some models bill, a native `{"usage": {..}}`. A request
@@ -468,9 +492,8 @@ as for any other image.
   the images to edit, each a URL or a data URL of its bytes, then the
   prompt as text. Its `parameters` are the count as `n`, one unless asked
   (Wan makes four otherwise), the `size` as `1024*768` (`auto` sends none),
-  and a request's `negative_prompt`, `prompt_extend`, `watermark` and
-  `seed`, as OpenAI's clients send them, a form's text read as a number or
-  a boolean. Other fields of another format, such as a `quality`, are
+  and a request's `negative_prompt` and `seed`, and the `prompt_extend` and
+  `watermark` OpenAI's clients send, a form's text read as a boolean. Other fields of another format, such as a `quality`, are
   dropped.
 - A Wan model before 2.6 takes a `POST` to
   `/services/aigc/text2image/image-synthesis`, asked to run as a task
@@ -503,8 +526,8 @@ routes a follow-up by.
   reference image are the `input`'s `prompt` and `img_url`, its `seconds` and
   `size` (as `832*480`) the `parameters`' `duration` and `size`, and its
   `dashscope-videos` native fields the body's, an `input` or `parameters`
-  object laid into those field by field (`negative_prompt`, `resolution`,
-  `seed`, `prompt_extend`).
+  object laid into those field by field (`resolution`, `prompt_extend`); the
+  kind's `negative_prompt` is the `input`'s and its `seed` a parameter.
 - `GET /tasks/{id}` polls it: `PENDING`, `RUNNING`, `SUCCEEDED` and `FAILED`
   are the kind's, its error the output's `code` and `message`; `CANCELED` and
   `UNKNOWN` are `failed`, with that as the error unless one is said. Its model, length and size are the job's,
@@ -521,9 +544,10 @@ on its international API, as a provider only. A provider's base URL is
 - A `POST` to `/t2a_v2`, the audio asked in hex, never as a URL. The text,
   model, voice (`voice_setting.voice_id`), speed (`voice_setting.speed`) and
   audio format (`audio_setting.format`, `mp3` unless asked) are its body;
-  native `voice_setting` and `audio_setting` fields (`vol`, `pitch`,
-  `sample_rate`) join them, and other native fields (`language_boost`) sit at
-  the top. `pcm` and `opus` are asked at 24 kHz unless a `sample_rate` is native (MiniMax's 32 kHz is refused for Opus). A
+  the kind's `sample_rate` is `audio_setting.sample_rate`; native
+  `voice_setting` and `audio_setting` fields (`vol`, `pitch`) join them, and
+  other native fields (`language_boost`) sit at
+  the top. `pcm` and `opus` are asked at 24 kHz unless a `sample_rate` is asked (MiniMax's 32 kHz is refused for Opus). A
   request without a voice, with `instructions`, or of a format but `mp3`,
   `pcm`, `flac`, `wav` and `opus`, is refused, 400, before the call.
 - `mp3`, `pcm` and `opus` are streamed: each event's hex `data.audio` is the

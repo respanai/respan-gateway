@@ -15,7 +15,7 @@ use respan_gateway_http::path::path_ends_with;
 use respan_gateway_http::{All, ClientIo, Decoder, Encoder, ProviderIo, Whole, native::Json};
 use respan_gateway_http::{Connect, Upstream};
 use respan_gateway_media::embedding::{
-    Embedding, Input, Item, Modality, Output, Part, Parts, Start,
+    Embedding, Input, InputType, Item, Modality, Output, Part, Parts, Start,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -35,6 +35,10 @@ const EMBEDDINGS: &str = "/embeddings";
 /// [`Item::Parts`] of texts and media, one vector each, and written back
 /// as it was read; any other list is relayed as written. Parts of another
 /// format are written as `{"content": [..]}`, or as a text if they are one.
+///
+/// A request's `input_type` of `query`, `document`, `classification` or
+/// `clustering`, as compatible vendors take it, is the kind's; any other
+/// stays native.
 ///
 /// A usage's `prompt_tokens_details` are the input tokens of each
 /// [`Modality`], as `text_tokens`, `image_tokens`, `audio_tokens`,
@@ -114,6 +118,11 @@ fn decode_request(_: &RequestHead, form: &Form) -> Result<Input, Fault> {
     let mut input = Input::new(read_items(&items)?);
     input.model = take_string(&mut map, "model")?;
     input.dimensions = take_count(&mut map, "dimensions")?;
+    let named = map.get("input_type").and_then(Value::as_str);
+    input.input_type = named.and_then(InputType::named);
+    if input.input_type.is_some() {
+        map.remove("input_type");
+    }
     input.native = Native::json::<Key>(map);
     Ok(input)
 }
@@ -222,12 +231,18 @@ fn post(
     owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, EMBEDDINGS, "application/json")?;
+    Ok(sends(json_bytes(&fields(input, owned)?)?))
+}
+
+/// The fields of a call of `input`: its typed fields, then its native ones.
+fn fields(input: &Input, owned: bool) -> Result<Map<String, Value>, Fault> {
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("input".into(), items_json(&input.items)?);
     set(&mut v, "dimensions", input.dimensions);
+    set(&mut v, "input_type", input.input_type.map(InputType::name));
     merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
-    Ok(sends(json_bytes(&v)?))
+    Ok(v)
 }
 
 /// The `input` of items: one as it is, several as a list of one kind; with
@@ -473,6 +488,31 @@ mod tests {
 
     fn items(input: Value) -> Result<Vec<Item>, Fault> {
         read_items(&input)
+    }
+
+    fn request(body: Value) -> Input {
+        let head = http::Request::post(EMBEDDINGS).body(()).unwrap_or_default();
+        let (head, raw) = (head.into_parts().0, Bytes::from(body.to_string()));
+        let form = Form {
+            headers: &head.headers,
+            raw: &raw,
+            original: None,
+        };
+        decode_request(&head, &form).expect("a request")
+    }
+
+    #[test]
+    fn a_known_input_type_is_the_kinds_and_another_stays_native() {
+        let input = request(json!({"input": "a", "input_type": "query"}));
+        assert_eq!(input.input_type, Some(InputType::Query));
+        assert!(input.native.fields::<Key>().is_empty());
+        assert_eq!(
+            fields(&input, false).expect("fields")["input_type"],
+            "query"
+        );
+        let input = request(json!({"input": "a", "input_type": "search_query"}));
+        assert_eq!(input.input_type, None);
+        assert_eq!(input.native.fields::<Key>()["input_type"], "search_query");
     }
 
     #[test]

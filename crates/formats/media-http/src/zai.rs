@@ -30,8 +30,8 @@ pub(crate) const PREFIX: &str = "zai_";
 ///
 /// A creation needs a model (`cogvideox-3`); its `seconds` go as `duration`,
 /// its `size` as `size`, as they are, its reference image, a URL or a data
-/// URL of its bytes, as `image_url`, and its native fields of this format,
-/// such as `quality`, `with_audio` or `fps`, as they are.
+/// URL of its bytes, as `image_url`, its `generate_audio` as `with_audio`, and
+/// its native fields of this format, such as `quality` or `fps`, as they are.
 ///
 /// A job's id is Z.ai's after `zai_`. It is `PROCESSING`, `SUCCESS` once its
 /// video is made, or `FAIL`; a state it adds is the format's own. Its video
@@ -106,6 +106,7 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
     v.insert("prompt".into(), create.prompt.clone().into());
     set(&mut v, "duration", create.seconds);
     set(&mut v, "size", create.size.clone());
+    set(&mut v, "with_audio", create.generate_audio);
     if let Some(reference) = &create.reference {
         v.insert("image_url".into(), json!([media_url(reference)]));
     }
@@ -147,6 +148,15 @@ mod tests {
         let mut out = Vec::new();
         read_job(Bytes::from(raw.to_string()), Some("8868"), &mut out).expect("read");
         out
+    }
+
+    #[test]
+    fn generated_audio_is_with_audio() {
+        let mut create = Create::new("a wave");
+        create.model = Some("cogvideox-3".into());
+        create.generate_audio = Some(true);
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        assert_eq!(body["with_audio"], true);
     }
 
     #[test]

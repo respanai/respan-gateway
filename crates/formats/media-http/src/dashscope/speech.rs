@@ -29,8 +29,8 @@ const FORMATS: [&str; 4] = ["mp3", "wav", "pcm", "opus"];
 /// (`X-DashScope-SSE: enable`), as its whole answer names the audio at a URL.
 ///
 /// The text, voice, `instructions` (as `instruction`), speed (as `rate`) and
-/// audio format are its `input`, with the input's native fields, such as
-/// `sample_rate`. A voice is needed, and an audio format of `mp3` (unless
+/// audio format and `sample_rate` are its `input`, with the input's native
+/// fields. A voice is needed, and an audio format of `mp3` (unless
 /// asked, as DashScope writes WAV for none), `wav`,
 /// `pcm` or `opus`: another is refused, 400, before the call.
 ///
@@ -101,6 +101,7 @@ fn post(
     v.insert("format".into(), format.unwrap_or("mp3").into());
     set(&mut v, "instruction", input.instructions.clone());
     set(&mut v, "rate", input.speed);
+    set(&mut v, "sample_rate", input.sample_rate);
     pass::<OpenAiSpeech>(&input.native, vendor, "DashScope speech", &[], &mut v)?;
     merge_missing(&mut v, input.native.fields::<Key>());
     let mut body = Map::new();
@@ -177,6 +178,19 @@ mod tests {
                 Output::Usage(Usage::new(5, 23)),
             ]
         );
+    }
+
+    #[test]
+    fn a_sample_rate_is_an_input_field() {
+        let mut input = Input::new("hi");
+        input.voice = Some("Cherry".into());
+        input.sample_rate = Some(16000);
+        let mut head = http::Request::new(()).into_parts().0;
+        let mut out = Vec::new();
+        let mut encoder = post(&mut head, &input, None).expect("a call");
+        encoder.encode(&input, &mut out).expect("a body");
+        let v: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+        assert_eq!(v["input"]["sample_rate"], 16000);
     }
 
     #[test]
