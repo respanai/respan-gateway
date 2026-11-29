@@ -5,7 +5,7 @@
 
 use super::{
     Fields, Form, bind_client, bytes_of, file_name, invalid, json_bytes, merge_missing, missing,
-    rest_of, sends, set, take_count, take_string, unreadable, whole_json, write_field,
+    rest_of, sends, sent_fields, set, take_count, take_string, unreadable, whole_json, write_field,
 };
 use crate::edge::{bind_provider, content};
 use crate::multipart::{self, Writer};
@@ -77,6 +77,8 @@ impl Format<ProviderIo, Output, Input> for OpenAiVideos {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
+        let owned = io.owns("provider");
+        let call = move |head: &mut RequestHead, input: &Input| call(head, input, owned);
         Ok(bind_provider(io, NAME, call, |_, sent| {
             Some(read_response(sent))
         }))
@@ -190,13 +192,17 @@ fn decode_create(form: &Form) -> Result<Create, Fault> {
 }
 
 /// The call of `input`: its method and path, and its body's encoder.
-fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn call(
+    head: &mut RequestHead,
+    input: &Input,
+    owned: bool,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     let path = |id: &str, rest: &str| format!("/videos/{}{rest}", escape(id));
     let (method, uri, body) = match input {
         Input::Create(create) => (
             Method::POST,
             "/videos".to_owned(),
-            Some(create_body(create)?),
+            Some(create_body(create, owned)?),
         ),
         Input::Retrieve { id } => (Method::GET, path(id, ""), None),
         Input::Content { id, .. } => (Method::GET, path(id, "/content"), None),
@@ -248,13 +254,13 @@ fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 
 /// The body of a creation and its content type: a form if its reference
 /// image is bytes, else JSON.
-fn create_body(create: &Create) -> Result<(Bytes, String), Fault> {
+fn create_body(create: &Create, owned: bool) -> Result<(Bytes, String), Fault> {
     let mut v = Map::new();
     set(&mut v, "model", create.model.clone());
     v.insert("prompt".into(), create.prompt.clone().into());
     set(&mut v, "seconds", create.seconds.map(|s| s.to_string()));
     set(&mut v, "size", create.size.clone());
-    merge_missing(&mut v, create.native.fields::<Key>());
+    merge_missing(&mut v, &sent_fields(create.native.fields::<Key>(), owned));
     let Some(reference) = &create.reference else {
         return Ok((json_bytes(&v)?, "application/json".to_owned()));
     };
@@ -527,7 +533,7 @@ mod tests {
         let input = Input::Retrieve {
             id: "../a/b?c".into(),
         };
-        assert!(call(&mut head, &input).is_ok());
+        assert!(call(&mut head, &input, false).is_ok());
         assert_eq!(head.uri, "/videos/..%2Fa%2Fb%3Fc");
         // The format's own operations go as they came.
         for (method, asked, called) in [
@@ -558,7 +564,7 @@ mod tests {
             };
             let input = decode_request(&client, &form).expect("read");
             let mut head = http::Request::new(()).into_parts().0;
-            call(&mut head, &input).expect("a call");
+            call(&mut head, &input, false).expect("a call");
             assert_eq!(
                 (&head.method, head.uri.to_string()),
                 (&method, called.to_owned())
@@ -591,5 +597,17 @@ mod tests {
                 .iter()
                 .all(|k| written[*k].is_null())
         );
+    }
+
+    #[test]
+    fn a_creation_does_not_carry_the_clients_provider_field_on() {
+        use crate::Natives;
+        let mut create = Create::new("a cat");
+        create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+            f.insert("provider".into(), serde_json::json!({ "options": {} }));
+        });
+        let (body, _) = create_body(&create, false).expect("a body");
+        let sent: Value = serde_json::from_slice(&body).expect("JSON");
+        assert!(sent.get("provider").is_none());
     }
 }

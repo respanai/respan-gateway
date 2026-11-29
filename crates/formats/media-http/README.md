@@ -73,6 +73,40 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   in OpenAI's schema, `{"error": {"message", "type", "param", "code"}}`,
   under its status.
 
+A client of `openai-speech`, `openai-transcriptions` or `openai-videos` may
+also send a top-level `provider`, `{"options": {"<vendor id>": {..}}}`, each
+vendor's own settings by the id the vendors' config names it with
+(`ProviderIo::vendor`); a form sends it as JSON text. A provider-only format
+(`minimax-speech`, `minimax-videos`, `dashscope-transcriptions`,
+`dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
+`together-videos`, `empiriolabs-videos`) reads the settings of its call's vendor
+alone, as if they were its own native fields, and lets through only the keys it
+lists; this is the one bridge between formats' native fields, and only from
+these three clients. A key it does not list, or one a field of the request
+already maps (a `size`, `seconds`, `voice`, `language`), is refused, 400, naming
+`provider.options.<vendor>.<key>`, so no setting can go around what the gateway
+reads of a request. The keys:
+
+| Format | Vendor id | Keys |
+| --- | --- | --- |
+| `minimax-speech` | `minimax` | `vol`, `pitch`, `emotion` (into `voice_setting`), `language_boost`, `pronunciation_dict`, `text_normalization_mode`, `voice_modify` |
+| `minimax-videos` | `minimax` | `extra` |
+| `dashscope-transcriptions` | `qwen` | `asr_options`, joined field by field to the `language` of the request |
+| `dashscope-videos` | `qwen` | `prompt_extend`, `watermark`, `shot_type` (into `parameters`) |
+| `dashscope-speech`, `gemini-speech` | `qwen`, `gemini` | none |
+| `zai-videos` | `zai` | `fps`, `quality` |
+| `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
+| `empiriolabs-videos` | `empiriolabs` | `mode` |
+
+`openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
+own field.
+
+The OpenAI formats never send `provider` on to a provider, so no vendor sees
+another's settings; the one exception is a vendor whose dialect names `provider`
+among its own fields (`Dialect::own_fields`), which is OpenRouter.
+A vendor of an OpenAI format, a dialect of it included, takes the request's
+other extra fields at the top level, and needs no `provider.options` entry.
+
 Vendors' fields the kind has no form for (Groq's `x_groq`, Together's
 `steps`) stay native, so a relay in the same format keeps them.
 

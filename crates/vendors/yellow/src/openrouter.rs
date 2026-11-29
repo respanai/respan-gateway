@@ -15,7 +15,7 @@ use respan_gateway_http::http::Request;
 use respan_gateway_http::http::request::Parts as RequestHead;
 use respan_gateway_http::http::response::Parts as ResponseHead;
 use respan_gateway_http::path::set_path;
-use respan_gateway_media::{image, speech, transcription};
+use respan_gateway_media::{embedding, image, speech, transcription};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions,
 };
@@ -29,6 +29,10 @@ const BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Where its Messages API is: the format adds the `/v1`.
 const MESSAGES_URL: &str = "https://openrouter.ai/api";
+
+/// The request field that is OpenRouter's own, not the gateway's: its
+/// routing among the providers of a model.
+const OWN_FIELDS: &[&str] = &["provider"];
 
 /// Where its decisions are, in alpha: System One's contract, at
 /// `/api/alpha/decisions`.
@@ -48,7 +52,10 @@ pub const VENDOR: Vendor = Vendor {
             &Dialected::new(OpenAiImages, OpenRouterImages),
             Some(BASE_URL),
         ),
-        (&OpenAiEmbeddings, Some(BASE_URL)),
+        (
+            &Dialected::new(OpenAiEmbeddings, OpenRouterEmbeddings),
+            Some(BASE_URL),
+        ),
         (
             &Dialected::new(OpenAiTranscriptions, OpenRouterTranscriptions),
             Some(BASE_URL),
@@ -62,6 +69,19 @@ pub const VENDOR: Vendor = Vendor {
     ],
     ..Vendor::DEFAULT
 };
+
+/// OpenRouter's embeddings, which take its `provider`.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenRouterEmbeddings;
+
+impl Dialect for OpenRouterEmbeddings {
+    type Input = embedding::Input;
+    type Output = embedding::Output;
+
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+}
 
 /// OpenRouter's Chat Completions: a thinking budget, such as Anthropic's
 /// clients send, is its `reasoning.max_tokens`.
@@ -109,6 +129,10 @@ pub struct OpenRouterImages;
 impl Dialect for OpenRouterImages {
     type Input = image::Input;
     type Output = image::Output;
+
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
 
     fn inputs(&self) -> Option<Box<dyn Filter<image::Input>>> {
         Some(Box::new(referenced))
@@ -185,6 +209,10 @@ impl Dialect for OpenRouterTranscriptions {
     type Input = transcription::Input;
     type Output = transcription::Output;
 
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+
     fn response(&self, _: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
         crate::json_answer(head).then(|| Box::new(timed) as Rewrite)
     }
@@ -220,6 +248,10 @@ pub struct OpenRouterSpeech;
 impl Dialect for OpenRouterSpeech {
     type Input = speech::Input;
     type Output = speech::Output;
+
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
 
     fn inputs(&self) -> Option<Box<dyn Filter<speech::Input>>> {
         Some(Box::new(in_mp3))
