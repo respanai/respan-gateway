@@ -29,6 +29,14 @@
 //! Anthropic does: a block that opens while another is open waits, with its
 //! deltas, until that one ends. A whole body is written from the events
 //! collected, empty text blocks left out, as Anthropic refuses them.
+//!
+//! A call the gateway ran ([`Block::GatewayCall`]) is an `mcp_tool_use` block
+//! of the server `respan-gateway`, and its result ([`Block::ToolResult`]) the
+//! `mcp_tool_result` after it. A stream writes each whole as it ends: the
+//! call's input is in its `content_block_start`, with no `input_json_delta`,
+//! as an SDK without the beta types drops those deltas of an `mcp_tool_use`. A request's assistant message with such a
+//! pair has it read back as the kind's tool call, and its result a user's
+//! message after it; another server's blocks stay native.
 
 mod decode;
 mod encode;
@@ -38,10 +46,10 @@ mod request;
 mod tests;
 
 use crate::schema::{
-    Asked, Names, Own, Schema, UsageFields, arguments_object, check_usage, claude_sampling, count,
-    decode_content, decode_message, edit_native, encode_content, encode_message, merge_details,
-    merge_fields, merge_into, merge_missing, own_fields, says, sealed, set, stop_json,
-    unsupported_fields, unwritable_content, usage_extra,
+    Asked, GATEWAY_SERVER, Names, Own, Schema, UsageFields, arguments_object, check_usage,
+    claude_sampling, count, decode_content, decode_message, edit_native, encode_content,
+    encode_message, merge_details, merge_fields, merge_into, merge_missing, own_fields, says,
+    sealed, set, stop_json, unsupported_fields, unwritable_content, usage_extra,
 };
 use respan_gateway_conversation::{
     Assembled, AssembledItem, Block, Content, Finish, Input, Message, Output, Role, Usage,
@@ -55,9 +63,12 @@ use std::marker::PhantomData;
 
 use decode::AnthropicDecoder;
 use encode::EventStream;
-pub(crate) use request::{effort_name, effort_thinking, fit_thinking, write_thinking};
+pub(crate) use request::{
+    effort_name, effort_thinking, fit_sampling, fit_thinking, write_thinking,
+};
 use request::{
-    read_effort, read_output, read_thinking, read_tools_of, signed, write_output, write_tools,
+    ran_steps, read_effort, read_output, read_thinking, read_tools_of, signed, write_output,
+    write_tools,
 };
 
 /// The `max_tokens` of a translated request without one, as it is required.
@@ -148,6 +159,7 @@ const KNOWN: &[&str] = &[
     "max_tokens",
     "temperature",
     "top_p",
+    "top_k",
     "stop_sequences",
     "stream",
     "metadata",
@@ -236,9 +248,11 @@ impl Schema for AnthropicMessages {
     type Decoding = AnthropicDecoder;
 
     /// A client of another format names its reasoning by an effort alone:
-    /// Claude thinks as its model does for it (`effort_thinking`).
+    /// Claude thinks as its model does for it (`effort_thinking`), and is
+    /// sent only the sampling it takes (`fit_sampling`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         effort_thinking(v);
+        fit_sampling(v);
     }
 
     /// Claude is sent only the thinking its model takes (`fit_thinking`).
@@ -285,6 +299,7 @@ impl Schema for AnthropicMessages {
         chat.options.max_output_tokens = v["max_tokens"].as_u64();
         chat.options.temperature = v["temperature"].as_f64();
         chat.options.top_p = v["top_p"].as_f64();
+        chat.options.top_k = v["top_k"].as_u64();
         chat.options.stop = v["stop_sequences"]
             .as_array()
             .into_iter()
@@ -312,7 +327,7 @@ impl Schema for AnthropicMessages {
         for m in v["messages"].as_array().into_iter().flatten() {
             let mut message = decode_message::<Self>(m, &ROLES)?;
             signed(&mut message, &m["content"]);
-            chat.messages.push(message);
+            chat.messages.extend(ran_steps(message)?);
         }
         read_tools_of(v, &mut chat);
         read_output(v, &mut chat);
@@ -358,6 +373,7 @@ impl Schema for AnthropicMessages {
         v.insert("messages".into(), messages.into());
         set(&mut v, "temperature", temperature.map(Into::into));
         set(&mut v, "top_p", top_p.map(Into::into));
+        set(&mut v, "top_k", o.top_k.map(Into::into));
         set(&mut v, "stop_sequences", stop_json(&chat.options.stop));
         let mut metadata = Value::Object(Map::new());
         if let Some(user) = &chat.user {
@@ -410,6 +426,12 @@ impl Schema for AnthropicMessages {
                                 arguments_object(&part.text).map_err(|_| unwritable_content())?;
                             json!({ "type": "tool_use", "id": id, "name": name, "input": input })
                         }
+                        Block::GatewayCall { id, name } => {
+                            let input =
+                                arguments_object(&part.text).map_err(|_| unwritable_content())?;
+                            ran_call(id, name, input)
+                        }
+                        Block::ToolResult { id, is_error } => ran_result(id, *is_error, &part.text),
                         _ => return Err(unwritable_content()),
                     };
                     let mut block = block;
@@ -508,6 +530,24 @@ impl Schema for AnthropicMessages {
         let error = json!({ "type": fault.code(), "message": fault.message() });
         json!({ "type": "error", "error": merge_details(error, fault) })
     }
+}
+
+/// A call the gateway ran, as an `mcp_tool_use` block of its server
+/// ([`GATEWAY_SERVER`]).
+fn ran_call(id: &str, name: &str, input: Value) -> Value {
+    json!({
+        "type": "mcp_tool_use", "id": id, "name": name, "server_name": GATEWAY_SERVER,
+        "input": input,
+    })
+}
+
+/// What the tool of a call the gateway ran answered, as an
+/// `mcp_tool_result` block.
+fn ran_result(id: &str, is_error: bool, text: &str) -> Value {
+    let content = json!([{ "type": "text", "text": text }]);
+    json!({
+        "type": "mcp_tool_result", "tool_use_id": id, "is_error": is_error, "content": content,
+    })
 }
 
 /// What a `message_delta` [`Output::Native`] says beyond the finish and usage:

@@ -7,14 +7,16 @@
 use respan_gateway_conversation_http::Schema;
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_conversation_http::responses::OpenAiResponses;
+use respan_gateway_core::{Fault, Filter};
 use respan_gateway_decision_http::OpenAiDecisions;
+use respan_gateway_media::{embedding, image, speech};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions,
 };
 use respan_gateway_realtime_ws::{OpenAiLive, OpenAiRealtime};
 
 use respan_gateway_vendor_kit::chat::{OpenAi, in_responses};
-use respan_gateway_vendor_kit::{Ask, Dialected, Model, Vendor};
+use respan_gateway_vendor_kit::{Ask, Dialect, Dialected, Model, Vendor};
 
 /// Where its API is.
 const BASE_URL: &str = "https://api.openai.com/v1";
@@ -30,10 +32,13 @@ pub const VENDOR: Vendor = Vendor {
         (&OpenAiResponses, Some(BASE_URL)),
         (&OpenAiRealtime, Some(BASE_URL)),
         (&OpenAiLive, Some(BASE_URL)),
-        (&OpenAiImages, Some(BASE_URL)),
+        (&Dialected::new(OpenAiImages, Images), Some(BASE_URL)),
         (&OpenAiTranscriptions, Some(BASE_URL)),
-        (&OpenAiSpeech, Some(BASE_URL)),
-        (&OpenAiEmbeddings, Some(BASE_URL)),
+        (&Dialected::new(OpenAiSpeech, Speech), Some(BASE_URL)),
+        (
+            &Dialected::new(OpenAiEmbeddings, Embeddings),
+            Some(BASE_URL),
+        ),
         (&OpenAiDecisions::DEFAULT, Some(BASE_URL)),
     ],
     format_for: Some(format_for),
@@ -57,9 +62,79 @@ pub fn is_live(model: &str) -> bool {
         .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// OpenAI's images, which take none of the keys other providers' take for
+/// an image's shape, seed or negative prompt: a size is its shape.
+#[derive(Debug, Clone, Copy)]
+pub struct Images;
+
+impl Dialect for Images {
+    type Input = image::Input;
+    type Output = image::Output;
+
+    fn inputs(&self) -> Option<Box<dyn Filter<image::Input>>> {
+        Some(Box::new(without_shape))
+    }
+}
+
+fn without_shape(input: &mut image::Input) -> Result<(), Fault> {
+    input.aspect_ratio = None;
+    input.resolution = None;
+    input.seed = None;
+    input.negative_prompt = None;
+    Ok(())
+}
+
+/// OpenAI's speech, which takes no sample rate.
+#[derive(Debug, Clone, Copy)]
+pub struct Speech;
+
+impl Dialect for Speech {
+    type Input = speech::Input;
+    type Output = speech::Output;
+
+    fn inputs(&self) -> Option<Box<dyn Filter<speech::Input>>> {
+        Some(Box::new(without_sample_rate))
+    }
+}
+
+fn without_sample_rate(input: &mut speech::Input) -> Result<(), Fault> {
+    input.sample_rate = None;
+    Ok(())
+}
+
+/// OpenAI's embeddings, which take no input type.
+#[derive(Debug, Clone, Copy)]
+pub struct Embeddings;
+
+impl Dialect for Embeddings {
+    type Input = embedding::Input;
+    type Output = embedding::Output;
+
+    fn inputs(&self) -> Option<Box<dyn Filter<embedding::Input>>> {
+        Some(Box::new(without_input_type))
+    }
+}
+
+fn without_input_type(input: &mut embedding::Input) -> Result<(), Fault> {
+    input.input_type = None;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_openai_does_not_take_is_dropped_before_the_call() {
+        let mut drawn = image::Input::new("a fox");
+        drawn.aspect_ratio = Some("16:9".into());
+        drawn.seed = Some(1);
+        drawn.output_format = Some("png".into());
+        without_shape(&mut drawn).expect("taken");
+        assert_eq!(drawn.aspect_ratio, None);
+        assert_eq!(drawn.seed, None);
+        assert_eq!(drawn.output_format.as_deref(), Some("png"));
+    }
 
     #[test]
     fn a_session_goes_to_the_live_api_only_with_a_live_model() {
