@@ -235,6 +235,24 @@ pub(crate) fn video_at(url: &str) -> Media {
     Media::new("video/mp4", MediaSource::Url(url.to_owned()))
 }
 
+/// What a `size` says of a shape that `f` reads from it, for the parts of
+/// the shape a request does not say itself: all said (`said`), none of it
+/// is read; some, a size `f` refuses is ignored; none, it is refused.
+pub(crate) fn derived<T>(
+    size: Option<&str>,
+    said: (bool, bool),
+    f: impl FnOnce(&str) -> Result<T, Fault>,
+) -> Result<Option<T>, Fault> {
+    let Some(size) = size else {
+        return Ok(None);
+    };
+    match said {
+        (true, true) => Ok(None),
+        (false, false) => f(size).map(Some),
+        _ => Ok(f(size).ok()),
+    }
+}
+
 /// The width and height of a size `WxH`, neither of them zero.
 pub(crate) fn dimensions(size: &str) -> Option<(u32, u32)> {
     let (w, h) = size.split_once(['x', 'X'])?;

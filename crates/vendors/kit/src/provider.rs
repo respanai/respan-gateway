@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use crate::{Connect, KeyIn, Models, Reach, Upstream, Vendor, located};
-use respan_gateway_core::{Fault, Gateway};
+use respan_gateway_core::{Extensions, Fault, Gateway};
+use respan_gateway_http::VendorId;
 use respan_gateway_http::http::HeaderMap;
 use respan_gateway_http::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use respan_gateway_http_transport::{HttpTransport, Network, reqwest, unreachable};
@@ -334,7 +335,8 @@ impl VendorProvider {
         let host = base.split_once("://").map_or(base, |(_, rest)| rest);
         let host = host.split('/').next().unwrap_or_default();
         let who: Arc<str> = format!("provider '{}' at {host}", self.name).into();
-        Ok(Arc::new(respan_gateway_http::connect(
+        let vendor = self.vendor.id;
+        let connect = respan_gateway_http::connect(
             move |call| {
                 let (client, who) = (client.clone(), who.clone());
                 async move {
@@ -348,7 +350,11 @@ impl VendorProvider {
                 }
             },
             self.limit,
-        )))
+        );
+        Ok(Arc::new(move |mut extensions: Extensions| {
+            extensions.insert(VendorId(vendor));
+            connect(extensions)
+        }))
     }
 }
 

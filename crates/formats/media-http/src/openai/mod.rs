@@ -20,7 +20,6 @@
 
 mod embeddings;
 pub(crate) mod images;
-mod multipart;
 mod speech;
 mod transcriptions;
 mod videos;
@@ -52,7 +51,7 @@ use respan_gateway_http::{ClientIo, Encoder, ProviderIo, Reply, native::Json, ra
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
-use multipart::Writer;
+use crate::multipart::{self, Writer};
 
 /// A request's fields, from a JSON object or a form: a form's text fields
 /// as strings, those named `name[]` as an array under `name`, and its files
@@ -83,6 +82,23 @@ impl Form<'_> {
             Some(parsed) => parsed.clone(),
             None => parse_fields(self.headers, self.raw),
         }
+    }
+}
+
+/// A client's native fields as a call carries them: a `provider` is the
+/// gateway's own field (`provider.options`) and goes no further, but to a
+/// vendor whose own it is (`owned`, `ProviderIo::owns`).
+pub(crate) fn sent_fields(
+    fields: &Map<String, Value>,
+    owned: bool,
+) -> std::borrow::Cow<'_, Map<String, Value>> {
+    match fields.contains_key("provider") && !owned {
+        true => {
+            let mut sent = fields.clone();
+            sent.remove("provider");
+            std::borrow::Cow::Owned(sent)
+        }
+        false => std::borrow::Cow::Borrowed(fields),
     }
 }
 
@@ -253,6 +269,30 @@ fn take_count(map: &mut Map<String, Value>, key: &str) -> Result<Option<u32>, Fa
         .and_then(|n| u32::try_from(n).ok())
         .map(Some)
         .ok_or_else(|| invalid(key, "must be a whole number"))
+}
+
+/// The integer field `key`, taken from `map`, such as a seed.
+fn take_integer(map: &mut Map<String, Value>, key: &str) -> Result<Option<i64>, Fault> {
+    let number = match map.remove(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(_) => None,
+    };
+    number
+        .map(Some)
+        .ok_or_else(|| invalid(key, "must be a whole number"))
+}
+
+/// The boolean field `key`, taken from `map`: JSON's, or a form's text of
+/// one.
+fn take_flag(map: &mut Map<String, Value>, key: &str) -> Result<Option<bool>, Fault> {
+    match map.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => boolean(&v)
+            .map(Some)
+            .ok_or_else(|| invalid(key, "must be true or false")),
+    }
 }
 
 /// Whether a field says true: JSON's `true`, or a form's `true`.
@@ -592,5 +632,14 @@ mod tests {
         assert_eq!(framing["stream"], "true", "the framing gets the text");
         let parsed = original.memo(|_| -> Result<Fields, Fault> { unreachable!("parsed again") });
         assert!(parsed.is_some_and(Result::is_ok), "both read the one parse");
+    }
+
+    #[test]
+    fn provider_goes_no_further_but_to_a_vendor_whose_own_it_is() {
+        let fields = serde_json::json!({ "provider": { "options": {} }, "user": "u" });
+        let fields = fields.as_object().cloned().unwrap_or_default();
+        let sent = sent_fields(&fields, false);
+        assert!(sent.get("provider").is_none() && sent["user"] == "u");
+        assert!(sent_fields(&fields, true).contains_key("provider"));
     }
 }
