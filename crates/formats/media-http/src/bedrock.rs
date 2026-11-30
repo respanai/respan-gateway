@@ -18,7 +18,7 @@ use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
 use respan_gateway_http::http::{self, request::Parts as RequestHead};
 use respan_gateway_http::path::{escape, set_path};
 use respan_gateway_http::{Connect, Decoder, Encoder, ProviderIo, Upstream, Whole};
-use respan_gateway_media::embedding::{Embedding, Input, Item, Output, Start};
+use respan_gateway_media::embedding::{Embedding, Input, InputType, Item, Output, Start};
 use serde_json::{Value, json};
 
 use crate::edge::{bind_provider, sends};
@@ -26,17 +26,29 @@ use crate::edge::{bind_provider, sends};
 const NAME: &str = "bedrock-embeddings";
 /// The header Bedrock counts a call's input tokens in.
 const INPUT_TOKENS: &str = "x-amzn-bedrock-input-token-count";
-/// What Cohere embeds every text as: a stored document.
+/// What Cohere embeds every text as if the request says none: a stored
+/// document.
 const SEARCH_DOCUMENT: &str = "search_document";
+
+/// Cohere's name of an input type.
+fn cohere_type(input_type: InputType) -> &'static str {
+    match input_type {
+        InputType::Query => "search_query",
+        InputType::Classification => "classification",
+        InputType::Clustering => "clustering",
+        _ => SEARCH_DOCUMENT,
+    }
+}
 
 /// Amazon Bedrock's InvokeModel for embeddings, `POST /model/{model}/invoke`:
 /// Cohere Embed (`cohere.embed-*`) and Amazon Titan Embeddings
 /// (`amazon.titan-embed-text-*`, the texts of `amazon.titan-embed-image-v1`),
 /// an inference profile's id (`us.cohere.embed-v4:0`) as it is.
 ///
-/// Cohere embeds every text in one call, as a `search_document`: a client's
-/// `input_type` is another format's native field, so it is dropped; v4
-/// takes `dimensions` as `output_dimension`. Titan embeds one text per call,
+/// Cohere embeds every text in one call, as a `search_document` unless the
+/// request's `input_type` says another (`query` is a `search_query`); v4
+/// takes `dimensions` as `output_dimension`. Titan has no input type, so
+/// one is dropped. Titan embeds one text per call,
 /// so a request of several is refused; v2 and Multimodal take `dimensions`.
 /// Vectors are asked for as floats. Usage is the input tokens Bedrock
 /// counts: Titan's `inputTextTokenCount`, else the
@@ -130,7 +142,7 @@ fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
         Family::Cohere { v4 } => {
             let mut v = json!({
                 "texts": texts,
-                "input_type": SEARCH_DOCUMENT,
+                "input_type": input.input_type.map_or(SEARCH_DOCUMENT, cohere_type),
                 "embedding_types": ["float"],
             });
             match (dimensions, v4) {
@@ -243,6 +255,11 @@ mod tests {
         );
         let (_, body) = call("cohere.embed-english-v3", &["a"], |_| {}).expect("a call");
         assert_eq!(body["input_type"], SEARCH_DOCUMENT);
+        let (_, body) = call("cohere.embed-english-v3", &["a"], |i| {
+            i.input_type = Some(InputType::Query);
+        })
+        .expect("a call");
+        assert_eq!(body["input_type"], "search_query");
         assert!(
             call("cohere.embed-english-v3", &["a"], |i| i.dimensions =
                 Some(8))

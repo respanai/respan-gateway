@@ -3,12 +3,13 @@
 //! `GET /videos/{id}/content`, remade by `POST /videos/{id}/remix`, deleted
 //! by `DELETE /videos/{id}` and listed by `GET /videos`.
 
-use super::multipart::{self, Writer};
 use super::{
     Fields, Form, bind_client, bytes_of, file_name, invalid, json_bytes, merge_missing, missing,
-    rest_of, sends, set, take_count, take_string, unreadable, whole_json, write_field,
+    rest_of, sends, sent_fields, set, take_count, take_flag, take_integer, take_string, unreadable,
+    whole_json, write_field,
 };
 use crate::edge::{bind_provider, content};
+use crate::multipart::{self, Writer};
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format, Native};
 use respan_gateway_http::bytes::Bytes;
@@ -29,6 +30,11 @@ type Key = crate::Own<OpenAiVideos>;
 /// OpenAI Videos, as OpenAI or a compatible vendor serves it: a request to
 /// a path ending in `/videos`, `/videos/{id}`, `/videos/{id}/content` or
 /// `/videos/{id}/remix`, by its method.
+///
+/// A creation's `model`, `prompt`, `seconds`, `size` and reference image are
+/// typed, and so are the extra keys compatible vendors take under the
+/// kind's names: `aspect_ratio`, `resolution`, `generate_audio`,
+/// `negative_prompt` and `seed`; its other fields are native.
 ///
 /// A job's id is the provider's, kept as it came and escaped in a call's
 /// path. A job's `seconds` is a string in OpenAI's API, as it is written; a
@@ -77,6 +83,8 @@ impl Format<ProviderIo, Output, Input> for OpenAiVideos {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
+        let owned = io.owns("provider");
+        let call = move |head: &mut RequestHead, input: &Input| call(head, input, owned);
         Ok(bind_provider(io, NAME, call, |_, sent| {
             Some(read_response(sent))
         }))
@@ -179,6 +187,11 @@ fn decode_create(form: &Form) -> Result<Create, Fault> {
     create.model = take_string(&mut map, "model")?;
     create.seconds = take_count(&mut map, "seconds")?;
     create.size = take_string(&mut map, "size")?;
+    create.aspect_ratio = take_string(&mut map, "aspect_ratio")?;
+    create.resolution = take_string(&mut map, "resolution")?;
+    create.generate_audio = take_flag(&mut map, "generate_audio")?;
+    create.negative_prompt = take_string(&mut map, "negative_prompt")?;
+    create.seed = take_integer(&mut map, "seed")?;
     for (name, media) in files {
         match name.as_str() {
             "input_reference" if create.reference.is_none() => create.reference = Some(media),
@@ -190,13 +203,17 @@ fn decode_create(form: &Form) -> Result<Create, Fault> {
 }
 
 /// The call of `input`: its method and path, and its body's encoder.
-fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn call(
+    head: &mut RequestHead,
+    input: &Input,
+    owned: bool,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     let path = |id: &str, rest: &str| format!("/videos/{}{rest}", escape(id));
     let (method, uri, body) = match input {
         Input::Create(create) => (
             Method::POST,
             "/videos".to_owned(),
-            Some(create_body(create)?),
+            Some(create_body(create, owned)?),
         ),
         Input::Retrieve { id } => (Method::GET, path(id, ""), None),
         Input::Content { id, .. } => (Method::GET, path(id, "/content"), None),
@@ -248,13 +265,18 @@ fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 
 /// The body of a creation and its content type: a form if its reference
 /// image is bytes, else JSON.
-fn create_body(create: &Create) -> Result<(Bytes, String), Fault> {
+fn create_body(create: &Create, owned: bool) -> Result<(Bytes, String), Fault> {
     let mut v = Map::new();
     set(&mut v, "model", create.model.clone());
     v.insert("prompt".into(), create.prompt.clone().into());
     set(&mut v, "seconds", create.seconds.map(|s| s.to_string()));
     set(&mut v, "size", create.size.clone());
-    merge_missing(&mut v, create.native.fields::<Key>());
+    set(&mut v, "aspect_ratio", create.aspect_ratio.clone());
+    set(&mut v, "resolution", create.resolution.clone());
+    set(&mut v, "generate_audio", create.generate_audio);
+    set(&mut v, "negative_prompt", create.negative_prompt.clone());
+    set(&mut v, "seed", create.seed);
+    merge_missing(&mut v, &sent_fields(create.native.fields::<Key>(), owned));
     let Some(reference) = &create.reference else {
         return Ok((json_bytes(&v)?, "application/json".to_owned()));
     };
@@ -475,6 +497,46 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_extra_keys_are_typed_and_written_back() {
+        let body = json!({
+            "prompt": "a wave", "aspect_ratio": "9:16", "resolution": "720p",
+            "generate_audio": "true", "negative_prompt": "blur", "seed": 3, "fps": 24,
+        });
+        let head = http::Request::post("/v1/videos")
+            .body(())
+            .unwrap_or_default();
+        let (head, raw) = (head.into_parts().0, Bytes::from(body.to_string()));
+        let form = Form {
+            headers: &head.headers,
+            raw: &raw,
+            original: None,
+        };
+        let create = decode_create(&form).expect("a creation");
+        assert_eq!(create.aspect_ratio.as_deref(), Some("9:16"));
+        assert_eq!(create.resolution.as_deref(), Some("720p"));
+        assert_eq!(create.generate_audio, Some(true));
+        assert_eq!(create.negative_prompt.as_deref(), Some("blur"));
+        assert_eq!(create.seed, Some(3));
+        let native = Value::Object(create.native.fields::<Key>().clone());
+        assert_eq!(native, json!({"fps": 24}));
+        let (written, _) = create_body(&create, false).expect("a body");
+        let written: Value = serde_json::from_slice(&written).unwrap_or_default();
+        let want = json!({
+            "prompt": "a wave", "aspect_ratio": "9:16", "resolution": "720p",
+            "generate_audio": true, "negative_prompt": "blur", "seed": 3, "fps": 24,
+        });
+        assert_eq!(written, want);
+        let bad = json!({"prompt": "p", "generate_audio": "maybe"});
+        let raw = Bytes::from(bad.to_string());
+        let form = Form {
+            headers: &head.headers,
+            raw: &raw,
+            original: None,
+        };
+        assert!(decode_create(&form).is_err());
+    }
+
+    #[test]
     fn a_videos_path_is_routed_by_its_end_and_method() {
         let id = || "video_Ab1".to_owned();
         for (method, path, want) in [
@@ -527,7 +589,7 @@ mod tests {
         let input = Input::Retrieve {
             id: "../a/b?c".into(),
         };
-        assert!(call(&mut head, &input).is_ok());
+        assert!(call(&mut head, &input, false).is_ok());
         assert_eq!(head.uri, "/videos/..%2Fa%2Fb%3Fc");
         // The format's own operations go as they came.
         for (method, asked, called) in [
@@ -558,7 +620,7 @@ mod tests {
             };
             let input = decode_request(&client, &form).expect("read");
             let mut head = http::Request::new(()).into_parts().0;
-            call(&mut head, &input).expect("a call");
+            call(&mut head, &input, false).expect("a call");
             assert_eq!(
                 (&head.method, head.uri.to_string()),
                 (&method, called.to_owned())
@@ -591,5 +653,17 @@ mod tests {
                 .iter()
                 .all(|k| written[*k].is_null())
         );
+    }
+
+    #[test]
+    fn a_creation_does_not_carry_the_clients_provider_field_on() {
+        use crate::Natives;
+        let mut create = Create::new("a cat");
+        create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+            f.insert("provider".into(), serde_json::json!({ "options": {} }));
+        });
+        let (body, _) = create_body(&create, false).expect("a body");
+        let sent: Value = serde_json::from_slice(&body).expect("JSON");
+        assert!(sent.get("provider").is_none());
     }
 }

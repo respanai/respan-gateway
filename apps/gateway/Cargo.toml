@@ -1,7 +1,7 @@
 [package]
 name = "respan-gateway"
 description = "An LLM gateway with a neutral core and compiled-in plugins."
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -78,6 +78,7 @@ webbrowser = "1"
 
 [dev-dependencies]
 uuid.workspace = true
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 futures.workspace = true
 mockllm = { git = "https://github.com/lihe07/mockllm", rev = "26cf441" }
 reqwest.workspace = true

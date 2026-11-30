@@ -24,6 +24,8 @@ pub struct Input {
     pub speed: Option<f64>,
     /// The audio's file format, as the provider names it, such as `mp3`.
     pub audio_format: Option<String>,
+    /// The audio's samples per second, such as 24000.
+    pub sample_rate: Option<u32>,
     /// The request's fields the kind has no place for.
     pub native: Native,
 }
