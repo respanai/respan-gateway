@@ -392,8 +392,15 @@ where
 
 /// How the model of a chat request is named, and whether it offers tools.
 fn chat() -> Model {
-    Model::of(conversation::Input::model, conversation::Input::set_model)
-        .tools(|input: &conversation::Input| !input.tools.is_empty())
+    Model::of(conversation::Input::model, conversation::Input::set_model).tools(
+        |input: &conversation::Input| {
+            // A search is Chat Completions' too; another provider tool is not.
+            let search = |t: &conversation::ProviderTool| {
+                matches!(t, conversation::ProviderTool::WebSearch { .. })
+            };
+            !input.tools.is_empty() || !input.provider_tools.iter().all(search)
+        },
+    )
 }
 
 /// How a realtime session names its model: at `?model=` on its handshake,
