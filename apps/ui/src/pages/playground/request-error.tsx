@@ -6,11 +6,16 @@ import { ApiError } from "@/lib/api";
 import { describeError } from "@/lib/query-client";
 
 /**
- * How a playground call failed. A 404 means no served format or provider
- * handles this kind yet, which deserves guidance rather than an error.
+ * How a playground call failed. A gateway 404 for a missing format or
+ * provider gets configuration guidance. Provider responses keep their detail.
  */
 export function RequestError({ error, what }: { error: unknown; what: string }) {
-  if (error instanceof ApiError && error.status === 404) {
+  const missingProvider =
+    error instanceof ApiError &&
+    error.status === 404 &&
+    ((error.type === "not_found_error" && error.message.startsWith("no format served accepts ")) ||
+      /^no provider serves \S+ requests; add one to the config$/.test(error.message));
+  if (missingProvider) {
     return (
       <EmptyState icon={PlugZap} title={`No provider serves ${what} yet`}>
         <p>

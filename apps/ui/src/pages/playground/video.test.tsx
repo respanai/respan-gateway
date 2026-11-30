@@ -109,7 +109,8 @@ describe("VideoTab", () => {
   it("points at the providers page when no provider serves video", async () => {
     serve({
       "GET /v1/models": models,
-      "POST /v1/videos": () => json({ error: { message: "no provider for gemini-omni-1.1-flash" } }, 404),
+      "POST /v1/videos": () =>
+        json({ error: { type: "not_found", message: "no provider serves video requests; add one to the config" } }, 404),
     });
     create();
     expect(await screen.findByText("No provider serves video yet")).toBeInTheDocument();
