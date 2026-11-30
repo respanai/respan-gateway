@@ -218,14 +218,16 @@ impl Models {
 
     /// One provider's models, or why it did not say.
     async fn fetch(&self, listing: &Listing) -> Result<Vec<Value>, String> {
-        let Some(listed) = self.get(listing).await else {
-            return Ok(Vec::new());
-        };
-        let models = listed.map_err(|r| format!("{}: {}", listing.provider, r.why))?;
         // The list's models, each of the kind the list says, else its name,
         // with the config's declaration laid over it; then the models it
         // declares that the list does not name.
-        let mut cards: Vec<Model> = models;
+        // A session-only provider can have declarations without an HTTP list.
+        let mut cards = self
+            .get(listing)
+            .await
+            .transpose()
+            .map_err(|r| format!("{}: {}", listing.provider, r.why))?
+            .unwrap_or_default();
         for card in &mut cards {
             card.provider.clone_from(&listing.provider);
             card.kind
@@ -409,6 +411,36 @@ pub async fn get_gemini(State(models): State<Arc<Models>>, Path(model): Path<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_declared_realtime_model_is_listed_without_an_http_api() {
+        let config = crate::config::Config::parse(
+            r#"
+formats = ["openai-realtime"]
+
+[providers.voice]
+formats = ["openai-realtime"]
+base_url = "wss://voice.example/v1"
+
+[models."voice/production-voice"]
+kind = "realtime"
+display_name = "Realtime Voice"
+
+[plugins.routing]
+listings = false
+"#,
+        )
+        .expect("a realtime configuration");
+        let app = crate::App::new(config).expect("a realtime gateway");
+        let (models, failures) = app.models().await;
+
+        assert!(failures.is_empty());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "production-voice");
+        assert_eq!(models[0]["owned_by"], "voice");
+        assert_eq!(models[0]["kind"], "realtime");
+        assert_eq!(models[0]["display_name"], "Realtime Voice");
+    }
 
     #[test]
     fn a_models_kind_is_read_from_its_name() {
