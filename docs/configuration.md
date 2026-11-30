@@ -85,7 +85,7 @@ that kind.
 ## Providers
 
 A provider is a `vendor` with its key, or any compatible endpoint given
-`formats` and a `base_url`. The vendors are `openai`, `anthropic`, `gemini`,
+`formats` and a `base_url`. The vendors are `openai`, `anthropic`, `coreweave`, `gemini`,
 `respan`, `typesafe`, `groq`, `deepseek`, `openrouter`, `xai`, `mistral`,
 `minimax`, `together`, `fireworks`, `ollama`, `azure`, `bedrock`, `vllm`, `cloudflare`, `cerebras`,
 `perplexity`, `deepinfra`, `empiriolabs`, `phonic`, `morph`, `stepfun`, `qwen`,
