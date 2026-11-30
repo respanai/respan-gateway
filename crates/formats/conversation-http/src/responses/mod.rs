@@ -95,7 +95,9 @@ use crate::schema::{
     unsupported_fields, unwritable_content, usage_extra,
 };
 
-use respan_gateway_conversation::{Assembled, Content, Finish, Input, Output, Start, Usage};
+use respan_gateway_conversation::{
+    Assembled, CacheMark, Content, Finish, Input, Output, Start, Usage,
+};
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
 use respan_gateway_http::{ClientIo, Encoder, ProviderIo};
@@ -198,6 +200,14 @@ impl Schema for OpenAiResponses {
     const OWN: &'static [&'static str] = &["text", "reasoning", request::INSTRUCTIONS];
     type Decoding = ResponsesDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        crate::schema::openai_cache_field(mark, true)
+    }
+
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        crate::schema::openai_cache_mark(fields, true)
+    }
+
     /// A client of another format can name no response: none is stored,
     /// and its reasoning comes signed, for its client to send back. It is
     /// sent only the effort and sampling its model takes (`fit_gpt`).
@@ -243,6 +253,7 @@ impl Schema for OpenAiResponses {
         request::read_format(v, &mut chat);
         chat.options.service_tier = crate::schema::take_text::<Self>(&mut chat, "service_tier");
         request::read_reasoning(&mut chat);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 

@@ -326,8 +326,14 @@ pub enum Content {
     Text {
         /// The text.
         text: String,
-        /// The part's fields the kind has no place for, such as a cache
-        /// marker.
+        /// A mark that the conversation up to the end of this text is kept
+        /// in the provider's cache, for a later request to read.
+        // WARN: only Anthropic and OpenAI's two formats mark a part; Gemini
+        // and Converse drop it. A mark on a part that is no text, or on a
+        // tool, stays native.
+        #[cfg_attr(feature = "serde", serde(default))]
+        cache: Option<CacheMark>,
+        /// The part's fields the kind has no place for.
         #[cfg_attr(feature = "serde", serde(skip))]
         native: Native,
     },
@@ -412,6 +418,19 @@ impl Content {
             native: Native::default(),
         }
     }
+}
+
+/// How long a provider keeps what a [`Content::Text`] marks for its cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum CacheMark {
+    /// As long as the provider does unless told: Anthropic's five minutes,
+    /// OpenAI's thirty.
+    Default,
+    /// The longer of the provider's two lifetimes: Anthropic's hour,
+    /// OpenAI's twelve.
+    Long,
 }
 
 /// A tool a request offers the model.
@@ -523,6 +542,7 @@ impl From<&str> for Content {
     fn from(text: &str) -> Self {
         Content::Text {
             text: text.into(),
+            cache: None,
             native: Native::default(),
         }
     }
@@ -532,6 +552,7 @@ impl From<String> for Content {
     fn from(text: String) -> Self {
         Content::Text {
             text,
+            cache: None,
             native: Native::default(),
         }
     }

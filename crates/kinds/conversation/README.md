@@ -46,6 +46,9 @@ history. Assembly checks block consistency; the reader checks stream completion.
 `Output::is_content` selects starts, block events and finishes; usage and opaque
 events are excluded. Policies may instead select specific variants.
 
+A text part may mark the conversation up to its end for the provider's
+cache (`CacheMark`, at the provider's usual lifetime or its longer one).
+
 Tools are typed too: a request's `Tool`s and `ToolChoice` (auto, none,
 required, one tool, or a set the model may call alone, `Allowed`), a web
 search the provider runs (`ProviderTool::WebSearch`, its allowed and blocked

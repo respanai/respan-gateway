@@ -236,6 +236,22 @@ answer alone. Chat Completions and Gemini have no place for a tool's result
 in a response, so they return no steps: a client that uses the gateway's
 tools and keeps them in its history uses Responses or Anthropic Messages.
 
+## Cache marks
+
+A text part's mark that the conversation up to its end is cached
+(`Content::Text::cache`) is Anthropic's `cache_control: {type: "ephemeral"}`
+and the `prompt_cache_breakpoint: {mode: "explicit"}` of OpenAI's two
+formats. `CacheMark::Long` is the longer lifetime of each: Anthropic's
+`ttl: "1h"` and Responses' `ttl: "12h"`; Chat Completions takes no lifetime
+on a part, so its mark is written without one. A mark that says more, a
+lifetime spelled out that is the default (`5m`, `30m`), and a mark on a part
+that is no text or on a tool stay native. Gemini and Converse mark no part
+and drop it. Of the cache writes a provider then reports,
+`Usage::cache_write_long_input_tokens` are those of the longer lifetime:
+Anthropic's `cache_creation.ephemeral_1h_input_tokens` and Responses'
+`cache_write_tokens_details.ttl_12h_tokens`, each written for the other's
+client.
+
 ## Reasoning and sampling
 
 `Input.options.reasoning` is the kind's; each format reads and

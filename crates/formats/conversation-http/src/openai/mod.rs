@@ -65,8 +65,8 @@ use crate::schema::{
     take_text, tidy, unix_now, unsupported_fields, usage_extra,
 };
 use respan_gateway_conversation::{
-    Assembled, AssembledBlock, AssembledItem, Block, Content, Finish, Input, Output, Reasoning,
-    Role, Usage,
+    Assembled, AssembledBlock, AssembledItem, Block, CacheMark, Content, Finish, Input, Output,
+    Reasoning, Role, Usage,
 };
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
@@ -304,6 +304,7 @@ impl Schema for OpenAiChat {
                 parse_effort(e.as_str()?)
             })
             .map(Reasoning::effort);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 
@@ -462,6 +463,14 @@ impl Schema for OpenAiChat {
         let code = fault.code();
         let error = json!({ "message": fault.message(), "type": error_type(fault), "param": null, "code": code });
         json!({ "error": merge_details(error, fault) })
+    }
+
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        crate::schema::openai_cache_field(mark, false)
+    }
+
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        crate::schema::openai_cache_mark(fields, false)
     }
 
     /// A client of another format cannot know what a GPT refuses: it is

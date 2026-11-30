@@ -52,7 +52,8 @@ use crate::schema::{
     sealed, set, stop_json, unsupported_fields, unwritable_content, usage_extra,
 };
 use respan_gateway_conversation::{
-    Assembled, AssembledItem, Block, Content, Finish, Input, Message, Output, Role, Usage,
+    Assembled, AssembledItem, Block, CacheMark, Content, Finish, Input, Message, Output, Role,
+    Usage,
 };
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
@@ -247,6 +248,24 @@ impl Schema for AnthropicMessages {
     const OWN: &'static [&'static str] = &["metadata", "output_config", "thinking"];
     type Decoding = AnthropicDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        let field = match mark {
+            CacheMark::Default => json!({ "type": "ephemeral" }),
+            CacheMark::Long => json!({ "type": "ephemeral", "ttl": "1h" }),
+            _ => return None,
+        };
+        Some(("cache_control", field))
+    }
+
+    /// A lifetime it spells out that is its default stays the part's own.
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        let key = "cache_control";
+        [CacheMark::Default, CacheMark::Long]
+            .into_iter()
+            .find(|mark| Self::cache_field(*mark).is_some_and(|(_, f)| fields.get(key) == Some(&f)))
+            .map(|mark| (key, mark))
+    }
+
     /// A client of another format names its reasoning by an effort alone:
     /// Claude thinks as its model does for it (`effort_thinking`), to an
     /// effort it has (`fit_effort`), and is sent only the sampling it takes
@@ -335,6 +354,7 @@ impl Schema for AnthropicMessages {
         read_output(v, &mut chat);
         read_thinking(&mut chat);
         read_effort(&mut chat);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 
