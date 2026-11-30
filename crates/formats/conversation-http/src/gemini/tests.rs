@@ -237,7 +237,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
         "safetySettings": [{ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" }],
         "tools": [{ "codeExecution": {} }],
         "toolConfig": { "functionCallingConfig": { "mode": "VALIDATED" } },
-        "generationConfig": { "seed": 3, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
+        "generationConfig": { "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
     });
     let chat = GeminiGenerate.decode_json(&body).expect("read");
     let native = GeminiGenerate::fields(&chat.native);
@@ -246,7 +246,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     }
     assert_eq!(
         native["generationConfig"],
-        json!({ "seed": 3, "thinkingConfig": { "thinkingBudget": -1 } })
+        json!({ "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 } })
     );
     assert_eq!(chat.options.temperature, Some(1.0));
     assert!(matches!(chat.messages[0].content[1], Content::Native(..)));
@@ -255,7 +255,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     assert_eq!(back["tools"], body["tools"]);
     assert_eq!(back["toolConfig"], body["toolConfig"]);
     assert_eq!(back["contents"], body["contents"]);
-    assert_eq!(back["generationConfig"]["seed"], 3);
+    assert_eq!(back["generationConfig"]["responseLogprobs"], true);
     assert_eq!(back["generationConfig"]["temperature"], 1.0);
 }
 
@@ -366,6 +366,7 @@ fn structured_output_is_a_mime_type_and_a_schema() {
             name: "response".into(),
             description: None,
             schema: schema.clone(),
+            strict: None,
         })
     );
     let back = written(body, |_| {}).expect("a request");
@@ -460,7 +461,11 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
         })
         .collect();
     assert_eq!(words, [(0, "Hel"), (0, "lo"), (0, "!")]);
-    assert!(matches!(&events[0], Output::Start(s) if s.id == "r1" && s.model == "gemini-x"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Output::Start(s) if s.id == "r1" && s.model == "gemini-x"))
+    );
     assert!(events.contains(&Output::finished(Finish::Stop)));
     assert_eq!(
         events
@@ -475,6 +480,22 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
 fn a_stream_that_ends_without_a_finish_was_cut() {
     let cut = decode(&[text_chunk("Hel")]);
     assert!(cut.is_err());
+}
+
+#[test]
+fn a_native_chunk_cannot_bypass_a_filter_that_edits_its_text() {
+    let mut events = decode(&[last_chunk("upstream text", "STOP")]).expect("events");
+    let text = events.iter_mut().find_map(|event| match event {
+        Output::Delta {
+            delta: Delta::Text(text),
+            ..
+        } => Some(text),
+        _ => None,
+    });
+    *text.expect("text delta") = "filtered text".into();
+    let stream = stream_of(&events).expect("stream");
+    assert!(stream.contains("filtered text"));
+    assert!(!stream.contains("upstream text"));
 }
 
 #[test]
@@ -516,7 +537,14 @@ fn a_function_call_is_a_tool_block_and_stop_with_it_is_a_tool_use() {
     // Each signature is the kind's, over its part's block.
     assert!(events.contains(&Output::signature(Some(1), "s")));
     assert!(events.contains(&Output::signature(Some(2), "t")));
-    assert_eq!(decode_body(&chunk), events);
+    assert_eq!(
+        decode_body(&chunk),
+        events
+            .iter()
+            .filter(|e| super::decode::Chunk::of(e).is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    );
 
     // A Chat client has them in `extra_content`: the call's on its entry, the
     // text's on the message, whole and streamed.
@@ -535,6 +563,7 @@ fn a_function_call_is_a_tool_block_and_stop_with_it_is_a_tool_use() {
         .iter()
         .try_for_each(|e| stream.encode(e, &mut frames))
         .expect("a stream");
+    stream.end(Ok(()), &mut frames).expect("end of stream");
     let text: String = frames.iter().map(|f| String::from_utf8_lossy(f)).collect();
     let deltas: Vec<Value> = text
         .split("\n\n")
@@ -906,4 +935,47 @@ fn an_empty_text_beside_a_call_is_no_empty_part() {
     let v = written(signed, |_| {}).expect("written");
     let kept = json!({ "text": "", "thoughtSignature": "t" });
     assert_eq!(v["contents"][0]["parts"][1], kept, "{v}");
+}
+
+/// Gemini has no part for a call the gateway ran: a client of it gets what
+/// it got before such calls were shown.
+#[test]
+fn a_call_the_gateway_ran_and_its_result_are_left_out() {
+    let reply = |ran: bool| {
+        let text = |block: u32, text: &str| {
+            [
+                Output::block_start(block, Block::Text),
+                Output::text(block, text),
+                Output::block_end(block),
+            ]
+        };
+        let mut events = vec![Output::start("r1", "gemini-x")];
+        events.extend(text(0, "Looking."));
+        if ran {
+            let call = Block::GatewayCall {
+                id: "call_1".into(),
+                name: "gh__search".into(),
+            };
+            let result = Block::ToolResult {
+                id: "call_1".into(),
+                is_error: true,
+            };
+            events.extend([
+                Output::block_start(1, call),
+                Output::arguments(1, "{}"),
+                Output::block_end(1),
+                Output::block_start(2, result),
+                Output::result(2, "no access"),
+                Output::block_end(2),
+            ]);
+        }
+        events.extend(text(3, "Done."));
+        events.push(Output::usage(Usage::new(3, 2)));
+        events.push(Output::finished(Finish::Stop));
+        events
+    };
+    let stream = |ran| stream_of(&reply(ran)).expect("a stream");
+    assert_eq!(stream(true), stream(false));
+    let body = |ran| body_of(&reply(ran)).expect("a body");
+    assert_eq!(body(true), body(false));
 }

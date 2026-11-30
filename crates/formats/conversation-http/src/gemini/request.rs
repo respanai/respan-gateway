@@ -6,7 +6,9 @@
 
 use crate::Schema;
 use crate::gemini::GeminiGenerate;
+use crate::schema::only;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use respan_gateway_conversation::Detail;
 use respan_gateway_conversation::{
     Content, Effort, Input, Media, MediaSource, Message, ProviderTool, Reasoning, ResponseFormat,
     Role, Tool, ToolChoice,
@@ -219,6 +221,19 @@ fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
         fields.insert(which.into(), nested.into());
     }
     let mut media = Media::new(mime, source);
+    media.detail = fields
+        .get("mediaResolution")
+        .filter(|r| only(r, &["level"]))
+        .and_then(|r| match r["level"].as_str()? {
+            "MEDIA_RESOLUTION_LOW" => Some(Detail::Low),
+            "MEDIA_RESOLUTION_MEDIUM" => Some(Detail::Medium),
+            "MEDIA_RESOLUTION_HIGH" => Some(Detail::High),
+            "MEDIA_RESOLUTION_ULTRA_HIGH" => Some(Detail::Max),
+            _ => None,
+        });
+    if media.detail.is_some() {
+        fields.shift_remove("mediaResolution");
+    }
     media.native = GeminiGenerate::native(fields);
     Ok(match mime.split('/').next() {
         Some("image") => Some(Content::Image(media)),
@@ -456,6 +471,16 @@ fn write_media(media: &Media, in_result: bool) -> Value {
     if let (Some(name), Some(Value::Object(data)), true) = (&media.name, data, in_result) {
         data.insert("displayName".into(), name.as_str().into());
     }
+    let level = media.detail.and_then(|d| match d {
+        Detail::Low => Some("MEDIA_RESOLUTION_LOW"),
+        Detail::Medium => Some("MEDIA_RESOLUTION_MEDIUM"),
+        Detail::High => Some("MEDIA_RESOLUTION_HIGH"),
+        Detail::Max => Some("MEDIA_RESOLUTION_ULTRA_HIGH"),
+        _ => None,
+    });
+    if let (Some(level), Some(part)) = (level, part.as_object_mut()) {
+        part.insert("mediaResolution".into(), json!({ "level": level }));
+    }
     merge_fields(&mut part, &GeminiGenerate::fields(&media.native).clone());
     part
 }
@@ -494,14 +519,16 @@ pub(super) fn json_schema(schema: &Value) -> Value {
     }
 }
 
-/// The function declarations of `tools` and an empty `googleSearch`, if all
-/// of it is that; else the whole `tools` stays native.
-fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>)> {
-    let mut out = Vec::new();
-    let mut provided = Vec::new();
+/// The function declarations of `tools` and its empty `googleSearch`es, and
+/// whether that is all of it.
+fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
+    let mut out = (Vec::new(), Vec::new(), true);
     for tool in tools.as_array()? {
         if *tool == json!({ "googleSearch": {} }) {
-            provided.push(ProviderTool::WebSearch {
+            out.1.push(ProviderTool::WebSearch {
+                allowed_domains: Vec::new(),
+                blocked_domains: Vec::new(),
+                user_location: None,
                 native: Native::default(),
             });
             continue;
@@ -510,35 +537,43 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>)> {
             .as_object()
             .is_some_and(|o| o.keys().all(|k| k == "functionDeclarations"));
         if !clean {
-            return None;
+            out.2 = false;
+            continue;
         }
         for d in tool["functionDeclarations"]
             .as_array()
             .into_iter()
             .flatten()
         {
-            let function = d.as_object()?;
-            let known = ["name", "description", "parameters", "parametersJsonSchema"];
-            let rest = remainder(d, &known);
-            let schema = match (
-                function.get("parameters"),
-                function.get("parametersJsonSchema"),
-            ) {
-                (Some(_), Some(_)) => return None,
-                (Some(p), None) => json_schema(p),
-                (None, Some(p)) => p.clone(),
-                (None, None) => Value::Null,
-            };
-            let mut tool = Tool::new(d["name"].as_str()?, schema);
-            tool.description = match &d["description"] {
-                Value::Null => None,
-                text => Some(text.as_str()?.to_owned()),
-            };
-            tool.native = GeminiGenerate::native(rest);
-            out.push(tool);
+            match declaration(d) {
+                Some(tool) => out.0.push(tool),
+                None => out.2 = false,
+            }
         }
     }
-    Some((out, provided))
+    Some(out)
+}
+
+/// A function declaration as the kind's tool, if the kind can say it.
+fn declaration(d: &Value) -> Option<Tool> {
+    let function = d.as_object()?;
+    let known = ["name", "description", "parameters", "parametersJsonSchema"];
+    let schema = match (
+        function.get("parameters"),
+        function.get("parametersJsonSchema"),
+    ) {
+        (Some(_), Some(_)) => return None,
+        (Some(p), None) => json_schema(p),
+        (None, Some(p)) => p.clone(),
+        (None, None) => Value::Null,
+    };
+    let mut tool = Tool::new(d["name"].as_str()?, schema);
+    tool.description = match &d["description"] {
+        Value::Null => None,
+        text => Some(text.as_str()?.to_owned()),
+    };
+    tool.native = GeminiGenerate::native(remainder(d, &known));
+    Some(tool)
 }
 
 /// The tool choice `toolConfig` says, if the kind has it all.
@@ -562,17 +597,23 @@ fn choice_of(config: &Value) -> Option<ToolChoice> {
         ("NONE", []) => Some(ToolChoice::None),
         ("ANY", []) => Some(ToolChoice::Required),
         ("ANY", [name]) => Some(ToolChoice::Tool((*name).into())),
+        ("ANY", names) => Some(ToolChoice::Allowed {
+            names: names.iter().map(|n| (*n).into()).collect(),
+            required: true,
+        }),
         _ => None,
     }
 }
 
-/// The request's tools and their choice, if the kind can say them: then they
-/// leave the request's `native`.
+/// The request's tools and their choice, those the kind can say; a `tools`
+/// the kind cannot say all of also stays whole in the request's `native`,
+/// which only this format writes.
 pub(super) fn read_tools(v: &Value, chat: &mut Input) {
-    if let Some((tools, provided)) = declarations(&v["tools"]) {
-        chat.tools = tools;
-        chat.provider_tools = provided;
-    } else if says(&v["tools"]) {
+    let mut all = false;
+    if let Some((tools, provided, every)) = declarations(&v["tools"]) {
+        (chat.tools, chat.provider_tools, all) = (tools, provided, every);
+    }
+    if !all && says(&v["tools"]) {
         let tools = v["tools"].clone();
         edit_native::<GeminiGenerate, _>(&mut chat.native, |f| f.insert("tools".into(), tools));
     }
@@ -627,9 +668,24 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         write_search::<GeminiGenerate>(provided)?;
         tools.push(json!({ "googleSearch": {} }));
     }
-    let tools = (!tools.is_empty())
-        .then(|| tools.into())
-        .or_else(|| native("tools"));
+    // A request of this format keeps its whole list, the kind's part of it
+    // too, then any function the list does not name, such as a plugin's.
+    let tools = match native("tools") {
+        Some(Value::Array(mut own)) => {
+            let listed = |name: &Value| {
+                let declared = |t: &Value| t["functionDeclarations"].as_array().cloned();
+                (own.iter().filter_map(declared).flatten()).any(|d| d["name"] == *name)
+            };
+            let added: Vec<Value> = (declarations.into_iter())
+                .filter(|d| !listed(&d["name"]))
+                .collect();
+            if !added.is_empty() {
+                own.push(json!({ "functionDeclarations": added }));
+            }
+            Some(own.into())
+        }
+        own => own.or_else(|| (!tools.is_empty()).then(|| tools.into())),
+    };
     set(v, "tools", tools);
     // WARN: Gemini cannot turn off parallel tool calls; the ask is dropped.
     let mode = match &chat.options.tool_choice {
@@ -640,6 +696,12 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         Some(ToolChoice::Tool(name)) => {
             Some(json!({ "mode": "ANY", "allowedFunctionNames": [name] }))
         }
+        Some(ToolChoice::Allowed {
+            names,
+            required: true,
+        }) => Some(json!({ "mode": "ANY", "allowedFunctionNames": names })),
+        // WARN: Gemini narrows the tools only when a call is required.
+        Some(ToolChoice::Allowed { .. }) => Some(json!({ "mode": "AUTO" })),
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
     let mut config = native("toolConfig").unwrap_or_else(|| json!({}));
@@ -677,6 +739,7 @@ fn read_format(config: &mut Map<String, Value>) -> Option<ResponseFormat> {
                     "responseSchema" => json_schema(schema),
                     _ => schema.clone(),
                 },
+                strict: None,
             }
         }
         _ => return None,
@@ -698,6 +761,8 @@ pub(super) fn read_config(v: &Value, chat: &mut Input) {
     chat.options.max_output_tokens = take("maxOutputTokens").and_then(|v| v.as_u64());
     chat.options.temperature = take("temperature").and_then(|v| v.as_f64());
     chat.options.top_p = take("topP").and_then(|v| v.as_f64());
+    chat.options.top_k = take("topK").and_then(|v| v.as_u64());
+    chat.options.seed = take("seed").and_then(|v| v.as_i64());
     if let Some(Value::Array(stops)) = take("stopSequences") {
         chat.options.stop = stops
             .iter()
@@ -734,6 +799,11 @@ pub(super) fn write_config(chat: &Input, v: &mut Map<String, Value>) -> Result<(
     set_field("maxOutputTokens", o.max_output_tokens.map(Into::into));
     set_field("temperature", o.temperature.map(Into::into));
     set_field("topP", o.top_p.map(Into::into));
+    set_field("topK", o.top_k.map(Into::into));
+    // WARN: Gemini's seed is 32 bits; a wider one is dropped. Its models
+    // refuse a penalty, so another format's is dropped too.
+    let seed = o.seed.filter(|seed| i32::try_from(*seed).is_ok());
+    set_field("seed", seed.map(Into::into));
     set_field("stopSequences", crate::schema::stop_json(&o.stop));
     match &o.response_format {
         None | Some(ResponseFormat::Text) => {}

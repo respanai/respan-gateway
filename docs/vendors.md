@@ -24,40 +24,42 @@ Each vendor is in one of two tiers:
 
 | | Vendor | `vendor` | Key | Formats |
 |:-:|---|---|---|---|
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/respan-dark.svg"><img src="assets/vendors/respan.svg" width="20" height="20" alt=""></picture> | Respan | `respan` | `RESPAN_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, `decisions` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/openai-dark.svg"><img src="assets/vendors/openai.svg" width="20" height="20" alt=""></picture> | OpenAI | `openai` | `OPENAI_API_KEY` | `openai-chat`, `openai-responses`, `openai-realtime`, `openai-live`, `openai-images`, `openai-transcriptions`, `openai-speech`, `openai-embeddings`, `openai-decisions` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/anthropic-dark.svg"><img src="assets/vendors/anthropic.svg" width="20" height="20" alt=""></picture> | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `anthropic-messages` |
-| <img src="assets/vendors/gemini.svg" width="20" height="20" alt=""> | Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-generate`, `openai-chat`, `gemini-live`, `gemini-images`, `gemini-omni`, `gemini-decisions`, `gemini-embeddings`, `gemini-speech` |
+| <img src="assets/vendors/gemini.svg" width="20" height="20" alt=""> | Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-generate`, `openai-chat`, `gemini-live`, `gemini-images`, `gemini-omni`, `gemini-decisions`, `gemini-embeddings`, `gemini-speech`, `gemini-transcriptions` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/ollama-dark.svg"><img src="assets/vendors/ollama.svg" width="20" height="20" alt=""></picture> | Ollama | `ollama` | none; `OLLAMA_HOST` says where | `openai-chat`, `openai-embeddings` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/respan-dark.svg"><img src="assets/vendors/respan.svg" width="20" height="20" alt=""></picture> | Respan | `respan` | `RESPAN_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, `decisions` |
 | <img src="assets/vendors/typesafe.png" width="20" height="20" alt=""> | TypeSafe | `typesafe` | `TYPESAFE_API_KEY` | `decisions` |
 
 ## 🟡 Yellow
 
 | | Vendor | `vendor` | Key | Formats |
 |:-:|---|---|---|---|
-| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/groq-dark.svg"><img src="assets/vendors/groq.svg" width="20" height="20" alt=""></picture> | Groq | `groq` | `GROQ_API_KEY` | `openai-chat`, `openai-transcriptions`, `openai-speech` |
-| <img src="assets/vendors/deepseek.svg" width="20" height="20" alt=""> | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `openai-chat`, `anthropic-messages` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/openrouter-dark.svg"><img src="assets/vendors/openrouter.svg" width="20" height="20" alt=""></picture> | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `openai-images`, `openai-embeddings`, `openai-transcriptions`, `openai-speech`, `openrouter-videos`, `decisions` |
+| <img src="assets/vendors/azure.svg" width="20" height="20" alt=""> | Azure | `azure` | `AZURE_OPENAI_API_KEY` | `openai-chat`, `openai-responses`, `openai-decisions`, `openai-realtime` |
+| <img src="assets/vendors/bedrock.svg" width="20" height="20" alt=""> | Amazon Bedrock | `bedrock` | `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` | `bedrock-converse`, `anthropic-messages` (Claude), `bedrock-embeddings`, `bedrock-images` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/xai-dark.svg"><img src="assets/vendors/xai.svg" width="20" height="20" alt=""></picture> | xAI | `xai` | `XAI_API_KEY` | `openai-chat`, `openai-images`, `openai-realtime` |
-| | MiniMax | `minimax` | `MINIMAX_API_KEY` | `openai-chat`, `openai-images`, `minimax-videos`, `minimax-speech` |
 | <img src="assets/vendors/mistral.svg" width="20" height="20" alt=""> | Mistral | `mistral` | `MISTRAL_API_KEY` | `openai-chat`, `openai-embeddings`, `openai-transcriptions`, `openai-speech`, `mistral-realtime` |
+| <img src="assets/vendors/qwen.svg" width="20" height="20" alt=""> | Qwen | `qwen` | `DASHSCOPE_API_KEY` | `openai-chat`, `dashscope-speech`, `dashscope-transcriptions`, `dashscope-images`, `dashscope-videos`, `openai-realtime-beta` |
+| <img src="assets/vendors/deepseek.svg" width="20" height="20" alt=""> | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `openai-chat`, `anthropic-messages` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/deepinfra-dark.svg"><img src="assets/vendors/deepinfra.svg" width="20" height="20" alt=""></picture> | DeepInfra | `deepinfra` | `DEEPINFRA_API_KEY` | `openai-chat`, `openai-images`, `openai-embeddings`, `openai-speech`, `openai-transcriptions`, `openai-videos`, `decisions` |
 | <img src="assets/vendors/together.svg" width="20" height="20" alt=""> | Together | `together` | `TOGETHER_API_KEY` | `openai-chat`, `openai-images`, `openai-embeddings`, `together-videos` |
 | <img src="assets/vendors/fireworks.svg" width="20" height="20" alt=""> | Fireworks | `fireworks` | `FIREWORKS_API_KEY` | `openai-chat`, `openai-embeddings`, `decisions` (at `/systemone`), `openai-decisions` |
-| <img src="assets/vendors/azure.svg" width="20" height="20" alt=""> | Azure OpenAI | `azure` | `AZURE_OPENAI_API_KEY` | `openai-chat`, `openai-responses`, `openai-decisions`, `openai-realtime` |
-| | Amazon Bedrock | `bedrock` | `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` | `bedrock-converse`, `anthropic-messages` (Claude), `bedrock-embeddings`, `bedrock-images` |
-| <img src="assets/vendors/vllm.svg" width="20" height="20" alt=""> | vLLM | `vllm` | none | `openai-chat` |
-| <img src="assets/vendors/cloudflare.svg" width="20" height="20" alt=""> | Cloudflare | `cloudflare` | `CLOUDFLARE_API_TOKEN` | `openai-chat`, `openai-embeddings` |
-| <img src="assets/vendors/cerebras.svg" width="20" height="20" alt=""> | Cerebras | `cerebras` | `CEREBRAS_API_KEY` | `openai-chat` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/baseten-dark.svg"><img src="assets/vendors/baseten.svg" width="20" height="20" alt=""></picture> | Baseten | `baseten` | `BASETEN_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `decisions` (at `/systemone`) |
 | <img src="assets/vendors/perplexity.svg" width="20" height="20" alt=""> | Perplexity | `perplexity` | `PERPLEXITY_API_KEY` | `openai-responses`, `decisions` |
+| <img src="assets/vendors/minimax.svg" width="20" height="20" alt=""> | MiniMax | `minimax` | `MINIMAX_API_KEY` | `openai-chat`, `openai-images`, `openai-transcriptions` (its speech recognition, at `/speech_to_text`), `minimax-videos`, `minimax-speech` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/zai-dark.svg"><img src="assets/vendors/zai.svg" width="20" height="20" alt=""></picture> | Z.ai | `zai` | `ZAI_API_KEY` | `openai-chat`, `openai-images`, `openai-transcriptions` (its usage in Chat Completions' counts), `zai-videos` |
+| <img src="assets/vendors/cloudflare.svg" width="20" height="20" alt=""> | Cloudflare | `cloudflare` | `CLOUDFLARE_API_TOKEN` | `openai-chat`, `openai-embeddings` |
+| <img src="assets/vendors/vllm.svg" width="20" height="20" alt=""> | vLLM | `vllm` | none | `openai-chat` |
 | <img src="assets/vendors/empiriolabs.png" width="20" height="20" alt=""> | EmpirioLabs AI | `empiriolabs` | `EMPIRIOLABS_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, `openai-images`, `openai-embeddings`, `openai-speech`, `openai-realtime`, `decisions`, `empiriolabs-videos` |
-| <img src="assets/vendors/deepinfra.svg" width="20" height="20" alt=""> | DeepInfra | `deepinfra` | `DEEPINFRA_API_KEY` | `openai-chat`, `openai-images`, `openai-embeddings`, `openai-speech`, `openai-transcriptions`, `openai-videos`, `decisions` |
-| | Phonic | `phonic` | `PHONIC_API_KEY` | `phonic-sts` |
-| | Morph | `morph` | `MORPH_API_KEY` | `openai-chat`, `decisions` (at `/systemone`) |
-| | StepFun | `stepfun` | `STEPFUN_API_KEY` | `openai-chat`, `openai-speech`, `openai-transcriptions`, `openai-realtime-beta` |
-| | Qwen | `qwen` | `DASHSCOPE_API_KEY` | `openai-chat`, `dashscope-speech`, `dashscope-transcriptions`, `dashscope-images`, `dashscope-videos`, `openai-realtime-beta` |
-| | Baseten | `baseten` | `BASETEN_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `decisions` (at `/systemone`) |
-| | Concentrate | `concentrate` | `CONCENTRATE_API_KEY` | `openai-chat`, `openai-responses`, `decisions` (at `/systemone`), `openai-decisions` |
-| | Prime Intellect | `primeintellect` | `PRIME_API_KEY` | `openai-chat`, `decisions` (its evaluations, at `/evaluations`) |
+| <img src="assets/vendors/stepfun.svg" width="20" height="20" alt=""> | StepFun | `stepfun` | `STEPFUN_API_KEY` | `openai-chat`, `openai-speech`, `openai-transcriptions`, `openai-realtime-beta` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/primeintellect-dark.png"><img src="assets/vendors/primeintellect.png" width="20" height="20" alt=""></picture> | Prime Intellect | `primeintellect` | `PRIME_API_KEY` | `openai-chat`, `decisions` (its evaluations, at `/evaluations`) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/morph-dark.svg"><img src="assets/vendors/morph.svg" width="20" height="20" alt=""></picture> | Morph | `morph` | `MORPH_API_KEY` | `openai-chat`, `decisions` (at `/systemone`) |
+| <img src="assets/vendors/deeprelay.svg" width="20" height="20" alt=""> | DeepRelay | `deeprelay` | `DEEPRELAY_API_KEY` | `openai-chat`, `openai-embeddings`, `openai-images`, `openai-videos` (a creation's `seconds` a number) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/phonic-dark.svg"><img src="assets/vendors/phonic.svg" width="20" height="20" alt=""></picture> | Phonic | `phonic` | `PHONIC_API_KEY` | `phonic-sts` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/groq-dark.svg"><img src="assets/vendors/groq.svg" width="20" height="20" alt=""></picture> | Groq | `groq` | `GROQ_API_KEY` | `openai-chat`, `openai-transcriptions`, `openai-speech` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/cerebras-dark.svg"><img src="assets/vendors/cerebras.svg" width="20" height="20" alt=""></picture> | Cerebras | `cerebras` | `CEREBRAS_API_KEY` | `openai-chat` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/concentrate-dark.svg"><img src="assets/vendors/concentrate.svg" width="20" height="20" alt=""></picture> | Concentrate | `concentrate` | `CONCENTRATE_API_KEY` | `openai-chat`, `openai-responses`, `decisions` (at `/systemone`), `openai-decisions` |
 
 These tables are kept by hand: a vendor added to `ALL` in
 [`crates/vendors`](../crates/vendors/README.md), or a format added to a
@@ -74,10 +76,61 @@ This integration has not been verified against the live API.
 MiniMax speech, `minimax-speech`, is called at the same base URL, `/t2a_v2`; the
 key is a bearer token.
 
+MiniMax's speech recognition is OpenAI's transcriptions at `/speech_to_text`
+of the same base URL. Its seconds are an answer's `duration`, and its stream
+is answered in OpenAI's events once it ended. A `text`, `srt` or `vtt` answer
+is asked as `verbose_json` and rendered from its segments; a translation is
+refused before sending, and a `language` is not passed on.
+
 xAI's images take no `size`: it is sent as the nearest `aspect_ratio` xAI
 draws (within 5%, else 400) and a `resolution`, `2k` above 1024 pixels on the
 long side, else `1k`. xAI takes no form, so an edit's images are sent in JSON
 as data URLs of their bytes.
+
+## Provider settings from OpenAI clients
+
+A client of `openai-speech`, `openai-transcriptions` or `openai-videos` can
+set what only one provider has in a top-level `provider` field, as OpenRouter
+takes it: `{"options": {"<vendor id>": {"<key>": <value>}}}`, each vendor by
+its id in the tables above. A call to a provider of that vendor carries those
+settings, where its format says; another vendor's are ignored. A form's
+`provider` is the same object as JSON text.
+
+```json
+{
+  "model": "speech-2.8-hd",
+  "input": "Hello",
+  "voice": "English_expressive_narrator",
+  "provider": {"options": {"minimax": {"pitch": 3, "language_boost": "English"}}}
+}
+```
+
+Each format lets through only the keys below. Any other key for the vendor
+the call goes to, or a key whose field the gateway already maps from the
+request (a `size`, `seconds`, `voice` or `language`), is refused, 400, naming
+`provider.options.<vendor>.<key>`. A setting a typed field of the request
+covers, such as a video's size, is set by that field only.
+
+| Format | Vendor id | Keys |
+| --- | --- | --- |
+| `minimax-speech` | `minimax` | `vol`, `pitch`, `emotion` (in `voice_setting`), `language_boost`, `pronunciation_dict`, `text_normalization_mode`, `voice_modify` |
+| `minimax-videos` | `minimax` | `extra` |
+| `dashscope-transcriptions` | `qwen` | `asr_options` (an object, joined field by field to the `language` the request gave) |
+| `dashscope-videos` | `qwen` | `prompt_extend`, `watermark`, `shot_type` (in `parameters`) |
+| `dashscope-speech` | `qwen` | none |
+| `gemini-speech` | `gemini` | none |
+| `zai-videos` | `zai` | `fps`, `quality` |
+| `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
+| `empiriolabs-videos` | `empiriolabs` | `mode` |
+| `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
+
+`provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,
+`openai-transcriptions`, `openai-images`, `openai-videos`, `openai-embeddings`,
+at OpenAI or any vendor, a dialect of it included) never sends it on, whatever
+the vendor, so no setting for another provider leaves the gateway. Such a
+vendor already receives the request's other extra fields at the top level, so
+it needs no entry of its own. OpenRouter is the one exception: `provider` is its
+own field and is sent as it is.
 
 ## Base URLs
 
@@ -98,7 +151,8 @@ formats (`openai-images`, `openai-transcriptions`, `openai-speech`,
 `https://api.empiriolabs.ai` and `https://api.minimax.io`. Gemini's own formats, `gemini-generate`
 (`generateContent` and `streamGenerateContent`, the model in the path),
 `gemini-images` (its image models' `generateContent`), `gemini-speech` (its
-speech models' `interactions`), `gemini-omni` and
+speech models' `interactions`), `gemini-transcriptions` (its transcription
+models' `generateContent`), `gemini-omni` and
 `gemini-decisions` (at `/decisions`, the model in the body), take `https://generativelanguage.googleapis.com/v1beta` with
 the key in `x-goog-api-key`; EmpirioLabs AI serves `gemini-generate` at
 `https://api.empiriolabs.ai/v1beta`. DeepInfra serves `decisions` at
@@ -108,7 +162,7 @@ its own URL in `formats`. Session formats take a `wss://` URL as their
 SDK does: `wss://api.openai.com/v1` for `openai-realtime` (EmpirioLabs AI's
 at `wss://api.empiriolabs.ai/v1`, which takes a transcription session's model
 at `?model=` too; xAI's, which its Grok Voice models speak, at
-`wss://api.x.ai/v1`; Azure OpenAI's at its resource's
+`wss://api.x.ai/v1`; Azure's at its resource's
 `wss://<resource>.openai.azure.com/openai/v1`, the deployment at `?model=`
 and the key in `api-key`) and
 `openai-live` (OpenAI's Live API, which its Live models
@@ -153,9 +207,18 @@ video generation, which its
 OpenAI-compatible endpoint does not serve), take its region's API with the
 version, `https://dashscope-intl.aliyuncs.com/api/v1`, the key a bearer token.
 
-Z.ai's `zai-videos` (CogVideoX video generation on its international site)
-takes its API with the version, `https://api.z.ai/api/paas/v4`, the key a
-bearer token.
+Z.ai's formats, its OpenAI-compatible ones and `zai-videos` (CogVideoX
+video generation), take its international site's API with the version,
+`https://api.z.ai/api/paas/v4`, the key a bearer token. Its transcriptions
+count their usage in Chat Completions' `prompt_tokens` and
+`completion_tokens`, read as OpenAI's input and output tokens.
+
+DeepRelay's formats take its API with the version, `https://api.deeprelay.ai/v1`,
+the key a bearer token. Its videos take a creation's `seconds` as a number,
+not OpenAI's string, and end `cancelled` or `expired`, read as `failed`.
+
+Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`) takes
+its API with the version, `https://api.meta.ai/v1`, the key a bearer token.
 
 Respan's formats sit under one API, `https://api.respan.ai/api`:
 `openai-chat` and `openai-responses` at it, `anthropic-messages` at
