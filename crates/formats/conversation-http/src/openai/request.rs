@@ -568,16 +568,17 @@ fn gpt_effort(version: (u32, u32), effort: &str, max: bool) -> &str {
 
 /// The GPT-5 or later call `v` of a client of another format, of Chat
 /// Completions or, `responses`, of Responses, with what its model takes:
-/// the nearest effort it has ([`gpt_effort`]), no `stop`, and, on GPT-5 and
-/// on GPT-5.5 and later that think, no `top_p`, penalty or temperature but
-/// 1. Another model's call stays as written.
+/// the nearest effort it has ([`gpt_effort`]), no `stop`, and, where it
+/// thinks, no `top_p`, penalty or temperature but 1: GPT-5 always does, and
+/// a later one unless its effort is `none`, which GPT-5.1 to 5.4 take an
+/// unnamed effort as. Another model's call stays as written.
 pub(crate) fn fit_gpt(v: &mut Map<String, Value>, responses: bool) {
     let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
     let version = gpt_version(&model.to_ascii_lowercase()).filter(|v| *v >= (5, 0));
     let Some(version) = version else {
         return;
     };
-    let mut thinks = true;
+    let mut thinks = version >= (5, 5);
     let named = match responses {
         true => v.get_mut("reasoning").and_then(|r| r.get_mut("effort")),
         false => v.get_mut("reasoning_effort"),
@@ -593,7 +594,7 @@ pub(crate) fn fit_gpt(v: &mut Map<String, Value>, responses: bool) {
     }
     // WARN: stop sequences and sampling this GPT refuses are dropped.
     v.remove("stop");
-    if version == (5, 0) || (version >= (5, 5) && thinks) {
+    if version == (5, 0) || thinks {
         for key in ["top_p", "presence_penalty", "frequency_penalty"] {
             v.remove(key);
         }
