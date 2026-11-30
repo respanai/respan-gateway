@@ -166,10 +166,9 @@ pub enum Effort {
     /// Much thinking.
     High,
     /// More thinking than [`Effort::High`].
-    // WARN: Gemini has none.
     XHigh,
     /// The most thinking the model can do.
-    // WARN: Chat Completions writes its nearest, `xhigh`, and Gemini `high`.
+    // WARN: Chat Completions and Gemini write their nearest, `xhigh`.
     Max,
 }
 
@@ -327,8 +326,14 @@ pub enum Content {
     Text {
         /// The text.
         text: String,
-        /// The part's fields the kind has no place for, such as a cache
-        /// marker.
+        /// A mark that the conversation up to the end of this text is kept
+        /// in the provider's cache, for a later request to read.
+        // WARN: only Anthropic and OpenAI's two formats mark a part; Gemini
+        // and Converse drop it. A mark on a part that is no text, or on a
+        // tool, stays native.
+        #[cfg_attr(feature = "serde", serde(default))]
+        cache: Option<CacheMark>,
+        /// The part's fields the kind has no place for.
         #[cfg_attr(feature = "serde", serde(skip))]
         native: Native,
     },
@@ -415,6 +420,19 @@ impl Content {
     }
 }
 
+/// How long a provider keeps what a [`Content::Text`] marks for its cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum CacheMark {
+    /// As long as the provider does unless told: Anthropic's five minutes,
+    /// OpenAI's thirty.
+    Default,
+    /// The longer of the provider's two lifetimes: Anthropic's hour,
+    /// OpenAI's twelve.
+    Long,
+}
+
 /// A tool a request offers the model.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -465,6 +483,20 @@ pub enum ProviderTool {
         /// Its fields the kind has no place for.
         native: Native,
     },
+    /// Code the model writes and the provider runs, in a sandbox of its own.
+    /// What the sandbox is, such as a container, is its format's `native`.
+    // WARN: Chat Completions has none. What was run and what it printed
+    // come back as the provider's own blocks, which only its format sends.
+    CodeExecution {
+        /// Its fields the kind has no place for.
+        native: Native,
+    },
+    /// Fetching the pages whose URLs the conversation names.
+    // WARN: only Anthropic and Gemini have one.
+    UrlFetch {
+        /// Its fields the kind has no place for.
+        native: Native,
+    },
 }
 
 /// Roughly where someone is, each part as its vendors name it: a city, a
@@ -510,6 +542,7 @@ impl From<&str> for Content {
     fn from(text: &str) -> Self {
         Content::Text {
             text: text.into(),
+            cache: None,
             native: Native::default(),
         }
     }
@@ -519,6 +552,7 @@ impl From<String> for Content {
     fn from(text: String) -> Self {
         Content::Text {
             text,
+            cache: None,
             native: Native::default(),
         }
     }

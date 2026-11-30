@@ -9,9 +9,9 @@ use crate::fields::media_url;
 use crate::schema::{
     FAILED_RESULT_PREFIX, Names, Own, allowed_choice, base64_field, data_media, decode_tools,
     each_tool, edit_native, effort_for, effort_name, encode_content, encode_message,
-    location_value, merge_missing, only, remainder, required_str, rest_of, search_of, set,
-    source_url, take_location, take_strict, unless_file_id, unreadable_media, untranslatable,
-    write_search,
+    location_value, merge_missing, no_such_tool, only, provided_fields, remainder, required_str,
+    rest_of, search_of, set, source_url, take_location, take_strict, unless_file_id,
+    unreadable_media, untranslatable,
 };
 use crate::schema::{openai_detail, openai_detail_name};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -111,6 +111,10 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
     };
     let tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));
+    let search = |t: &&ProviderTool| matches!(t, ProviderTool::WebSearch { .. });
+    if !chat.provider_tools.iter().all(|t| search(&t)) {
+        return Err(no_such_tool());
+    }
     // WARN: Chat has one search; the others are dropped.
     // WARN: a search's domains have no field here; dropped.
     if let Some(search @ ProviderTool::WebSearch { user_location, .. }) =
@@ -119,7 +123,7 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
         let mut options = Map::new();
         let location = user_location.as_ref().map(|l| location_value(l, true));
         set(&mut options, "user_location", location);
-        options.extend(write_search::<OpenAiChat>(search)?);
+        options.extend(provided_fields::<OpenAiChat>(search)?);
         v.insert("web_search_options".into(), options.into());
     }
     let choice = match &chat.options.tool_choice {
@@ -531,6 +535,73 @@ pub(crate) fn write_response_format(input: &Input) -> Option<Value> {
             json!({"type":"json_schema","json_schema":spec})
         }
     })
+}
+
+/// The version a GPT `model` names, as `gpt-5.4-mini` is 5.4.
+fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    fn number(s: &str) -> Option<(u32, &str)> {
+        let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        Some((s.get(..digits)?.parse().ok()?, s.get(digits..)?))
+    }
+    let (major, rest) = number(model.split_once("gpt-")?.1)?;
+    // `gpt-4o` names no minor, and `gpt-35-turbo` is 3.5.
+    if major > 9 || !(rest.is_empty() || rest.starts_with(['.', '-'])) {
+        return None;
+    }
+    let minor = rest.strip_prefix('.').and_then(number);
+    Some((major, minor.map_or(0, |(minor, _)| minor)))
+}
+
+/// The effort a GPT of `version` has nearest `effort`: GPT-5 has no `none`,
+/// GPT-5.1 and later no `minimal`, GPT-6.2 neither; `xhigh` is GPT-5.2's
+/// and later, and `max`, where the endpoint has it (`max`), GPT-5.6's.
+fn gpt_effort(version: (u32, u32), effort: &str, max: bool) -> &str {
+    match effort {
+        "none" if version < (5, 1) => "minimal",
+        "none" | "minimal" if version >= (6, 2) => "low",
+        "minimal" if version >= (5, 1) => "low",
+        "xhigh" | "max" if version < (5, 2) => "high",
+        "max" if !max || version < (5, 6) => "xhigh",
+        effort => effort,
+    }
+}
+
+/// The GPT-5 or later call `v` of a client of another format, of Chat
+/// Completions or, `responses`, of Responses, with what its model takes:
+/// the nearest effort it has ([`gpt_effort`]), no `stop`, and, where it
+/// thinks, no `top_p`, penalty or temperature but 1: GPT-5 always does, and
+/// a later one unless its effort is `none`, which GPT-5.1 to 5.4 take an
+/// unnamed effort as. Another model's call stays as written.
+pub(crate) fn fit_gpt(v: &mut Map<String, Value>, responses: bool) {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    let version = gpt_version(&model.to_ascii_lowercase()).filter(|v| *v >= (5, 0));
+    let Some(version) = version else {
+        return;
+    };
+    let mut thinks = version >= (5, 5);
+    let named = match responses {
+        true => v.get_mut("reasoning").and_then(|r| r.get_mut("effort")),
+        false => v.get_mut("reasoning_effort"),
+    };
+    if let Some(named) = named
+        && let Some(name) = named.as_str().map(str::to_owned)
+    {
+        // WARN: an effort this GPT has no level for is its nearest. Only
+        // Responses has a `max`.
+        let fitted = gpt_effort(version, &name, responses);
+        thinks = fitted != "none";
+        *named = fitted.into();
+    }
+    // WARN: stop sequences and sampling this GPT refuses are dropped.
+    v.remove("stop");
+    if version == (5, 0) || thinks {
+        for key in ["top_p", "presence_penalty", "frequency_penalty"] {
+            v.remove(key);
+        }
+        if v.get("temperature").and_then(Value::as_f64) != Some(1.0) {
+            v.remove("temperature");
+        }
+    }
 }
 
 /// The request's `reasoning_effort`: the kind's effort, or the one nearest

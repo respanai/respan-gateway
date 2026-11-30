@@ -235,7 +235,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
             { "videoMetadata": { "startOffset": "1s" }, "fileData": { "mimeType": "video/mp4", "fileUri": "gs://v" } },
         ] }],
         "safetySettings": [{ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" }],
-        "tools": [{ "codeExecution": {} }],
+        "tools": [{ "googleMaps": {} }],
         "toolConfig": { "functionCallingConfig": { "mode": "VALIDATED" } },
         "generationConfig": { "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
     });
@@ -446,8 +446,8 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
-            reasoning_tokens: 3
+            reasoning_tokens: 3,
+            ..Usage::default()
         }
     );
     let words: Vec<_> = events
@@ -671,8 +671,8 @@ fn a_stream_is_written_a_response_per_delta_and_a_last_with_the_finish() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
             reasoning_tokens: 3,
+            ..Usage::default()
         }),
         Output::finished(Finish::ToolUse),
     ];
@@ -790,7 +790,7 @@ fn a_json_array_element_joins_the_data_lines_of_its_event() {
 }
 
 #[test]
-fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
+fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_own() {
     use respan_gateway_conversation::{Effort, Reasoning};
     for level in ["minimal", "low", "medium", "high"] {
         let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
@@ -816,7 +816,7 @@ fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
     });
     assert_eq!(
         sent.ok().map(|v| v["generationConfig"].clone()),
-        Some(json!({ "thinkingConfig": { "thinkingLevel": "high" } }))
+        Some(json!({ "thinkingConfig": { "thinkingLevel": "xhigh" } }))
     );
 }
 

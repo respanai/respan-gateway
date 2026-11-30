@@ -52,7 +52,8 @@ use crate::schema::{
     sealed, set, stop_json, unsupported_fields, unwritable_content, usage_extra,
 };
 use respan_gateway_conversation::{
-    Assembled, AssembledItem, Block, Content, Finish, Input, Message, Output, Role, Usage,
+    Assembled, AssembledItem, Block, CacheMark, Content, Finish, Input, Message, Output, Role,
+    Usage,
 };
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
@@ -64,7 +65,7 @@ use std::marker::PhantomData;
 use decode::AnthropicDecoder;
 use encode::EventStream;
 pub(crate) use request::{
-    effort_name, effort_thinking, fit_sampling, fit_thinking, write_thinking,
+    effort_name, effort_thinking, fit_effort, fit_sampling, fit_thinking, write_thinking,
 };
 use request::{
     ran_steps, read_effort, read_output, read_thinking, read_tools_of, signed, write_output,
@@ -247,11 +248,31 @@ impl Schema for AnthropicMessages {
     const OWN: &'static [&'static str] = &["metadata", "output_config", "thinking"];
     type Decoding = AnthropicDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        let field = match mark {
+            CacheMark::Default => json!({ "type": "ephemeral" }),
+            CacheMark::Long => json!({ "type": "ephemeral", "ttl": "1h" }),
+            _ => return None,
+        };
+        Some(("cache_control", field))
+    }
+
+    /// A lifetime it spells out that is its default stays the part's own.
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        let key = "cache_control";
+        [CacheMark::Default, CacheMark::Long]
+            .into_iter()
+            .find(|mark| Self::cache_field(*mark).is_some_and(|(_, f)| fields.get(key) == Some(&f)))
+            .map(|mark| (key, mark))
+    }
+
     /// A client of another format names its reasoning by an effort alone:
-    /// Claude thinks as its model does for it (`effort_thinking`), and is
-    /// sent only the sampling it takes (`fit_sampling`).
+    /// Claude thinks as its model does for it (`effort_thinking`), to an
+    /// effort it has (`fit_effort`), and is sent only the sampling it takes
+    /// (`fit_sampling`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         effort_thinking(v);
+        fit_effort(v);
         fit_sampling(v);
     }
 
@@ -333,6 +354,7 @@ impl Schema for AnthropicMessages {
         read_output(v, &mut chat);
         read_thinking(&mut chat);
         read_effort(&mut chat);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 
@@ -595,6 +617,14 @@ fn usage_body(u: &Usage, native: &Map<String, Value>) -> Value {
     if written > 0 {
         body["cache_creation_input_tokens"] = json!(written);
     }
+    // A usage read in this format says its own lifetimes, in `native`.
+    let long = u.cache_write_long_input_tokens.min(written);
+    if long > 0 {
+        body["cache_creation"] = json!({
+            "ephemeral_5m_input_tokens": written - long,
+            "ephemeral_1h_input_tokens": long,
+        });
+    }
     if u.reasoning_tokens > 0 {
         body["output_tokens_details"] = json!({ "thinking_tokens": u.reasoning_tokens });
     }
@@ -626,6 +656,8 @@ fn usage_of(u: &Value) -> Result<Usage, Fault> {
         usage.input_tokens = input.saturating_add(cached).saturating_add(written);
         usage.cached_input_tokens = cached;
         usage.cache_write_input_tokens = written;
+        let long = count(u.pointer("/cache_creation/ephemeral_1h_input_tokens"))?;
+        usage.cache_write_long_input_tokens = long.unwrap_or(0).min(written);
     }
     usage.output_tokens = n("output_tokens")?.unwrap_or(0);
     let thinking = u.pointer("/output_tokens_details/thinking_tokens");

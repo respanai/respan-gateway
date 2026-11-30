@@ -4,7 +4,8 @@
 
 use crate::fields::{self, base64_bytes, data_url};
 use respan_gateway_conversation::{
-    Block, Content, Delta, Finish, Input, Message, Output, ProviderTool, Role, Tool, ToolChoice,
+    Block, CacheMark, Content, Delta, Finish, Input, Message, Output, ProviderTool, Role, Tool,
+    ToolChoice,
 };
 use respan_gateway_conversation::{
     Detail, Effort, GenerationOptions, Location, MediaSource, Start, Usage,
@@ -110,15 +111,107 @@ fn holds_foreign<C: Schema>(part: &Content) -> bool {
     }
 }
 
+/// A cache mark as OpenAI's two formats say it, a text part's
+/// `prompt_cache_breakpoint`, with the longer lifetime if the format takes
+/// one there (`lifetimes`).
+// WARN: Chat Completions takes no lifetime on a part; a longer one is its
+// default.
+pub(crate) fn openai_cache_field(
+    mark: CacheMark,
+    lifetimes: bool,
+) -> Option<(&'static str, Value)> {
+    let field = match mark {
+        CacheMark::Long if lifetimes => json!({ "mode": "explicit", "ttl": "12h" }),
+        CacheMark::Default | CacheMark::Long => json!({ "mode": "explicit" }),
+        _ => return None,
+    };
+    Some(("prompt_cache_breakpoint", field))
+}
+
+/// The cache mark a text part's `prompt_cache_breakpoint` says, if it says
+/// only that; a lifetime it spells out that is its default stays its own.
+pub(crate) fn openai_cache_mark(
+    fields: &Map<String, Value>,
+    lifetimes: bool,
+) -> Option<(&'static str, CacheMark)> {
+    let key = "prompt_cache_breakpoint";
+    let said = |mark: &CacheMark| {
+        openai_cache_field(*mark, lifetimes).is_some_and(|(_, f)| fields.get(key) == Some(&f))
+    };
+    let marks = match lifetimes {
+        true => &[CacheMark::Default, CacheMark::Long][..],
+        false => &[CacheMark::Default],
+    };
+    marks.iter().copied().find(said).map(|mark| (key, mark))
+}
+
+/// Whether a part, or one in a tool result, is a text with a cache mark.
+fn marked(part: &Content) -> bool {
+    match part {
+        Content::Text { cache, .. } => cache.is_some(),
+        Content::ToolResult { content, .. } => content.iter().any(marked),
+        _ => false,
+    }
+}
+
+/// The cache mark of each text of `parts` as `C`'s field of the part, among
+/// its own fields.
+// WARN: a mark in a format that marks no part is dropped here, silently.
+fn write_marks<C: Schema>(parts: &mut [Content]) {
+    for part in parts {
+        match part {
+            Content::Text { cache, native, .. } => {
+                if let Some((key, mark)) = cache.take().and_then(C::cache_field) {
+                    let mut fields = C::fields(native).clone();
+                    fields.insert(key.into(), mark);
+                    *native = C::native(fields);
+                }
+            }
+            Content::ToolResult { content, .. } => write_marks::<C>(content),
+            _ => {}
+        }
+    }
+}
+
+/// The cache mark each text of `parts` says in a field of `C`'s, as the
+/// kind's, the field out of the part's own.
+fn read_marks<C: Schema>(parts: &mut [Content]) {
+    for part in parts {
+        match part {
+            Content::Text { cache, native, .. } => {
+                if let Some((key, mark)) = C::cache_mark(C::fields(native)) {
+                    *cache = Some(mark);
+                    edit_native::<C, _>(native, |fields| fields.shift_remove(key));
+                }
+            }
+            Content::ToolResult { content, .. } => read_marks::<C>(content),
+            _ => {}
+        }
+    }
+}
+
+/// The cache marks `chat`'s texts say in `C`'s fields, as the kind's.
+pub(crate) fn lift_marks<C: Schema>(chat: &mut Input) {
+    for message in &mut chat.messages {
+        read_marks::<C>(&mut message.content);
+    }
+}
+
 /// `chat` without the parts in another format's shape and the messages in
-/// another format's role, each dropped.
+/// another format's role, each dropped, and each text's cache mark as
+/// `C`'s field of the part.
 pub(crate) fn own_shapes<C: Schema>(chat: &Input) -> Cow<'_, Input> {
     let foreign_role = |m: &Message| matches!(&m.role, Role::Native(n) if C::value(n).is_none());
-    let holds = |m: &Message| foreign_role(m) || m.content.iter().any(holds_foreign::<C>);
+    let holds = |m: &Message| {
+        foreign_role(m) || m.content.iter().any(|c| holds_foreign::<C>(c) || marked(c))
+    };
     if !chat.messages.iter().any(holds) {
         return Cow::Borrowed(chat);
     }
     let mut chat = chat.clone();
+    for message in &mut chat.messages {
+        write_marks::<C>(&mut message.content);
+    }
     chat.messages.retain_mut(|m| {
         // WARN: a message in another format's role is dropped here, silently.
         if foreign_role(m) {
@@ -582,15 +675,21 @@ pub(crate) fn location_value(location: &Location, nested: bool) -> Value {
     }
 }
 
-/// The fields of a provider tool to write in `C`: a web search's own,
-/// its hints among them.
-pub(crate) fn write_search<C: Schema>(tool: &ProviderTool) -> Result<Map<String, Value>, Fault> {
-    let ProviderTool::WebSearch { native, .. } = tool else {
-        return Err(untranslatable(
-            "a provider tool this format has no form for",
-        ));
+/// The fields of a provider tool to write in `C` beside what the kind says
+/// of it: its own, a search's hints among them.
+pub(crate) fn provided_fields<C: Schema>(tool: &ProviderTool) -> Result<Map<String, Value>, Fault> {
+    let native = match tool {
+        ProviderTool::WebSearch { native, .. }
+        | ProviderTool::CodeExecution { native }
+        | ProviderTool::UrlFetch { native } => native,
+        _ => return Err(no_such_tool()),
     };
     Ok(C::fields(native).clone())
+}
+
+/// The refusal of a provider tool the format written has no form for.
+pub(crate) fn no_such_tool() -> Fault {
+    untranslatable("a provider tool this format has no form for")
 }
 
 /// The tools `allowed` names, each by `name`, and whether it says a call is

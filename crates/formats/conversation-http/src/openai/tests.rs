@@ -1919,15 +1919,12 @@ fn efforts_above_high_are_written_verbatim_or_as_the_nearest() {
         anthropic.ok().map(|v| v["output_config"].clone()),
         Some(json!({ "effort": name }))
     );
-    // Gemini has no thinking level above `high`, and gets that.
+    // Gemini's highest thinking level is `xhigh`.
     let gemini = GeminiGenerate.encode_request(&chat).map(Value::from);
     let level = gemini
         .ok()
         .map(|v| v["generationConfig"]["thinkingConfig"].clone());
-    assert_eq!(
-        level.map(|t| t["thinkingLevel"].clone()),
-        Some(json!("high"))
-    );
+    assert_eq!(level.map(|t| t["thinkingLevel"].clone()), Some(json!(name)));
     // A budget is the effort nearest it, and an effort beside it wins.
     chat.options.reasoning = Some(Reasoning::budget(1024));
     let sent = |chat: &Input| {
