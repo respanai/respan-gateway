@@ -160,10 +160,12 @@ fn whole() -> Box<dyn Decoder<Output>> {
     Box::new(Whole::new(|raw: Bytes, out: &mut Vec<Output>| {
         let v: Value = serde_json::from_slice(&raw)
             .map_err(|_| Fault::upstream("MiniMax's speech answer is not JSON"))?;
-        read(&v, true, out)?;
-        if out.is_empty() {
+        let mut answer = Vec::new();
+        read(&v, true, &mut answer)?;
+        if !matches!(answer.first(), Some(Output::Audio(_))) {
             return Err(Fault::upstream("MiniMax's speech answer holds no audio"));
         }
+        out.extend(answer);
         Ok(())
     }))
 }
@@ -330,6 +332,46 @@ mod tests {
         let fault = read(&key, true, &mut Vec::new()).expect_err("a fault");
         assert_eq!(status(&fault), Some(StatusCode::UNAUTHORIZED));
         assert!(hex_bytes("4g").is_none() && hex_bytes("494").is_none());
+    }
+
+    #[test]
+    fn a_whole_answer_needs_audio_even_when_it_reports_usage() {
+        let mut decoder = whole();
+        let mut out = Vec::new();
+        let v = json!({
+            "data": {"audio": ""},
+            "extra_info": {"usage_characters": 2},
+            "base_resp": {"status_code": 0}
+        });
+        decoder
+            .decode(Bytes::from(v.to_string()), &mut out)
+            .expect("a body");
+        let fault = decoder
+            .end(Ok(()), &mut out)
+            .expect_err("an empty speech answer");
+        assert_eq!(fault.message(), "MiniMax's speech answer holds no audio");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_whole_answer_keeps_its_audio_and_usage() {
+        let mut decoder = whole();
+        let mut out = Vec::new();
+        let info = json!({"usage_characters": 2});
+        let v = json!({
+            "data": {"audio": "52494646", "status": 2},
+            "extra_info": info,
+            "base_resp": {"status_code": 0}
+        });
+        decoder
+            .decode(Bytes::from(v.to_string()), &mut out)
+            .expect("a body");
+        decoder.end(Ok(()), &mut out).expect("a speech answer");
+        assert_eq!(out[0], Output::Audio(Bytes::from_static(b"RIFF")));
+        let Output::Native(native) = &out[1] else {
+            panic!("the extra info is native");
+        };
+        assert_eq!(native.fields::<Key>()["extra_info"], info);
     }
 
     #[test]
