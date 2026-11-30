@@ -429,6 +429,7 @@ fn a_gemini_function_beside_a_google_tool_still_reaches_another_format() {
         anthropic["tools"],
         json!([
             { "name": "get_weather", "input_schema": schema },
+            { "type": "web_fetch_20250910", "name": "web_fetch" },
             { "type": "web_search_20250305", "name": "web_search" },
         ])
     );

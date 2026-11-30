@@ -9,9 +9,9 @@ use crate::fields::media_url;
 use crate::schema::{
     FAILED_RESULT_PREFIX, Names, Own, allowed_choice, base64_field, data_media, decode_tools,
     each_tool, edit_native, effort_for, effort_name, encode_content, encode_message,
-    location_value, merge_missing, only, remainder, required_str, rest_of, search_of, set,
-    source_url, take_location, take_strict, unless_file_id, unreadable_media, untranslatable,
-    write_search,
+    location_value, merge_missing, no_such_tool, only, provided_fields, remainder, required_str,
+    rest_of, search_of, set, source_url, take_location, take_strict, unless_file_id,
+    unreadable_media, untranslatable,
 };
 use crate::schema::{openai_detail, openai_detail_name};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -111,6 +111,10 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
     };
     let tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));
+    let search = |t: &&ProviderTool| matches!(t, ProviderTool::WebSearch { .. });
+    if !chat.provider_tools.iter().all(|t| search(&t)) {
+        return Err(no_such_tool());
+    }
     // WARN: Chat has one search; the others are dropped.
     // WARN: a search's domains have no field here; dropped.
     if let Some(search @ ProviderTool::WebSearch { user_location, .. }) =
@@ -119,7 +123,7 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
         let mut options = Map::new();
         let location = user_location.as_ref().map(|l| location_value(l, true));
         set(&mut options, "user_location", location);
-        options.extend(write_search::<OpenAiChat>(search)?);
+        options.extend(provided_fields::<OpenAiChat>(search)?);
         v.insert("web_search_options".into(), options.into());
     }
     let choice = match &chat.options.tool_choice {

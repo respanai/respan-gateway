@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use super::{ROLES, SIGNATURE, SYNTHETIC};
 use crate::schema::{
     Own, arguments_object, base64_field, edit_native, effort_name, merge_fields, merge_missing,
-    parse_effort, remainder, required_str, sealed, set, untranslatable, write_search,
+    no_such_tool, parse_effort, remainder, required_str, sealed, set, untranslatable,
 };
 
 /// The id a call of Gemini's without one is given: its position, so that its
@@ -508,8 +508,9 @@ pub(super) fn json_schema(schema: &Value) -> Value {
     }
 }
 
-/// The function declarations of `tools` and its empty `googleSearch`es, and
-/// whether that is all of it.
+/// The function declarations of `tools` and the tools Google runs that it
+/// names without options (`googleSearch`, `codeExecution`, `urlContext`),
+/// and whether that is all of it.
 fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
     let mut out = (Vec::new(), Vec::new(), true);
     for tool in tools.as_array()? {
@@ -520,6 +521,16 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
                 user_location: None,
                 native: Native::default(),
             });
+            continue;
+        }
+        if *tool == json!({ "codeExecution": {} }) {
+            let native = Native::default();
+            out.1.push(ProviderTool::CodeExecution { native });
+            continue;
+        }
+        if *tool == json!({ "urlContext": {} }) {
+            let native = Native::default();
+            out.1.push(ProviderTool::UrlFetch { native });
             continue;
         }
         let clean = tool
@@ -654,8 +665,13 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         tools.push(json!({ "functionDeclarations": declarations }));
     }
     for provided in &chat.provider_tools {
-        write_search::<GeminiGenerate>(provided)?;
-        tools.push(json!({ "googleSearch": {} }));
+        let name = match provided {
+            ProviderTool::WebSearch { .. } => "googleSearch",
+            ProviderTool::CodeExecution { .. } => "codeExecution",
+            ProviderTool::UrlFetch { .. } => "urlContext",
+            _ => return Err(no_such_tool()),
+        };
+        tools.push(json!({ name: {} }));
     }
     // A request of this format keeps its whole list, the kind's part of it
     // too, then any function the list does not name, such as a plugin's.

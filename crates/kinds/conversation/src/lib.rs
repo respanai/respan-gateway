@@ -464,6 +464,20 @@ pub enum ProviderTool {
         /// Its fields the kind has no place for.
         native: Native,
     },
+    /// Code the model writes and the provider runs, in a sandbox of its own.
+    /// What the sandbox is, such as a container, is its format's `native`.
+    // WARN: Chat Completions has none. What was run and what it printed
+    // come back as the provider's own blocks, which only its format sends.
+    CodeExecution {
+        /// Its fields the kind has no place for.
+        native: Native,
+    },
+    /// Fetching the pages whose URLs the conversation names.
+    // WARN: only Anthropic and Gemini have one.
+    UrlFetch {
+        /// Its fields the kind has no place for.
+        native: Native,
+    },
 }
 
 /// Roughly where someone is, each part as its vendors name it: a city, a

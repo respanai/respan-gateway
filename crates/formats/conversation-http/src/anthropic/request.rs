@@ -5,9 +5,9 @@
 
 use crate::schema::{
     EFFORT_BUDGETS, GATEWAY_SERVER, arguments_object, base64_field, decode_content, decode_tools,
-    each_tool, edit_native, effort_for, encode_content, location_value, merge_missing, only,
-    remainder, required_str, rest_of, search_of, set, take_location, take_native, take_strict,
-    take_strings, untranslatable, write_search,
+    each_tool, edit_native, effort_for, encode_content, location_value, merge_missing,
+    no_such_tool, only, provided_fields, remainder, required_str, rest_of, search_of, set,
+    take_location, take_native, take_strict, take_strings, untranslatable,
 };
 use crate::schema::{Own, Schema};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -26,7 +26,7 @@ use crate::anthropic::output_schema::output_schema;
 /// Anthropic's custom tools and choice, with whether calls may be
 /// parallel, as the kind's.
 pub(crate) fn read_tools_of(v: &Value, chat: &mut Input) {
-    let tools = each_tool(&v["tools"], anthropic_tool, web_search);
+    let tools = each_tool(&v["tools"], anthropic_tool, provided);
     let choice = match &v["tool_choice"] {
         Value::Null => Some((None, None)),
         choice => anthropic_choice(choice),
@@ -52,10 +52,22 @@ fn anthropic_tool(tool: &Value) -> Option<Tool> {
     Some(kind)
 }
 
-/// Anthropic's web search tool, of any dated `type`.
-fn web_search(tool: &Value) -> Option<ProviderTool> {
-    let dated = tool["type"].as_str()?.starts_with("web_search_");
-    if !dated || tool["name"] != "web_search" {
+/// Anthropic's web search, code execution and web fetch tools, of any dated
+/// `type`.
+fn provided(tool: &Value) -> Option<ProviderTool> {
+    let kind = tool["type"].as_str()?;
+    let dated = |name: &str| {
+        let version = kind.strip_prefix(name).and_then(|v| v.strip_prefix('_'));
+        version.is_some() && tool["name"] == name
+    };
+    let native = || AnthropicMessages::native(rest_of(tool, &["name"]));
+    if dated("code_execution") {
+        return Some(ProviderTool::CodeExecution { native: native() });
+    }
+    if dated("web_fetch") {
+        return Some(ProviderTool::UrlFetch { native: native() });
+    }
+    if !dated("web_search") {
         return None;
     }
     let mut fields = rest_of(tool, &["name"]);
@@ -108,9 +120,15 @@ pub(crate) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
     };
     let mut tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     for provided in &chat.provider_tools {
+        let (kind, name) = match provided {
+            ProviderTool::WebSearch { .. } => ("web_search_20250305", "web_search"),
+            ProviderTool::CodeExecution { .. } => ("code_execution_20250825", "code_execution"),
+            ProviderTool::UrlFetch { .. } => ("web_fetch_20250910", "web_fetch"),
+            _ => return Err(no_such_tool()),
+        };
         let mut search = Map::new();
-        search.insert("type".into(), "web_search_20250305".into());
-        search.insert("name".into(), "web_search".into());
+        search.insert("type".into(), kind.into());
+        search.insert("name".into(), name.into());
         if let ProviderTool::WebSearch {
             allowed_domains,
             blocked_domains,
@@ -124,7 +142,7 @@ pub(crate) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
             let location = user_location.as_ref().map(|l| location_value(l, false));
             set(&mut search, "user_location", location);
         }
-        search.extend(write_search::<AnthropicMessages>(provided)?);
+        search.extend(provided_fields::<AnthropicMessages>(provided)?);
         tools.push(search.into());
     }
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));

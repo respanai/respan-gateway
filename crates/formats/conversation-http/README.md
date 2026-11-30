@@ -131,8 +131,10 @@ What the kind has no form for stays native and is dropped in translation:
 `previous_response_id` and `conversation` (another provider cannot resolve
 them), `store: false`, `include`, `truncation`, the rest of `reasoning`
 (a summary but `auto`), `metadata`, built-in tools (file search, computer use,
-code interpreter, MCP; a web search is the kind's, with its allowed domains
-and the user's location, its other options its own) and the items they make (but the gateway's own calls,
+MCP; a web search is the kind's, with its allowed domains
+and the user's location, its other options its own, and so is the code
+interpreter, its container its own: another format's is given one of
+OpenAI's choosing) and the items they make (but the gateway's own calls,
 [below](#calls-the-gateway-ran)), refusals, and annotations. A
 relay in this format sends them back. A function tool's `strict` is the kind's,
 as Chat Completions and Anthropic say it too: a tool that does not say it
@@ -184,7 +186,7 @@ tool, with more an allowed set); `serviceTier` is the service tier, its
 
 What the kind has no form for stays native and is dropped in another format:
 `safetySettings`, `cachedContent`, a `thinkingConfig` beyond what
-[reasoning](#reasoning-and-sampling) maps, and other `generationConfig` fields, tools Google runs (`googleSearch` but an empty one), a `toolConfig`
+[reasoning](#reasoning-and-sampling) maps, and other `generationConfig` fields, tools Google runs (but a `googleSearch`, `codeExecution` or `urlContext` without options), a `toolConfig`
 beyond the choice, video parts, a part's `thoughtSignature` (Gemini 3 needs one
 on a function call in the history: written for one, the first call of each turn
 without one takes Google's documented placeholder). Function declarations

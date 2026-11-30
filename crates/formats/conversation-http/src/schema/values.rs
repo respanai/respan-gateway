@@ -582,15 +582,21 @@ pub(crate) fn location_value(location: &Location, nested: bool) -> Value {
     }
 }
 
-/// The fields of a provider tool to write in `C`: a web search's own,
-/// its hints among them.
-pub(crate) fn write_search<C: Schema>(tool: &ProviderTool) -> Result<Map<String, Value>, Fault> {
-    let ProviderTool::WebSearch { native, .. } = tool else {
-        return Err(untranslatable(
-            "a provider tool this format has no form for",
-        ));
+/// The fields of a provider tool to write in `C` beside what the kind says
+/// of it: its own, a search's hints among them.
+pub(crate) fn provided_fields<C: Schema>(tool: &ProviderTool) -> Result<Map<String, Value>, Fault> {
+    let native = match tool {
+        ProviderTool::WebSearch { native, .. }
+        | ProviderTool::CodeExecution { native }
+        | ProviderTool::UrlFetch { native } => native,
+        _ => return Err(no_such_tool()),
     };
     Ok(C::fields(native).clone())
+}
+
+/// The refusal of a provider tool the format written has no form for.
+pub(crate) fn no_such_tool() -> Fault {
+    untranslatable("a provider tool this format has no form for")
 }
 
 /// The tools `allowed` names, each by `name`, and whether it says a call is

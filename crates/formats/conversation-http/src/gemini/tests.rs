@@ -235,7 +235,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
             { "videoMetadata": { "startOffset": "1s" }, "fileData": { "mimeType": "video/mp4", "fileUri": "gs://v" } },
         ] }],
         "safetySettings": [{ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" }],
-        "tools": [{ "codeExecution": {} }],
+        "tools": [{ "googleMaps": {} }],
         "toolConfig": { "functionCallingConfig": { "mode": "VALIDATED" } },
         "generationConfig": { "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
     });

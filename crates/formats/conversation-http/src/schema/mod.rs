@@ -39,11 +39,11 @@ pub(crate) use values::{
     FAILED_RESULT_PREFIX, GATEWAY_SERVER, GatewaySteps, Names, UsageFields, allowed_choice,
     arguments_object, base64_field, check_usage, count, data_media, decode_content, decode_message,
     decode_tools, each_tool, edit_native, encode_content, encode_message, ended, fits,
-    is_gateway_step, location_value, merge_fields, merge_into, merge_missing, only, openai_detail,
-    openai_detail_name, own_fields, own_shapes, read_user, remainder, required_str, respell_user,
-    sealed, search_of, set, source_url, stop_json, take_location, take_strict, take_strings,
-    take_text, tidy, unless_file_id, unreadable_media, unsupported_fields, untranslatable,
-    unwritable_content, usage_extra, write_search,
+    is_gateway_step, location_value, merge_fields, merge_into, merge_missing, no_such_tool, only,
+    openai_detail, openai_detail_name, own_fields, own_shapes, provided_fields, read_user,
+    remainder, required_str, respell_user, sealed, search_of, set, source_url, stop_json,
+    take_location, take_strict, take_strings, take_text, tidy, unless_file_id, unreadable_media,
+    unsupported_fields, untranslatable, unwritable_content, usage_extra,
 };
 
 use respan_gateway_conversation::{Assembled, Content, Input, Output};

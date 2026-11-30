@@ -46,7 +46,9 @@ events are excluded. Policies may instead select specific variants.
 Tools are typed too: a request's `Tool`s and `ToolChoice` (auto, none,
 required, one tool, or a set the model may call alone, `Allowed`), a web
 search the provider runs (`ProviderTool::WebSearch`, its allowed and blocked
-domains and the user's `Location`), an assistant's
+domains and the user's `Location`), code execution and URL fetching the
+provider runs too (`ProviderTool::CodeExecution`, `ProviderTool::UrlFetch`,
+refused by a format with no such tool), an assistant's
 `Content::ToolCall` and its `Content::ToolResult`, and a response's
 `Block::ToolCall`, whose arguments stream as `Delta::Arguments` of JSON text.
 A call the gateway ran itself, as its tool loop does, is a
