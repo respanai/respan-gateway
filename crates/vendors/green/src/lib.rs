@@ -3,6 +3,7 @@
 //! against their live APIs.
 
 pub mod anthropic;
+pub mod coreweave;
 pub mod gemini;
 pub mod ollama;
 pub mod openai;
@@ -15,6 +16,7 @@ use respan_gateway_vendor_kit::Vendor;
 pub const ALL: &[&Vendor] = &[
     &openai::VENDOR,
     &anthropic::VENDOR,
+    &coreweave::VENDOR,
     &gemini::VENDOR,
     &ollama::VENDOR,
     &typesafe::VENDOR,

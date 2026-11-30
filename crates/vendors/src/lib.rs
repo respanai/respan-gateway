@@ -21,7 +21,9 @@ pub use respan_gateway_vendor_kit::{
     chat, format, http, json, located, models, time,
 };
 
-pub use respan_gateway_vendors_green::{anthropic, gemini, ollama, openai, respan, typesafe};
+pub use respan_gateway_vendors_green::{
+    anthropic, coreweave, gemini, ollama, openai, respan, typesafe,
+};
 pub use respan_gateway_vendors_yellow::{
     azure, baseten, bedrock, cerebras, cloudflare, concentrate, deepinfra, deeprelay, deepseek,
     empiriolabs, fireworks, groq, minimax, mistral, morph, openrouter, perplexity, phonic,
@@ -38,6 +40,7 @@ pub const YELLOW: &[&Vendor] = respan_gateway_vendors_yellow::ALL;
 pub const ALL: &[&Vendor] = &[
     &openai::VENDOR,
     &anthropic::VENDOR,
+    &coreweave::VENDOR,
     &gemini::VENDOR,
     &groq::VENDOR,
     &deepseek::VENDOR,
