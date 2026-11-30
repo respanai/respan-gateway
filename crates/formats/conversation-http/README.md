@@ -246,7 +246,8 @@ formats. `CacheMark::Long` is the longer lifetime of each: Anthropic's
 on a part, so its mark is written without one. A mark that says more, a
 lifetime spelled out that is the default (`5m`, `30m`), and a mark on a part
 that is no text or on a tool stay native. Gemini and Converse mark no part
-and drop it. Of the cache writes a provider then reports,
+and drop it, and so does a vendor of Chat Completions that refuses the field,
+in its dialect. Of the cache writes a provider then reports,
 `Usage::cache_write_long_input_tokens` are those of the longer lifetime:
 Anthropic's `cache_creation.ephemeral_1h_input_tokens` and Responses'
 `cache_write_tokens_details.ttl_12h_tokens`, each written for the other's
@@ -299,9 +300,10 @@ A client of another format sends a GPT-5 or later only what it takes, on
 Chat Completions and Responses alike: the nearest effort its model has
 (GPT-5 has no `none`, which is its `minimal`; GPT-5.1 and later have no
 `minimal`, which is `low`; GPT-6.2 has neither; `xhigh` is GPT-5.2's and
-later, and Responses' `max` GPT-5.6's), no `stop`, and, on GPT-5 and on
-GPT-5.5 and later unless the effort is `none`, no `top_p`, penalty or
-temperature but 1.
+later, and Responses' `max` GPT-5.6's), no `stop`, and, where the model
+thinks, no `top_p`, penalty or temperature but 1: GPT-5 always does, and a
+later one unless its effort is `none`, which GPT-5.1 to 5.4 take an unnamed
+effort as.
 
 Gemini levels are read in either case and written in lower case. A client of
 another format sends a Gemini 3 or later the level its model has (only
