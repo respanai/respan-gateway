@@ -68,6 +68,8 @@ pub(super) struct Provider {
     started: Option<Session>,
     /// The format of the audio it takes, as its start said.
     input: AudioFormat,
+    /// The one format its provider hears, if it takes no other.
+    heard: Option<AudioFormat>,
     convert: Convert,
 }
 
@@ -78,8 +80,16 @@ impl Provider {
             say,
             started: None,
             input: DEFAULT_FORMAT,
+            heard: None,
             convert: Convert::default(),
         }
+    }
+
+    /// For a provider that hears audio in `format` alone: a session names
+    /// it no format.
+    pub(super) fn hearing(mut self, format: AudioFormat) -> Self {
+        self.heard = Some(format);
+        self
     }
 
     pub(super) fn write(&mut self, event: &Input, out: &mut Vec<Bytes>) -> Result<(), Fault> {
@@ -136,8 +146,8 @@ impl Provider {
         let format = [s.input_audio, s.output_audio]
             .into_iter()
             .flatten()
-            .find(|f| session::takes(*f));
-        self.input = format.unwrap_or(DEFAULT_FORMAT);
+            .find(|f| self.heard.is_none() && session::takes(*f));
+        self.input = self.heard.or(format).unwrap_or(DEFAULT_FORMAT);
         let mut v = json!({"type": "session.start", "session": session::encode(&s, format)});
         merge(&mut v, s.native.fields::<Key>());
         self.started = Some(s);
