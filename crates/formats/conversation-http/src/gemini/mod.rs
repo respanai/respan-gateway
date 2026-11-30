@@ -24,8 +24,8 @@
 //! `systemInstruction` is a leading system message; `tools` are the function
 //! declarations, their `parameters` (or `parametersJsonSchema`) JSON Schema;
 //! `toolConfig` gives the tool choice;
-//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, stop
-//! sequences, structured output (`responseMimeType` with a schema) and
+//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, `seed`,
+//! stop sequences, structured output (`responseMimeType` with a schema) and
 //! `thinkingConfig`: `thinkingLevel` is an effort, `thinkingBudget` a token
 //! budget (`0` is off), `includeThoughts` the summary. A `thinkingBudget`
 //! beside a `thinkingLevel`, or a dynamic one (`-1`), stays native.
@@ -85,8 +85,8 @@ mod request;
 mod tests;
 
 use crate::schema::{
-    Asked, Names, Own, Schema, UsageFields, check_usage, count, merge_details, merge_fields, set,
-    unwritable_content, usage_extra,
+    Asked, Names, Own, Schema, UsageFields, check_usage, count, is_gateway_step, merge_details,
+    merge_fields, set, unwritable_content, usage_extra,
 };
 use respan_gateway_conversation::{Assembled, AssembledItem, Block, Finish, Input, Output, Usage};
 use respan_gateway_core::Provider;
@@ -375,6 +375,14 @@ impl Schema for GeminiGenerate {
         read_messages(v, &mut chat)?;
         read_tools(v, &mut chat);
         read_config(v, &mut chat);
+        // Gemini's tiers, by OpenAI's names, as the kind says them.
+        let tier = |t: &Value| match t.as_str()? {
+            "standard" => Some("default".to_owned()),
+            tier @ ("flex" | "priority") => Some(tier.to_owned()),
+            _ => None,
+        };
+        chat.options.service_tier =
+            crate::schema::take_native::<Self, _>(&mut chat.native, "serviceTier", tier);
         Ok(chat)
     }
 
@@ -391,6 +399,13 @@ impl Schema for GeminiGenerate {
         v.insert("contents".into(), contents.into());
         write_tools(chat, &mut v)?;
         write_config(chat, &mut v)?;
+        // WARN: a tier Gemini has no name for, such as `auto` or `scale`, is dropped.
+        let tier = match chat.options.service_tier.as_deref() {
+            Some("default") => Some("standard"),
+            Some(tier @ ("flex" | "priority")) => Some(tier),
+            _ => None,
+        };
+        set(&mut v, "serviceTier", tier.map(Into::into));
         Ok(v)
     }
 
@@ -407,6 +422,8 @@ impl Schema for GeminiGenerate {
         let mut fields: Vec<(u32, Map<String, Value>)> = Vec::new();
         for item in whole.items() {
             match item {
+                // WARN: a call the gateway ran and its result are dropped.
+                AssembledItem::Block(part) if is_gateway_step(&part.kind) => {}
                 AssembledItem::Block(part) => {
                     let signature = whole.signature(part.block);
                     let mut written = match &part.kind {

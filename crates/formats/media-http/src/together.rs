@@ -4,7 +4,9 @@
 use crate::edge::{
     bind_jobs, dimensions, ended_as, gets, job_error, job_of, posts, unsupported, video_at,
 };
-use respan_gateway_conversation_http::fields::{media_url, merge_missing};
+use crate::openai::OpenAiVideos;
+use crate::options::{Setting, pass};
+use respan_gateway_conversation_http::fields::{media_url, merge_missing, set};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::request::Parts as RequestHead;
@@ -16,6 +18,14 @@ use serde_json::{Map, Value, json};
 const NAME: &str = "together-videos";
 
 type Key = crate::Own<TogetherVideos>;
+
+/// What `provider.options.together` lets through, and where it goes.
+const OPTIONS: [Setting; 4] = [
+    ("fps", &[]),
+    ("steps", &[]),
+    ("guidance_scale", &[]),
+    ("output_quality", &[]),
+];
 
 /// What starts the id of a job of Together's: its own ids are bare UUIDs.
 pub(crate) const PREFIX: &str = "together_";
@@ -30,9 +40,9 @@ const VIDEOS: &str = "/v2/videos";
 /// A creation needs a model (`google/veo-3.1-lite`); its `seconds` go as
 /// they are, as text, its `size` as its `width` and `height`, its reference
 /// image, a URL or a data URL of its bytes, as the first of the media's
-/// `frame_images`, and its native fields of this format, such as
-/// `resolution`, `ratio`, `generate_audio` or `negative_prompt`, as they
-/// are.
+/// `frame_images`, its `aspect_ratio` as a `ratio`, its `resolution`,
+/// `generate_audio`, `negative_prompt` and `seed` as they are, and its
+/// native fields of this format as they are.
 ///
 /// A job's id is Together's after `together_`. It is `queued`, `in_progress`,
 /// `completed` once its video is made, or `failed` with the error Together
@@ -42,6 +52,10 @@ const VIDEOS: &str = "/v2/videos";
 /// charged, the job's native `cost`. It serves the video only there, so
 /// content, like another format's operation, such as OpenAI's remix,
 /// delete, list or thumbnail, is refused, 400, before any call.
+///
+/// A client of OpenAI's endpoint may send the `provider.options.together`
+/// settings of this vendor (`fps`, `steps`, `guidance_scale` and `output_quality`), which join the body; another key, or one
+/// a field the request already maps holds, is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TogetherVideos;
 
@@ -67,14 +81,21 @@ impl Format<ProviderIo, Output, Input> for TogetherVideos {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| call(head, input, vendor.as_deref());
         Ok(bind_jobs(io, NAME, call, read_job))
     }
 }
 
 /// The call of `input`: its method and path, and its body's encoder.
-fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn call(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     match input {
-        Input::Create(create) => posts(head, VIDEOS, &create_body(create)?),
+        Input::Create(create) => posts(head, VIDEOS, &create_body(create, vendor)?),
         Input::Retrieve { id } => {
             let id = job_of("Together", PREFIX, id)?;
             gets(head, &format!("{VIDEOS}/{}", escape(id)))
@@ -84,7 +105,7 @@ fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 }
 
 /// A creation's JSON body.
-fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
+fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Value>, Fault> {
     let model = create.model.as_deref();
     let model = model
         .ok_or_else(|| Fault::bad_request("a video needs a model, such as google/veo-3.1-lite"))?;
@@ -103,10 +124,16 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
         v.insert("width".into(), width.into());
         v.insert("height".into(), height.into());
     }
+    set(&mut v, "ratio", create.aspect_ratio.clone());
+    set(&mut v, "resolution", create.resolution.clone());
+    set(&mut v, "generate_audio", create.generate_audio);
+    set(&mut v, "negative_prompt", create.negative_prompt.clone());
+    set(&mut v, "seed", create.seed);
     if let Some(reference) = &create.reference {
         let frame = json!({ "input_image": media_url(reference), "frame": "first" });
         v.insert("media".into(), json!({ "frame_images": [frame] }));
     }
+    pass::<OpenAiVideos>(&create.native, vendor, "Together video", &OPTIONS, &mut v)?;
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
 }
@@ -161,6 +188,21 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_shape_audio_prompt_and_seed_are_written_as_given() {
+        let mut create = Create::new("a wave");
+        create.model = Some("google/veo-3.1-lite".into());
+        create.aspect_ratio = Some("9:16".into());
+        create.resolution = Some("720p".into());
+        create.generate_audio = Some(false);
+        create.negative_prompt = Some("blur".into());
+        create.seed = Some(5);
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        let want = json!({ "model": "google/veo-3.1-lite", "prompt": "a wave", "ratio": "9:16",
+            "resolution": "720p", "generate_audio": false, "negative_prompt": "blur", "seed": 5 });
+        assert_eq!(body, want);
+    }
+
+    #[test]
     fn a_creation_is_a_job_of_a_width_a_height_and_a_first_frame() {
         let mut create = Create::new("a wave");
         create.model = Some("google/veo-3.1-lite".into());
@@ -170,7 +212,7 @@ mod tests {
             "image/png",
             MediaSource::Url("https://a.example/cat.png".into()),
         ));
-        let body = create_body(&create).expect("written");
+        let body = create_body(&create, None).expect("written");
         assert_eq!(
             Value::Object(body),
             json!({ "model": "google/veo-3.1-lite", "prompt": "a wave", "seconds": "4",
@@ -179,9 +221,9 @@ mod tests {
                     "frame": "first" }] } })
         );
         create.size = Some("wide".into());
-        assert!(create_body(&create).is_err());
+        assert!(create_body(&create, None).is_err());
         create.model = None;
-        assert!(create_body(&create).is_err());
+        assert!(create_body(&create, None).is_err());
     }
 
     #[test]
@@ -190,26 +232,26 @@ mod tests {
         let retrieve = Input::Retrieve {
             id: "together_01a1-ecb7".into(),
         };
-        call(&mut head, &retrieve).expect("a call");
+        call(&mut head, &retrieve, None).expect("a call");
         assert_eq!(head.method, Method::GET);
         assert_eq!(head.uri.path(), "/v2/videos/01a1-ecb7");
         let content = Input::Content {
             id: "together_01a1-ecb7".into(),
             url: None,
         };
-        let refused = call(&mut head, &content).err().expect("refused");
+        let refused = call(&mut head, &content, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
         // An id not of this format's is no job of Together's.
         let foreign = Input::Retrieve {
             id: "video_1".into(),
         };
-        assert!(call(&mut head, &foreign).is_err());
+        assert!(call(&mut head, &foreign, None).is_err());
         // Another format's operation, such as OpenAI's remix, is refused before a call.
         let remix = Input::Native {
             id: Some("together_1".into()),
             native: Native::json::<()>(json!({"method": "POST"})),
         };
-        let refused = call(&mut head, &remix).err().expect("refused");
+        let refused = call(&mut head, &remix, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
     }
 
@@ -256,6 +298,33 @@ mod tests {
         assert_eq!(
             job.error,
             Some(JobError::new(Some("content_policy".into()), "refused"))
+        );
+    }
+
+    #[test]
+    fn provider_options_of_this_vendor_join_the_body_and_a_mapped_one_is_refused() {
+        use crate::Natives;
+        use crate::openai::OpenAiVideos;
+        let options = |settings: Value| {
+            let provider = json!({ "options": { "together": settings, "other": { "x": 1 } } });
+            let mut create = Create::new("a cat");
+            create.model = Some("google/veo-3.1-lite".into());
+            create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+                f.insert("provider".into(), provider);
+            });
+            create
+        };
+        let create = options(json!({ "fps": 24 }));
+        let body = create_body(&create, Some("together")).expect("written");
+        assert_eq!(body["fps"], 24);
+        let body = create_body(&create, Some("other-vendor")).expect("written");
+        assert!(body.get("fps").is_none());
+        let create = options(json!({ "resolution": "x" }));
+        let fault = create_body(&create, Some("together")).expect_err("refused");
+        assert!(
+            fault
+                .message()
+                .contains("provider.options.together.resolution")
         );
     }
 }

@@ -5,11 +5,12 @@ use super::{read::read_media, write::write_media};
 use crate::Schema;
 use crate::responses::OpenAiResponses;
 use crate::schema::{
-    Own, decode_tools, each_tool, edit_native, effort_for, effort_name, merge_fields, only,
-    parse_effort, read_search, rest_of, set, take_strict, untranslatable, write_search,
+    Own, allowed_choice, decode_tools, each_tool, edit_native, effort_for, effort_name,
+    location_value, only, parse_effort, rest_of, search_of, set, take_location, take_strict,
+    take_strings, untranslatable, write_search,
 };
 use respan_gateway_conversation::{
-    Content, Input, ProviderTool, Reasoning, ResponseFormat, Tool, ToolChoice,
+    Content, Effort, Input, ProviderTool, Reasoning, ResponseFormat, Tool, ToolChoice,
 };
 use respan_gateway_core::Fault;
 use serde_json::{Map, Value, json};
@@ -54,8 +55,30 @@ fn function_tool(tool: &Value) -> Option<Tool> {
 fn web_search(tool: &Value) -> Option<ProviderTool> {
     let kind = tool["type"].as_str()?;
     let search = kind == "web_search" || kind.starts_with("web_search_");
-    (search && kind != "web_search_call")
-        .then(|| read_search::<OpenAiResponses>(rest_of(tool, &[])))
+    if !search || kind == "web_search_call" {
+        return None;
+    }
+    let mut fields = rest_of(tool, &[]);
+    let mut allowed = Vec::new();
+    if let Some(Value::Object(filters)) = fields.get_mut("filters") {
+        allowed = take_strings(filters, "allowed_domains");
+        if filters.is_empty() {
+            fields.shift_remove("filters");
+        }
+    }
+    let location = take_location(&mut fields, false);
+    Some(search_of::<OpenAiResponses>(
+        allowed,
+        Vec::new(),
+        location,
+        fields,
+    ))
+}
+
+/// The name of a function an `allowed_tools` choice lists.
+fn allowed_function(t: &Value) -> Option<&str> {
+    let named = t["type"] == "function" && only(t, &["type", "name"]);
+    named.then(|| t["name"].as_str())?
 }
 
 fn read_choice(choice: &Value) -> Option<ToolChoice> {
@@ -68,6 +91,10 @@ fn read_choice(choice: &Value) -> Option<ToolChoice> {
         },
         choice if choice["type"] == "function" && only(choice, &["type", "name"]) => {
             ToolChoice::Tool(choice["name"].as_str()?.into())
+        }
+        choice if choice["type"] == "allowed_tools" => {
+            let fields = rest_of(choice, &["type"]).into();
+            allowed_choice(&fields, allowed_function)?
         }
         _ => return None,
     })
@@ -95,6 +122,22 @@ pub(in crate::responses) fn write_tools(
     let mut tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     for provided in &chat.provider_tools {
         let mut search = Map::from_iter([("type".into(), "web_search".into())]);
+        // WARN: a search's blocked domains have no field here; dropped.
+        if let ProviderTool::WebSearch {
+            allowed_domains,
+            user_location,
+            ..
+        } = provided
+        {
+            if !allowed_domains.is_empty() {
+                search.insert(
+                    "filters".into(),
+                    json!({ "allowed_domains": allowed_domains }),
+                );
+            }
+            let location = user_location.as_ref().map(|l| location_value(l, false));
+            set(&mut search, "user_location", location);
+        }
         search.extend(write_search::<OpenAiResponses>(provided)?);
         tools.push(search.into());
     }
@@ -105,6 +148,14 @@ pub(in crate::responses) fn write_tools(
         Some(ToolChoice::None) => Some("none".into()),
         Some(ToolChoice::Required) => Some("required".into()),
         Some(ToolChoice::Tool(name)) => Some(json!({ "type": "function", "name": name })),
+        Some(ToolChoice::Allowed { names, required }) => {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({ "type": "function", "name": n }))
+                .collect();
+            let mode = if *required { "required" } else { "auto" };
+            Some(json!({ "type": "allowed_tools", "mode": mode, "tools": tools }))
+        }
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
     set(v, "tool_choice", choice);
@@ -139,6 +190,7 @@ pub(in crate::responses) fn read_format(v: &Value, input: &mut Input) {
                 name: raw["name"].as_str().unwrap_or("response").into(),
                 description: raw["description"].as_str().map(str::to_owned),
                 schema: raw["schema"].clone(),
+                strict: raw["strict"].as_bool(),
             })
         }
         _ => None,
@@ -151,11 +203,7 @@ pub(in crate::responses) fn read_format(v: &Value, input: &mut Input) {
         let Some(Value::Object(text)) = native.get_mut("text") else {
             return;
         };
-        // Its `strict` is Responses' own, which only Responses writes back.
-        match raw.get("strict") {
-            Some(strict) => _ = text.insert("format".into(), json!({ "strict": strict })),
-            None => _ = text.shift_remove("format"),
-        }
+        text.shift_remove("format");
         if text.is_empty() {
             native.shift_remove("text");
         }
@@ -175,26 +223,20 @@ pub(in crate::responses) fn write_format(input: &Input, out: &mut Map<String, Va
             name,
             description,
             schema,
+            strict,
         }) => {
             let mut spec = json!({ "type": "json_schema", "name": name, "schema": schema });
             if let Some(description) = description {
                 spec["description"] = description.as_str().into();
             }
-            if let Some(Value::Object(own)) = text.get("format") {
-                merge_fields(&mut spec, own);
+            if let Some(strict) = strict {
+                spec["strict"] = (*strict).into();
             }
             Some(spec)
         }
     };
-    if let Some(text) = text.as_object_mut() {
-        match format {
-            Some(format) => _ = text.insert("format".into(), format),
-            // A `strict` alone, of a format no longer asked for.
-            None if text.get("format").is_some_and(|f| f["type"].is_null()) => {
-                _ = text.shift_remove("format")
-            }
-            None => {}
-        }
+    if let (Some(text), Some(format)) = (text.as_object_mut(), format) {
+        text.insert("format".into(), format);
     }
     let empty = text.as_object().is_none_or(Map::is_empty);
     set(out, "text", (!empty).then_some(text));
@@ -223,11 +265,12 @@ pub(in crate::responses) fn read_reasoning(input: &mut Input) {
         let Some(Value::Object(config)) = native.get_mut("reasoning") else {
             return;
         };
-        if let Some(effort) = config
-            .get("effort")
-            .and_then(Value::as_str)
-            .and_then(parse_effort)
-        {
+        let effort = config.get("effort").and_then(Value::as_str);
+        let effort = match effort {
+            Some("max") => Some(Effort::Max),
+            effort => effort.and_then(parse_effort),
+        };
+        if let Some(effort) = effort {
             config.shift_remove("effort");
             r.effort = Some(effort);
         }

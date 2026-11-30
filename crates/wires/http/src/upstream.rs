@@ -14,6 +14,12 @@ use crate::ProviderIo;
 /// What makes a provider's calls, one I/O each.
 pub type Connect = Arc<dyn Fn(Extensions) -> ProviderIo + Send + Sync>;
 
+/// The id of the vendor a call goes to, as a config names it, in the call's
+/// extensions: what a format reads to know whose settings are its own
+/// ([`ProviderIo::vendor`]). A provider of no vendor has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorId(pub &'static str);
+
 /// Where a format takes a provider's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyIn {
