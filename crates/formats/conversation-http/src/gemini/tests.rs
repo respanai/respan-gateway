@@ -446,8 +446,8 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
-            reasoning_tokens: 3
+            reasoning_tokens: 3,
+            ..Usage::default()
         }
     );
     let words: Vec<_> = events
@@ -671,8 +671,8 @@ fn a_stream_is_written_a_response_per_delta_and_a_last_with_the_finish() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
             reasoning_tokens: 3,
+            ..Usage::default()
         }),
         Output::finished(Finish::ToolUse),
     ];

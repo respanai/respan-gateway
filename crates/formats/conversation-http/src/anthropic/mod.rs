@@ -597,6 +597,14 @@ fn usage_body(u: &Usage, native: &Map<String, Value>) -> Value {
     if written > 0 {
         body["cache_creation_input_tokens"] = json!(written);
     }
+    // A usage read in this format says its own lifetimes, in `native`.
+    let long = u.cache_write_long_input_tokens.min(written);
+    if long > 0 {
+        body["cache_creation"] = json!({
+            "ephemeral_5m_input_tokens": written - long,
+            "ephemeral_1h_input_tokens": long,
+        });
+    }
     if u.reasoning_tokens > 0 {
         body["output_tokens_details"] = json!({ "thinking_tokens": u.reasoning_tokens });
     }
@@ -628,6 +636,8 @@ fn usage_of(u: &Value) -> Result<Usage, Fault> {
         usage.input_tokens = input.saturating_add(cached).saturating_add(written);
         usage.cached_input_tokens = cached;
         usage.cache_write_input_tokens = written;
+        let long = count(u.pointer("/cache_creation/ephemeral_1h_input_tokens"))?;
+        usage.cache_write_long_input_tokens = long.unwrap_or(0).min(written);
     }
     usage.output_tokens = n("output_tokens")?.unwrap_or(0);
     let thinking = u.pointer("/output_tokens_details/thinking_tokens");
