@@ -159,19 +159,22 @@ through `predict`, to clients and providers, at
 `x-goog-api-key`.
 
 - A call is `POST /models/{model}:predict`, one instance of the prompt.
-  Its `size` is the `aspectRatio` of the nearest ratio Imagen draws (1:1,
-  3:4, 4:3, 9:16, 16:9; or one of its own sizes, such as `1280x896` for
-  4:3; within 5%, else 400), with an `imageSize` of `2K` above 1K; its
-  count `sampleCount`. Imagen on the Gemini API draws from a prompt alone,
+  Its `aspect_ratio` is the `aspectRatio` and its `resolution` the
+  `imageSize` (`1K`, `2K`), as given; what they do not say its `size`
+  does, as the `aspectRatio` of the nearest ratio Imagen draws (1:1, 3:4,
+  4:3, 9:16, 16:9; or one of its own sizes, such as `1280x896` for 4:3;
+  within 5%, else 400), with an `imageSize` of `2K` above 1K. Its count is
+  `sampleCount`. Imagen on the Gemini API draws from a prompt alone,
   so images to edit are refused, 400.
 - An answer's images are its `predictions`' `bytesBase64Encoded` (or
   `gcsUri`). An answer with no image is refused, 400 `no_image`, with a
   prediction's `raiFilteredReason` if it has one. Imagen reports no usage.
 - A client of it, served by any provider of the kind: a `POST` to
   `.../models/{model}:predict`, one instance of a prompt alone.
-  `parameters`' `sampleCount` is the count, its `aspectRatio` (and `1K`
-  or `2K` `imageSize`) a size, about Imagen's own (`896x1280` for 3:4);
-  the rest of them, and the body's other fields, are this format's native
+  `parameters`' `sampleCount` is the count, its `aspectRatio` and
+  `imageSize` the `aspect_ratio` and `resolution`, and also a size when
+  Imagen draws that ratio (`896x1280` for 3:4, twice that at `2K`); the
+  rest of them, and the body's other fields, are this format's native
   fields. The answer is the images as `predictions`, each with its
   `mimeType` and `bytesBase64Encoded`, or `gcsUri` for an image a provider
   keeps at a URL.

@@ -29,9 +29,11 @@ type Key = crate::Own<GeminiImagen>;
 /// `.../models/{model}:predict`, one instance of the prompt, its answer's
 /// predictions the images.
 ///
-/// A call is one instance, `{"prompt"}`; its `count` is `sampleCount`, and
-/// its `size` the nearest `aspectRatio` Imagen draws (within 5%, else 400),
-/// with an `imageSize` of `2K` for a size above 1K. Imagen on the Gemini
+/// A call is one instance, `{"prompt"}`; its `count` is `sampleCount`, its
+/// `aspect_ratio` the `aspectRatio` and its `resolution` the `imageSize`
+/// (upper case), as given, and what they leave unsaid its `size`: the
+/// nearest `aspectRatio` Imagen draws (within 5%, else 400), with an
+/// `imageSize` of `2K` for a size above 1K. Imagen on the Gemini
 /// API draws from a prompt alone, so images to edit are refused, 400. Its
 /// native fields go in the body, `parameters` merged with what it says. An
 /// answer's images are its predictions' `bytesBase64Encoded` (or `gcsUri`);
@@ -40,8 +42,10 @@ type Key = crate::Own<GeminiImagen>;
 ///
 /// A client speaks it too, of any provider of the kind: a `POST` to
 /// `.../models/{model}:predict` with one instance of a prompt. Its
-/// `parameters`' `sampleCount` is the count, and its `aspectRatio` (with an
-/// `imageSize` of `1K` or `2K`) a size; the rest of them, and its other
+/// `parameters`' `sampleCount` is the count, its `aspectRatio` and
+/// `imageSize` the `aspect_ratio` and `resolution`, and, of an aspect ratio
+/// Imagen draws (with an `imageSize` of `1K` or `2K`), a size too; the rest
+/// of them, and its other
 /// fields, are this format's native fields. The answer is the images as
 /// `predictions`, each `bytesBase64Encoded` (or `gcsUri`, for an image a
 /// provider keeps at a URL) with its `mimeType`.
@@ -143,11 +147,20 @@ fn body_of(input: &Input) -> Result<Map<String, Value>, Fault> {
     if let Some(count) = input.count {
         parameters.insert("sampleCount".into(), count.into());
     }
-    if let Some((aspect, size)) = input.size.as_deref().map(aspect_of).transpose()?.flatten() {
+    let derived = match (&input.aspect_ratio, input.size.as_deref()) {
+        (None, Some(size)) => aspect_of(size)?,
+        (Some(_), Some(size)) => aspect_of(size).ok().flatten(),
+        _ => None,
+    };
+    let aspect = (input.aspect_ratio.clone()).or(derived.map(|(aspect, _)| aspect.to_owned()));
+    let tier = (input.resolution.as_ref())
+        .map(|tier| tier.to_ascii_uppercase())
+        .or(derived.and_then(|(_, tier)| tier.map(str::to_owned)));
+    if let Some(aspect) = aspect {
         parameters.insert("aspectRatio".into(), aspect.into());
-        if let Some(size) = size {
-            parameters.insert("imageSize".into(), size.into());
-        }
+    }
+    if let Some(tier) = tier {
+        parameters.insert("imageSize".into(), tier.into());
     }
     let mut v = Map::new();
     v.insert("instances".into(), json!([{ "prompt": input.prompt }]));
@@ -303,8 +316,8 @@ fn read_instances(instances: Option<Value>) -> Result<String, Fault> {
 }
 
 /// Reads `parameters` into `input`: its `sampleCount`, and its
-/// `aspectRatio` and `imageSize` if a size can say them; the rest, if any,
-/// is given back.
+/// `aspectRatio` and `imageSize`, which are also a size if one can say them;
+/// the rest, if any, is given back.
 fn read_parameters(
     mut parameters: Map<String, Value>,
     input: &mut Input,
@@ -317,26 +330,25 @@ fn read_parameters(
                 .ok_or_else(|| invalid("parameters.sampleCount", "must be a count"))?,
         ),
     };
-    // Imagen draws a square when no aspect ratio is asked for.
-    let aspect = parameters.get("aspectRatio").map(Value::as_str);
-    let size = match (aspect, parameters.get("imageSize")) {
-        (None, None) => None,
-        (aspect, size) => {
-            let aspect = aspect.unwrap_or(Some("1:1"));
-            let size = size.map(Value::as_str);
-            match (aspect, size) {
-                (Some(aspect), None) => size_of(aspect, None),
-                (Some(aspect), Some(Some(size))) => size_of(aspect, Some(size)),
-                _ => None,
-            }
-        }
+    let text = |key: &str| {
+        parameters
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     };
-    // A size the kind can say goes as one; another stays Imagen's own.
-    if let Some(size) = size {
-        input.size = Some(size);
+    let (aspect, tier) = (text("aspectRatio"), text("imageSize"));
+    if aspect.is_some() || tier.is_some() {
+        // Imagen draws a square when no aspect ratio is asked for.
+        input.size = size_of(aspect.as_deref().unwrap_or("1:1"), tier.as_deref());
+    }
+    if aspect.is_some() {
         parameters.remove("aspectRatio");
+    }
+    if tier.is_some() {
         parameters.remove("imageSize");
     }
+    input.aspect_ratio = aspect;
+    input.resolution = tier;
     Ok((!parameters.is_empty()).then_some(parameters))
 }
 
@@ -405,6 +417,8 @@ mod tests {
         assert_eq!(input.prompt, "a robot");
         assert_eq!(input.count, Some(2));
         assert_eq!(input.size.as_deref(), Some("2816x1536"));
+        assert_eq!(input.aspect_ratio.as_deref(), Some("16:9"));
+        assert_eq!(input.resolution.as_deref(), Some("2K"));
         let native = Value::Object(input.native.fields::<Key>().clone());
         assert_eq!(
             native,
@@ -474,6 +488,41 @@ mod tests {
         );
         assert_eq!(rest.ok(), Some(None));
         assert_eq!(input.size.as_deref(), Some("2048x2048"));
+        assert_eq!(input.resolution.as_deref(), Some("2K"));
+        // An aspect ratio no size says is still the kind's.
+        let mut input = Input::new("a");
+        let rest = read_parameters(
+            json!({ "aspectRatio": "2:3" })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            &mut input,
+        );
+        assert_eq!(rest.ok(), Some(None));
+        assert_eq!(
+            (input.size, input.aspect_ratio.as_deref()),
+            (None, Some("2:3"))
+        );
+    }
+
+    #[test]
+    fn an_explicit_aspect_ratio_and_tier_are_written_as_given() {
+        let parameters = |input: &Input| body_of(input).ok().map(|v| v["parameters"].clone());
+        let mut input = Input::new("a robot");
+        input.size = Some("1792x1024".into());
+        input.aspect_ratio = Some("3:4".into());
+        input.resolution = Some("2k".into());
+        let want = json!({ "aspectRatio": "3:4", "imageSize": "2K" });
+        assert_eq!(parameters(&input), Some(want));
+        // What they leave unsaid is the size's.
+        input.aspect_ratio = None;
+        input.size = Some("2048x2048".into());
+        input.resolution = None;
+        let want = json!({ "aspectRatio": "1:1", "imageSize": "2K" });
+        assert_eq!(parameters(&input), Some(want));
+        input.size = None;
+        input.aspect_ratio = Some("21:9".into());
+        assert_eq!(parameters(&input), Some(json!({ "aspectRatio": "21:9" })));
     }
 
     #[test]
