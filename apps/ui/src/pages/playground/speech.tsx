@@ -20,6 +20,15 @@ import { SelectField } from "./select-field";
 // OpenAI's voices, offered as suggestions: other providers take their own names.
 const openAiVoices = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"];
 const formats = ["mp3", "opus", "aac", "flac", "wav"];
+// The gateway labels the audio it received, which can differ from the request.
+const formatsByContentType = new Map([
+  ["audio/mpeg", "mp3"],
+  ["audio/opus", "opus"],
+  ["audio/aac", "aac"],
+  ["audio/flac", "flac"],
+  ["audio/wav", "wav"],
+  ["audio/pcm", "pcm"],
+]);
 // OpenAI's limit; a provider may allow less.
 const MAX_CHARS = 4096;
 
@@ -43,7 +52,10 @@ export function SpeechTab() {
             response_format: format,
           }),
         });
-        return { audio: await res.blob(), voice: voice.trim(), format, model: choice.model };
+        const audio = await res.blob();
+        const [contentType] = audio.type.split(";", 1);
+        const returnedFormat = formatsByContentType.get(contentType) ?? format;
+        return { audio, voice: voice.trim(), format: returnedFormat, model: choice.model };
       }),
   });
   const result = speak.data;
