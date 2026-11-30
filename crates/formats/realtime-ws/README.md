@@ -30,6 +30,19 @@ a format per spec:
 - `PhonicSts`, `phonic-sts`: Phonic's speech-to-speech, which its models
   (`phonic-1`) speak, at `/sts/ws` after `wss://api.phonic.ai/v1`, with no
   query.
+- `DashScopeLive`, `dashscope-live`: DashScope's Live API, which
+  Qwen-Audio-Live speaks, sent to `/live` after a workspace's base URL, the
+  service (`qwen-audio-3.1-live`) at `?model=`. It is no client's format:
+  its events are OpenAI Live's but for its session, so each frame is
+  respelled at the wire and it reads and writes as `OpenAiLive` does, its
+  natives OpenAI Live's. A session's start is its first `session.update`,
+  which names the speech model that talks
+  (`DashScopeLive::DEFAULT`'s is `qwen-audio-3.1-realtime-flash`, another's
+  by `DashScopeLive::voiced_by`) in place of the service, its voice at its
+  top, and a `delegation`, the client's own unless the session says
+  another. It hears PCM at 16 kHz, which the user's audio is converted to,
+  and speaks it at 24 kHz; a session names neither format. The defaults it
+  says at connect (`session.created`) are not read.
 
 Each is served at a path ending in its own, but not in another's that ends
 in it (Mistral's in OpenAI's `/realtime`), and sends to it;

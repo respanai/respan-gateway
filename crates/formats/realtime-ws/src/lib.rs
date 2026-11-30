@@ -7,6 +7,8 @@
 //! - [`MistralRealtime`]: Mistral's realtime transcription, `mistral-realtime`.
 //! - [`OpenAiLive`]: OpenAI's Live API, `openai-live`, full duplex.
 //! - [`PhonicSts`]: Phonic's speech-to-speech, `phonic-sts`, full duplex.
+//! - [`DashScopeLive`]: DashScope's Live API, `dashscope-live`, as a
+//!   provider speaks it.
 //!
 //! [`OpenAiRealtime`], [`GeminiLive`], [`OpenAiLive`] and [`PhonicSts`]
 //! decode each frame into the kind's events, keeping what the kind has no
@@ -38,7 +40,7 @@ mod session;
 
 pub use calls::Calls;
 pub use gemini::GeminiLive;
-pub use live::OpenAiLive;
+pub use live::{DashScopeLive, OpenAiLive};
 pub use mistral::MistralRealtime;
 pub use openai::{OpenAiRealtime, OpenAiRealtimeBeta};
 pub use phonic::PhonicSts;

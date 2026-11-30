@@ -37,8 +37,8 @@ use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_plugin_routing::{Model, Routes};
 use respan_gateway_realtime as realtime;
 use respan_gateway_realtime_ws::{
-    GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta, PhonicSts,
-    SessionModel, requested_model,
+    DashScopeLive, GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta,
+    PhonicSts, SessionModel, requested_model,
 };
 
 /// The kinds of traffic this binary carries, as the admin API and routing
@@ -249,6 +249,7 @@ pub fn formats() -> Vec<KnownFormat> {
         session(kind::REALTIME, OpenAiRealtime, OpenAiRealtime::PATH, false).model(realtime()),
         KnownFormat::provider_only(kind::REALTIME, &OpenAiRealtimeBeta::DEFAULT).websocket(),
         session(kind::REALTIME, OpenAiLive, OpenAiLive::PATH, false).model(realtime()),
+        KnownFormat::provider_only(kind::REALTIME, &DashScopeLive::DEFAULT).websocket(),
         KnownFormat::of(kind::IMAGE, endpoints::IMAGES, OpenAiImages)
             .model(Model::of(image::Input::model, image::Input::set_model)),
         KnownFormat::of(

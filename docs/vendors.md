@@ -182,6 +182,14 @@ Qwen's Omni Realtime models speak it too, at
 `wss://dashscope-intl.aliyuncs.com/api-ws/v1`. It hears PCM at 16 kHz, which
 the user's audio is converted to, and speaks it at 24 kHz; a session names
 neither format to it.
+Qwen-Audio-Live speaks `dashscope-live`, DashScope's Live API, only at a
+workspace's own domain, so it is a provider of its own, with that format
+and base URL, `wss://<workspace>.ap-southeast-1.maas.aliyuncs.com/api-ws/v1`:
+the key a bearer token and the service, such as `qwen-audio-3.1-live`, at
+`?model=`, its clients speaking `openai-live` or `openai-realtime`. The
+speech model that talks is `qwen-audio-3.1-realtime-flash`, tasks are
+delegated to the client unless the session says otherwise, and it hears
+and speaks as Qwen's Realtime does.
 Perplexity's Agent API speaks `openai-responses` at
 `https://api.perplexity.ai/v1`; its models are named `<vendor>/<model>`,
 such as `openai/gpt-5.6-sol`. Its `decisions` are at the same base, and
