@@ -249,8 +249,8 @@ to its own format unchanged, and is dropped by another.
 | --- | --- | --- | --- | --- | --- |
 | `effort: Off` | `reasoning_effort: "none"` | `reasoning.effort: "none"` | `thinking: {type: "disabled"}`, the least effort where refused (below) | `thinkingBudget: 0` | as Anthropic's for a Claude, else dropped |
 | `effort: Minimal/Low/Medium/High` | `reasoning_effort` | `reasoning.effort` | `output_config.effort` (`low` for `Minimal`) | `thinkingLevel` | as Anthropic's for a Claude, else dropped |
-| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "high"` | as Anthropic's for a Claude, else dropped |
-| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "high"` | as Anthropic's for a Claude, else dropped |
+| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
+| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
 | `budget_tokens: n` | the nearest effort (below) | the nearest effort | `thinking: {type: "enabled", budget_tokens: n}` (at least 1024), on Claude 4.6+ adaptive at the nearest effort | `thinkingBudget: n` | as Anthropic's for a Claude, else dropped |
 | `summary: true` | (dropped) | `reasoning.summary: "auto"` | `thinking.display: "summarized"`, beside a budget or the request's own `thinking` | `includeThoughts: true` | as Anthropic's for a Claude |
 | `summary: false` | (nothing) | (no summary) | `thinking.display: "omitted"`, likewise | `includeThoughts: false` | as Anthropic's for a Claude |
@@ -275,8 +275,21 @@ not open with its thinking. Opus and Sonnet 5.5, Fable and Mythos refuse
 and Mythos, and later refuse a `top_k`, a `top_p` and a temperature but 1: a
 client of another format sends them none. Opus and Sonnet 5.5, and Fable and
 Mythos 5.1 and later, refuse to force a tool: their forced tool choice is
-`auto`.
-Gemini levels are read in either case and written in lower case.
+`auto`. Claude 4.6 has no `xhigh`: a client of another format sends it `high`.
+
+A client of another format sends a GPT-5 or later only what it takes, on
+Chat Completions and Responses alike: the nearest effort its model has
+(GPT-5 has no `none`, which is its `minimal`; GPT-5.1 and later have no
+`minimal`, which is `low`; GPT-6.2 has neither; `xhigh` is GPT-5.2's and
+later, and Responses' `max` GPT-5.6's), no `stop`, and, on GPT-5 and on
+GPT-5.5 and later unless the effort is `none`, no `top_p`, penalty or
+temperature but 1.
+
+Gemini levels are read in either case and written in lower case. A client of
+another format sends a Gemini 3 or later the level its model has (only
+Gemini 4 Neon has `xhigh`; the others get `high`), at most five stop
+sequences, and `toolConfig.includeServerSideToolInvocations` when a tool
+Google runs is beside function declarations, which Gemini refuses without.
 
 ## Finish
 

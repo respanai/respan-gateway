@@ -533,6 +533,72 @@ pub(crate) fn write_response_format(input: &Input) -> Option<Value> {
     })
 }
 
+/// The version a GPT `model` names, as `gpt-5.4-mini` is 5.4.
+fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    fn number(s: &str) -> Option<(u32, &str)> {
+        let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        Some((s.get(..digits)?.parse().ok()?, s.get(digits..)?))
+    }
+    let (major, rest) = number(model.split_once("gpt-")?.1)?;
+    // `gpt-4o` names no minor, and `gpt-35-turbo` is 3.5.
+    if major > 9 || !(rest.is_empty() || rest.starts_with(['.', '-'])) {
+        return None;
+    }
+    let minor = rest.strip_prefix('.').and_then(number);
+    Some((major, minor.map_or(0, |(minor, _)| minor)))
+}
+
+/// The effort a GPT of `version` has nearest `effort`: GPT-5 has no `none`,
+/// GPT-5.1 and later no `minimal`, GPT-6.2 neither; `xhigh` is GPT-5.2's
+/// and later, and `max`, where the endpoint has it (`max`), GPT-5.6's.
+fn gpt_effort(version: (u32, u32), effort: &str, max: bool) -> &str {
+    match effort {
+        "none" if version < (5, 1) => "minimal",
+        "none" | "minimal" if version >= (6, 2) => "low",
+        "minimal" if version >= (5, 1) => "low",
+        "xhigh" | "max" if version < (5, 2) => "high",
+        "max" if !max || version < (5, 6) => "xhigh",
+        effort => effort,
+    }
+}
+
+/// The GPT-5 or later call `v` of a client of another format, of Chat
+/// Completions or, `responses`, of Responses, with what its model takes:
+/// the nearest effort it has ([`gpt_effort`]), no `stop`, and, on GPT-5 and
+/// on GPT-5.5 and later that think, no `top_p`, penalty or temperature but
+/// 1. Another model's call stays as written.
+pub(crate) fn fit_gpt(v: &mut Map<String, Value>, responses: bool) {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    let version = gpt_version(&model.to_ascii_lowercase()).filter(|v| *v >= (5, 0));
+    let Some(version) = version else {
+        return;
+    };
+    let mut thinks = true;
+    let named = match responses {
+        true => v.get_mut("reasoning").and_then(|r| r.get_mut("effort")),
+        false => v.get_mut("reasoning_effort"),
+    };
+    if let Some(named) = named
+        && let Some(name) = named.as_str().map(str::to_owned)
+    {
+        // WARN: an effort this GPT has no level for is its nearest. Only
+        // Responses has a `max`.
+        let fitted = gpt_effort(version, &name, responses);
+        thinks = fitted != "none";
+        *named = fitted.into();
+    }
+    // WARN: stop sequences and sampling this GPT refuses are dropped.
+    v.remove("stop");
+    if version == (5, 0) || (version >= (5, 5) && thinks) {
+        for key in ["top_p", "presence_penalty", "frequency_penalty"] {
+            v.remove(key);
+        }
+        if v.get("temperature").and_then(Value::as_f64) != Some(1.0) {
+            v.remove("temperature");
+        }
+    }
+}
+
 /// The request's `reasoning_effort`: the kind's effort, or the one nearest
 /// its token budget, else the request's own. Chat drops an ask for a summary.
 pub(crate) fn write_reasoning(input: &Input) -> Result<Option<Value>, Fault> {

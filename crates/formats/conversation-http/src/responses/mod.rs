@@ -199,8 +199,10 @@ impl Schema for OpenAiResponses {
     type Decoding = ResponsesDecoder;
 
     /// A client of another format can name no response: none is stored,
-    /// and its reasoning comes signed, for its client to send back.
+    /// and its reasoning comes signed, for its client to send back. It is
+    /// sent only the effort and sampling its model takes (`fit_gpt`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
+        crate::openai::fit_gpt(v, true);
         v.entry("store").or_insert(false.into());
         let include = v.entry("include").or_insert_with(|| json!([]));
         if let Some(include) = include.as_array_mut() {

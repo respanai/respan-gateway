@@ -668,6 +668,28 @@ pub(crate) fn fit_sampling(v: &mut Map<String, Value>) {
     }
 }
 
+/// The Claude call `v` of a client of another format with an effort its
+/// model has: Claude 4.6 has no `xhigh`, which is its `high`.
+pub(crate) fn fit_effort(v: &mut Map<String, Value>) {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    let model = model.to_ascii_lowercase();
+    let later = [
+        ("opus", (4, 7)),
+        ("sonnet", (5, 0)),
+        ("haiku", (5, 0)),
+        ("fable", (5, 0)),
+        ("mythos", (5, 0)),
+    ];
+    if !model.contains("claude") || later.iter().any(|f| at_least(&model, f)) {
+        return;
+    }
+    let config = v.get_mut("output_config").and_then(Value::as_object_mut);
+    if let Some(config) = config.filter(|c| c.get("effort") == Some(&json!("xhigh"))) {
+        // WARN: an effort this Claude has no level for is its nearest below.
+        config.insert("effort".into(), "high".into());
+    }
+}
+
 /// Whether Claude `model` takes `thinking: {type: "disabled"}`: Opus and
 /// Sonnet 5.5, Fable and Mythos, and later refuse it.
 fn disables_thinking(model: &str) -> bool {

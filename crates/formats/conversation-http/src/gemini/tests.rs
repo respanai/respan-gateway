@@ -790,7 +790,7 @@ fn a_json_array_element_joins_the_data_lines_of_its_event() {
 }
 
 #[test]
-fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
+fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_own() {
     use respan_gateway_conversation::{Effort, Reasoning};
     for level in ["minimal", "low", "medium", "high"] {
         let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
@@ -816,7 +816,7 @@ fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
     });
     assert_eq!(
         sent.ok().map(|v| v["generationConfig"].clone()),
-        Some(json!({ "thinkingConfig": { "thinkingLevel": "high" } }))
+        Some(json!({ "thinkingConfig": { "thinkingLevel": "xhigh" } }))
     );
 }
 

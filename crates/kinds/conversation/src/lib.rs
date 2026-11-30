@@ -166,10 +166,9 @@ pub enum Effort {
     /// Much thinking.
     High,
     /// More thinking than [`Effort::High`].
-    // WARN: Gemini has none.
     XHigh,
     /// The most thinking the model can do.
-    // WARN: Chat Completions writes its nearest, `xhigh`, and Gemini `high`.
+    // WARN: Chat Completions and Gemini write their nearest, `xhigh`.
     Max,
 }
 

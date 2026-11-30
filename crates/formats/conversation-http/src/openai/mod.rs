@@ -78,6 +78,7 @@ use std::marker::PhantomData;
 
 use decode::OpenAiDecoder;
 use encode::{Chunks, call_json, envelope, merge_call, merge_choice};
+pub(crate) use request::fit_gpt;
 use request::{
     read_openai_message, read_openai_tools, read_response_format, write_openai_message,
     write_openai_tools, write_reasoning, write_response_format,
@@ -461,6 +462,12 @@ impl Schema for OpenAiChat {
         let code = fault.code();
         let error = json!({ "message": fault.message(), "type": error_type(fault), "param": null, "code": code });
         json!({ "error": merge_details(error, fault) })
+    }
+
+    /// A client of another format cannot know what a GPT refuses: it is
+    /// sent only the effort and sampling its model takes (`fit_gpt`).
+    fn translated(_: &Input, v: &mut Map<String, Value>) {
+        fit_gpt(v, false);
     }
 
     /// Asks a provider stream for usage, which the encoder hides from a client that
