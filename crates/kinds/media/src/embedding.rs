@@ -19,6 +19,8 @@ pub struct Input {
     pub items: Vec<Item>,
     /// How many numbers each vector holds, if the model can shorten them.
     pub dimensions: Option<u32>,
+    /// What the vectors are for, if the model embeds differently for it.
+    pub input_type: Option<InputType>,
     /// The request's fields the kind has no place for, such as how the
     /// vectors are encoded or the end user's id.
     pub native: Native,
@@ -41,6 +43,46 @@ impl Input {
     /// Asks for `model`.
     pub fn set_model(&mut self, model: String) {
         self.model = Some(model);
+    }
+}
+
+/// What a request's vectors are for, as the models that embed differently
+/// for each name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InputType {
+    /// A query to search with.
+    Query,
+    /// A document to be searched.
+    Document,
+    /// Input to classify.
+    Classification,
+    /// Input to cluster.
+    Clustering,
+}
+
+impl InputType {
+    /// Its name as a request says it: `query`, `document`, `classification`
+    /// or `clustering`.
+    pub fn name(self) -> &'static str {
+        match self {
+            InputType::Query => "query",
+            InputType::Document => "document",
+            InputType::Classification => "classification",
+            InputType::Clustering => "clustering",
+        }
+    }
+
+    /// The type named `name`, as [`name`](Self::name) spells it.
+    pub fn named(name: &str) -> Option<Self> {
+        [
+            Self::Query,
+            Self::Document,
+            Self::Classification,
+            Self::Clustering,
+        ]
+        .into_iter()
+        .find(|t| t.name() == name)
     }
 }
 

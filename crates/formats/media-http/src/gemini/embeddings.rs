@@ -16,7 +16,7 @@ use respan_gateway_http::http::{
 use respan_gateway_http::{All, ClientIo, Decoder, Encoder, ProviderIo, Whole, native::Json};
 use respan_gateway_http::{Connect, KeyIn, Upstream};
 use respan_gateway_media::embedding::{
-    Embedding, Input, Item, Modality, Output, Part, Parts, Start,
+    Embedding, Input, InputType, Item, Modality, Output, Part, Parts, Start,
 };
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, OnceLock};
@@ -33,6 +33,17 @@ const BATCH: &str = "batchEmbedContents";
 /// A request's size of vector, by its name in JSON and in the API's own.
 const SIZE: [&str; 2] = ["outputDimensionality", "output_dimensionality"];
 
+/// A request's task type, by its name in JSON and in the API's own.
+const TASK: [&str; 2] = ["taskType", "task_type"];
+
+/// Gemini's task types the kind's input types are.
+const TASKS: [(&str, InputType); 4] = [
+    ("RETRIEVAL_QUERY", InputType::Query),
+    ("RETRIEVAL_DOCUMENT", InputType::Document),
+    ("CLASSIFICATION", InputType::Classification),
+    ("CLUSTERING", InputType::Clustering),
+];
+
 /// The modalities a `promptTokenDetails` counts, by Gemini's names.
 const MODALITIES: [(&str, Modality); 5] = [
     ("TEXT", Modality::Text),
@@ -48,8 +59,10 @@ const MODALITIES: [(&str, Modality); 5] = [
 /// A text is a request of one `text` part. An item of parts is a request
 /// of those parts, one joint vector: a text as `text`, media as
 /// `inlineData` from its bytes, or as `fileData` from its URL, for Gemini
-/// to fetch. `dimensions` is each request's `outputDimensionality`, and an
-/// item's native fields, such as `taskType`, go in its request.
+/// to fetch. `dimensions` is each request's `outputDimensionality`, the
+/// `input_type` its `taskType` (`query` is `RETRIEVAL_QUERY`, `document`
+/// `RETRIEVAL_DOCUMENT`), and an item's native fields, such as its `title`,
+/// go in its request.
 ///
 /// An answer's vectors are its `embeddings`' `values`, in order; its usage
 /// is `usageMetadata`'s `promptTokenCount`, which Gemini reports for some
@@ -65,9 +78,10 @@ const MODALITIES: [(&str, Modality); 5] = [
 /// its `requests`. A request's `content` is an item: a text if it is one
 /// `text` part and says no more, else parts, of `text`, `inlineData` and
 /// `fileData`. An `outputDimensionality` every request says is the
-/// `dimensions`; a request's other fields, such as `taskType` and `title`,
-/// and sizes that differ, are its item's native fields, which only a Gemini
-/// provider is sent. The answer is `embedding`, or
+/// `dimensions`, and a `taskType` every request says, if the kind has it,
+/// the `input_type`; a request's other fields, such as `title`, and sizes
+/// or task types that differ, are its item's native fields, which only a
+/// Gemini provider is sent. The answer is `embedding`, or
 /// `embeddings`, by index, and the usage as `usageMetadata`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeminiEmbeddings;
@@ -152,6 +166,10 @@ fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
         request.insert("content".into(), json!({ "parts": parts }));
         if let Some(n) = input.dimensions {
             request.insert("outputDimensionality".into(), n.into());
+        }
+        let task = TASKS.iter().find(|(_, t)| Some(*t) == input.input_type);
+        if let Some((task, _)) = task {
+            request.insert("taskType".into(), (*task).into());
         }
         if let Some(native) = native {
             merge_missing(&mut request, native.fields::<Key>());
@@ -291,11 +309,24 @@ fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     };
     let dimensions = requests.first().and_then(size);
     let dimensions = dimensions.filter(|n| requests.iter().all(|r| size(r) == Some(*n)));
+    let task = |request: &Map<String, Value>| {
+        let said = TASK.iter().find_map(|key| request.get(*key));
+        let said = said.and_then(Value::as_str);
+        TASKS
+            .iter()
+            .find(|(name, _)| Some(*name) == said)
+            .map(|(_, t)| *t)
+    };
+    let input_type = requests.first().and_then(task);
+    let input_type = input_type.filter(|t| requests.iter().all(|r| task(r) == Some(*t)));
     let mut items = Vec::with_capacity(requests.len());
     for (i, request) in requests.iter_mut().enumerate() {
         request.remove("model");
         if dimensions.is_some() {
             SIZE.iter().for_each(|key| drop(request.remove(*key)));
+        }
+        if input_type.is_some() {
+            TASK.iter().for_each(|key| drop(request.remove(*key)));
         }
         let at = match batch {
             true => format!("requests[{i}]."),
@@ -306,6 +337,7 @@ fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     let mut input = Input::new(items);
     input.model = Some(model);
     input.dimensions = dimensions;
+    input.input_type = input_type;
     Ok(input)
 }
 
@@ -573,6 +605,27 @@ mod tests {
         let odd = json!({ "content": { "parts": [{ "functionCall": {} }] } });
         assert!(request("/v1beta/models/m:embedContent", odd).is_err());
         assert!(request("/v1beta/models/m:batchEmbedContents", json!({})).is_err());
+    }
+
+    #[test]
+    fn a_task_type_every_request_says_is_the_input_type_and_written_back() {
+        let part = json!({ "parts": [{ "text": "a" }] });
+        let asked = json!({ "requests": [
+            { "content": part, "taskType": "RETRIEVAL_DOCUMENT" },
+            { "content": part, "task_type": "RETRIEVAL_DOCUMENT" },
+        ] });
+        let input = request("/v1beta/models/m:batchEmbedContents", asked).expect("a request");
+        assert_eq!(input.input_type, Some(InputType::Document));
+        assert_eq!(
+            input.items,
+            [Item::Text("a".into()), Item::Text("a".into())]
+        );
+        let (_, body) =
+            call(input.items, |i| i.input_type = Some(InputType::Query)).expect("a call");
+        assert_eq!(body["requests"][1]["taskType"], "RETRIEVAL_QUERY");
+        let other = json!({ "content": part, "taskType": "QUESTION_ANSWERING" });
+        let input = request("/v1beta/models/m:embedContent", other).expect("a request");
+        assert_eq!(input.input_type, None);
     }
 
     #[test]
