@@ -303,7 +303,8 @@ Chat Completions and Responses alike: the nearest effort its model has
 later, and Responses' `max` GPT-5.6's), no `stop`, and, where the model
 thinks, no `top_p`, penalty or temperature but 1: GPT-5 always does, and a
 later one unless its effort is `none`, which GPT-5.1 to 5.4 take an unnamed
-effort as.
+effort as. A GPT before 5.6 refuses a cache breakpoint, so its call is sent
+none.
 
 Gemini levels are read in either case and written in lower case. A client of
 another format sends a Gemini 3 or later the level its model has (only
