@@ -597,7 +597,7 @@ fn openai_request_options_survive_both_openai_formats() {
                 .encode_request(&input)
                 .expect("write Responses"),
         ] {
-            for (key, expected) in fields.as_object().unwrap() {
+            for (key, expected) in fields.as_object().expect("request options object") {
                 assert_eq!(sent.get(key), Some(expected), "{key}");
             }
         }
