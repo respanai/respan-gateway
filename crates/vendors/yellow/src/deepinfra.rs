@@ -1,11 +1,13 @@
 //! DeepInfra: Chat Completions, images, embeddings, speech and
-//! transcriptions, as OpenAI serves them, and videos in its dialect.
+//! transcriptions, as OpenAI serves them, videos in its dialect, and
+//! decisions.
 
 use respan_gateway_conversation_http::fields::media_url;
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_core::{Fault, Filter};
+use respan_gateway_decision_http::Decisions;
 use respan_gateway_http::bytes::Bytes;
-use respan_gateway_http::http::request::Parts as RequestHead;
+use respan_gateway_http::http::Request;
 use respan_gateway_http::http::response::Parts as ResponseHead;
 use respan_gateway_media::video;
 use respan_gateway_media_http::Natives;
@@ -23,6 +25,9 @@ use respan_gateway_vendor_kit::{
 /// Where its API is.
 const BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 
+/// Where its decisions are: not under `/openai`.
+const DECISIONS_BASE_URL: &str = "https://api.deepinfra.com/v1";
+
 /// DeepInfra.
 pub const VENDOR: Vendor = Vendor {
     id: "deepinfra",
@@ -34,6 +39,7 @@ pub const VENDOR: Vendor = Vendor {
         (&OpenAiSpeech, Some(BASE_URL)),
         (&OpenAiTranscriptions, Some(BASE_URL)),
         (&Dialected::new(OpenAiVideos, DeepInfra), Some(BASE_URL)),
+        (&Decisions, Some(DECISIONS_BASE_URL)),
     ],
     models: list_models,
     ..Vendor::DEFAULT
@@ -56,7 +62,7 @@ impl Dialect for DeepInfra {
         Some(Box::new(referenced))
     }
 
-    fn response(&self, _: &RequestHead, head: &mut ResponseHead) -> Option<Rewrite> {
+    fn response(&self, _: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
         crate::json_answer(head).then(|| Box::new(openai_job) as Rewrite)
     }
 }
@@ -173,7 +179,7 @@ mod tests {
 
     #[test]
     fn only_a_json_success_is_read_as_a_job() {
-        let sent = http::Request::new(()).into_parts().0;
+        let sent = http::Request::new(Bytes::new());
         let rewritten = |status, content_type| {
             let mut head = head(status, content_type);
             DeepInfra.response(&sent, &mut head).is_some()

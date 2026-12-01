@@ -1,16 +1,18 @@
-//! Google's Gemini API: Chat Completions and embeddings at its
-//! OpenAI-compatible base, and its own API beside it: `generateContent`,
-//! for chats and images, Gemini Live and Veo.
+//! Google's Gemini API: Chat Completions at its OpenAI-compatible base, and
+//! its own API beside it: `generateContent`, for chats and images, Gemini
+//! Live, Omni videos, speech, transcriptions, embeddings and decisions.
 
 use respan_gateway_conversation::{Content, Input, Output, Role};
 use respan_gateway_conversation_http::Schema;
 use respan_gateway_core::{Fault, Filter};
+use respan_gateway_decision_http::GeminiDecisions;
 use serde_json::Value;
 
 use respan_gateway_conversation_http::gemini::{GeminiGenerate, needs_signatures};
 use respan_gateway_conversation_http::openai::OpenAiChat;
-use respan_gateway_media_http::gemini::{GeminiImages, GeminiVeo};
-use respan_gateway_media_http::openai::OpenAiEmbeddings;
+use respan_gateway_media_http::gemini::{
+    GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
+};
 use respan_gateway_realtime_ws::GeminiLive;
 
 use respan_gateway_vendor_kit::{
@@ -18,7 +20,8 @@ use respan_gateway_vendor_kit::{
     built_wrong, http, json as body_json, models,
 };
 
-/// Its own API: `generateContent` and Veo.
+/// Its own API: `generateContent`, Omni videos, speech, transcriptions,
+/// embeddings and decisions.
 const API: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 /// Where Live is: its origin, as Live's path is whole.
@@ -40,8 +43,11 @@ pub const VENDOR: Vendor = Vendor {
         (&Dialected::new(OpenAiChat, Gemini), Some(OPENAI_API)),
         (&GeminiLive, Some(LIVE)),
         (&GeminiImages, Some(API)),
-        (&GeminiVeo, Some(API)),
-        (&OpenAiEmbeddings, Some(OPENAI_API)),
+        (&GeminiOmni, Some(API)),
+        (&GeminiDecisions, Some(API)),
+        (&GeminiEmbeddings, Some(API)),
+        (&GeminiSpeech, Some(API)),
+        (&GeminiTranscriptions, Some(API)),
     ],
     models: list_models,
     ..Vendor::DEFAULT
@@ -100,7 +106,7 @@ fn list_models(p: &VendorProvider) -> BoxFuture<'_, Models> {
         // Its own API's base and key, as either format of it takes them.
         let own = match p.client_of(GeminiGenerate::NAME)? {
             Some(own) => Some(own),
-            None => p.client_of(GeminiVeo::NAME)?,
+            None => p.client_of(GeminiOmni::NAME)?,
         };
         let Some(own) = own else {
             return models::openai(p).await;

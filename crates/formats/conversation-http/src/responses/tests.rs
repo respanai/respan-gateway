@@ -7,13 +7,15 @@ use respan_gateway_core::Native;
 use crate::anthropic::AnthropicMessages;
 use crate::fields::rest_of;
 use crate::openai::OpenAiChat;
-use respan_gateway_conversation::{Block, Message, ResponseFormat, Role, Tool, ToolChoice};
+use respan_gateway_conversation::{
+    Block, MediaSource, Message, ResponseFormat, Role, Tool, ToolChoice,
+};
 use respan_gateway_http::bytes::{Bytes, BytesMut};
 use respan_gateway_http::{Decoder, Sse};
 use respan_gateway_sse::event_json;
 
 fn decode_request(v: &Value) -> Input {
-    let mut chat = OpenAiResponses.decode_json(v);
+    let mut chat = OpenAiResponses.decode_json(v).expect("read");
     chat.model = v["model"].as_str().map(Into::into);
     chat
 }
@@ -162,18 +164,12 @@ fn a_request_reads_as_the_kind_and_writes_as_it_was() {
     assert_eq!(chat.tools[0].name, "f");
     assert_eq!(
         OpenAiResponses::fields(&chat.native),
-        json!({ "text": { "format": { "strict": true } }, "instructions": true })
-            .as_object()
-            .expect("fields"),
-        "everything is the kind's, but its schema's strict and that it had instructions"
+        json!({ "instructions": true }).as_object().expect("fields"),
+        "everything is the kind's, but that it had instructions"
     );
     assert_eq!(round_trip(&v), v);
     let sent = OpenAiChat.encode_request(&chat).expect("written");
-    assert!(
-        sent["response_format"]["json_schema"]
-            .get("strict")
-            .is_none()
-    );
+    assert_eq!(sent["response_format"]["json_schema"]["strict"], true);
 }
 
 #[test]
@@ -765,6 +761,11 @@ fn a_stream_is_written_as_the_documented_sequence() {
     assert_eq!(done["output"][2]["call_id"], "c1");
     assert_eq!(done["usage"]["input_tokens"], 5);
     assert_eq!(done["usage"]["input_tokens_details"]["cached_tokens"], 2);
+    // No cache write is still written, as the field is required.
+    assert_eq!(
+        done["usage"]["input_tokens_details"]["cache_write_tokens"],
+        0
+    );
     assert_eq!(
         done["usage"]["output_tokens_details"]["reasoning_tokens"],
         1
@@ -892,6 +893,13 @@ fn usage_that_cannot_be_written_is_refused() {
     assert_eq!(
         body["usage"]["input_tokens_details"]["cache_write_tokens"],
         3
+    );
+    // None is written as 0, in a body as in a stream, as the field is
+    // required.
+    let body = body_of(&[Output::Usage(Usage::new(5, 1))]).expect("a body");
+    assert_eq!(
+        body["usage"]["input_tokens_details"],
+        json!({ "cached_tokens": 0, "cache_write_tokens": 0 })
     );
 }
 
@@ -1039,29 +1047,32 @@ fn a_foreign_value_is_dropped_beside_what_it_can_write() {
 
 #[test]
 fn every_named_effort_is_the_kinds_and_written_as_it_came() {
-    for name in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+    for name in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
         let v = json!({ "model": "m", "input": [{ "role": "user", "content": "hi" }],
             "reasoning": { "effort": name } });
         let chat = decode_request(&v);
         assert!(chat.native.is_empty(), "{name}");
         assert_eq!(round_trip(&v), v, "{name}");
         let sent = OpenAiChat.encode_request(&chat).map(Value::from);
+        let nearest = if name == "max" { "xhigh" } else { name };
         assert_eq!(
             sent.ok().map(|v| v["reasoning_effort"].clone()),
-            Some(json!(name))
+            Some(json!(nearest))
         );
     }
 }
 
 #[test]
 fn a_chats_system_message_is_an_input_item_and_only_instructions_are_instructions() {
-    let chat = OpenAiChat.decode_json(&json!({
-        "messages": [
-            { "role": "system", "content": "Answer in JSON." },
-            { "role": "user", "content": "hi" },
-        ],
-        "response_format": { "type": "json_object" },
-    }));
+    let chat = OpenAiChat
+        .decode_json(&json!({
+            "messages": [
+                { "role": "system", "content": "Answer in JSON." },
+                { "role": "user", "content": "hi" },
+            ],
+            "response_format": { "type": "json_object" },
+        }))
+        .expect("read");
     let v = OpenAiResponses.encode_request(&chat).expect("a request");
     assert!(v.get("instructions").is_none(), "{v:?}");
     assert_eq!(
@@ -1100,10 +1111,12 @@ fn instructions_cross_to_another_format_as_its_system_prompt_and_no_more() {
 
 #[test]
 fn a_chats_service_tier_is_said_in_responses_and_its_verbosity_is_its_own() {
-    let chat = OpenAiChat.decode_json(&json!({
-        "model": "m", "messages": [{ "role": "user", "content": "hi" }],
-        "service_tier": "flex", "verbosity": "low",
-    }));
+    let chat = OpenAiChat
+        .decode_json(&json!({
+            "model": "m", "messages": [{ "role": "user", "content": "hi" }],
+            "service_tier": "flex", "verbosity": "low",
+        }))
+        .expect("read");
     let sent = OpenAiResponses.encode_request(&chat).expect("written");
     assert_eq!(sent["service_tier"], "flex");
     assert!(sent.get("text").is_none(), "{sent:?}");
@@ -1121,14 +1134,289 @@ fn a_chats_service_tier_is_said_in_responses_and_its_verbosity_is_its_own() {
 /// served, its counts within their totals, and the stream can still end.
 #[test]
 fn a_providers_parts_beyond_their_totals_stay_within_them() {
-    let usage = usage_of(&json!({
+    let read = usage_of(&json!({
         "input_tokens": 15, "output_tokens": 76,
         "input_tokens_details": { "cached_tokens": 20, "cache_write_tokens": 3 },
         "output_tokens_details": { "reasoning_tokens": 87 },
     }))
     .expect("read");
+    let usage = respan_gateway_conversation::Totals::default().increment(&read);
     assert_eq!(usage.reasoning_tokens, 76);
     assert_eq!(usage.cached_input_tokens, 15);
     assert_eq!(usage.cache_write_input_tokens, 0);
     assert!(crate::schema::check_usage(&usage, USAGE).is_ok());
+}
+
+#[test]
+fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
+    let read = |item: Value| {
+        let body = json!({"model": "m", "input": [item]});
+        OpenAiResponses.decode_request(Bytes::from(body.to_string()))
+    };
+    let image = |url: &str| json!({"type": "input_image", "image_url": url});
+    let message = |part: Value| json!({"role": "user", "content": [part]});
+    let output =
+        |part: Value| json!({"type": "function_call_output", "call_id": "c", "output": [part]});
+    let hello = Ok(b"hello".to_vec());
+    let cases = [
+        (
+            message(image("data:image/png;base64,aGVs\nbG8")),
+            hello.clone(),
+        ),
+        (output(image("data:image/png;base64,aGVsbG8=")), hello),
+        (
+            message(image("data:image/png;base64,not*base64!")),
+            Err("`image_url` is not valid base64"),
+        ),
+        (
+            output(image("data:image/png;base64,not*base64!")),
+            Err("`image_url` is not valid base64"),
+        ),
+        (
+            message(json!({"type": "input_file", "file_data": "aGVsbG8="})),
+            Err("`file_data` must be a `data:` URL"),
+        ),
+    ];
+    let bytes = |chat: &Input| match chat.messages[0].content.first() {
+        Some(Content::Image(m) | Content::Audio(m) | Content::Document(m)) => match &m.source {
+            MediaSource::Bytes(bytes) => bytes.to_vec(),
+            other => panic!("{other:?}"),
+        },
+        Some(Content::ToolResult { content, .. }) => match content.first() {
+            Some(Content::Image(m)) => match &m.source {
+                MediaSource::Bytes(bytes) => bytes.to_vec(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    for (part, read_as) in cases {
+        let said = part.to_string();
+        match (read(part), read_as) {
+            (Ok(chat), Ok(expected)) => assert_eq!(bytes(&chat), expected, "{said}"),
+            (Err(fault), Err(refusal)) => assert_eq!(fault.message(), refusal, "{said}"),
+            (read, _) => panic!("{said}: {read:?}"),
+        }
+    }
+}
+
+/// A reply in which the gateway ran two calls, the second failing, between
+/// two texts.
+fn ran_reply() -> Vec<Output> {
+    let ran = |block: u32, id: &str, arguments: &str, answer: &str, is_error| {
+        let call = Block::GatewayCall {
+            id: id.into(),
+            name: "gh__search".into(),
+        };
+        let result = Block::ToolResult {
+            id: id.into(),
+            is_error,
+        };
+        [
+            Output::block_start(block, call),
+            Output::arguments(block, arguments),
+            Output::block_end(block),
+            Output::block_start(block + 1, result),
+            Output::result(block + 1, answer),
+            Output::block_end(block + 1),
+        ]
+    };
+    let text = |block: u32, text: &str| {
+        [
+            Output::block_start(block, Block::Text),
+            Output::text(block, text),
+            Output::block_end(block),
+        ]
+    };
+    let mut events = vec![Output::start("resp_1", "m")];
+    events.extend(text(0, "Looking."));
+    events.extend(ran(1, "call_1", "{\"q\":\"rust\"}", "found rust", false));
+    events.extend(ran(3, "call_2", "{}", "no access", true));
+    events.extend(text(5, "Done."));
+    events.extend([
+        Output::usage(Usage::new(5, 2)),
+        Output::finished(Finish::Stop),
+    ]);
+    events
+}
+
+/// The `mcp_call` item of a call the gateway ran.
+fn ran_item(id: &str, arguments: &str, output: Value, error: Value, status: &str) -> Value {
+    json!({ "id": id, "type": "mcp_call", "status": status, "server_label": "respan-gateway",
+        "name": "gh__search", "arguments": arguments, "output": output, "error": error })
+}
+
+#[test]
+fn a_call_the_gateway_ran_is_an_mcp_call_item_with_its_result() {
+    let replies = ran_reply();
+    let found = ran_item(
+        "call_1",
+        "{\"q\":\"rust\"}",
+        json!("found rust"),
+        Value::Null,
+        "completed",
+    );
+    // A failure is the spec's error object, as a tool's execution error.
+    let error = json!({ "type": "mcp_tool_execution_error",
+        "content": [{ "type": "text", "text": "no access" }] });
+    let failed = ran_item("call_2", "{}", Value::Null, error, "failed");
+    let body = body_of(&replies).expect("a body");
+    let output = body["output"].as_array().cloned().unwrap_or_default();
+    assert_eq!(output.len(), 4);
+    assert_eq!((&output[1], &output[2]), (&found, &failed));
+    let events = stream_of(&replies).expect("a stream");
+    let message = [
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+    ];
+    let call = |ended| {
+        [
+            "response.output_item.added",
+            "response.mcp_call_arguments.delta",
+            "response.mcp_call_arguments.done",
+            "response.mcp_call.in_progress",
+            ended,
+            "response.output_item.done",
+        ]
+    };
+    let mut expected = vec!["response.created", "response.in_progress"];
+    expected.extend(message);
+    expected.extend(call("response.mcp_call.completed"));
+    expected.extend(call("response.mcp_call.failed"));
+    expected.extend(message);
+    expected.push("response.completed");
+    assert_eq!(types(&events), expected);
+    // The call opens running, says its arguments, and ends with its result.
+    let running = ran_item("call_1", "", Value::Null, Value::Null, "in_progress");
+    assert_eq!(events[8]["item"], running);
+    assert_eq!(
+        (
+            &events[9]["item_id"],
+            &events[9]["output_index"],
+            &events[9]["delta"]
+        ),
+        (&json!("call_1"), &json!(1), &json!("{\"q\":\"rust\"}"))
+    );
+    assert_eq!(events[10]["arguments"], "{\"q\":\"rust\"}");
+    assert_eq!(events[12]["item_id"], "call_1");
+    assert_eq!(events[13]["item"], found);
+    assert_eq!(events[19]["item"], failed);
+    assert_eq!(events[26]["response"]["output"], json!(output));
+}
+
+#[test]
+fn a_history_with_the_gateways_calls_reads_as_its_tool_turns() {
+    let output = body_of(&ran_reply()).expect("a body")["output"].clone();
+    let mut input = vec![json!({ "role": "user", "content": "find rust" })];
+    input.extend(output.as_array().cloned().unwrap_or_default());
+    input.push(json!({ "role": "user", "content": "thanks" }));
+    let v = json!({ "model": "m", "input": input });
+    let chat = decode_request(&v);
+    let roles: Vec<Role> = chat.messages.iter().map(|m| m.role.clone()).collect();
+    use Role::{Assistant, User};
+    assert_eq!(
+        roles,
+        [User, Assistant, User, Assistant, User, Assistant, User]
+    );
+    let steps: Vec<&Content> = (chat.messages.iter().flat_map(|m| &m.content))
+        .filter(|c| matches!(c, Content::ToolCall { .. } | Content::ToolResult { .. }))
+        .collect();
+    let answer = |id: &str, text: &str, is_error| {
+        Content::tool_result(id, vec![Content::from(text)], is_error)
+    };
+    assert_eq!(
+        steps,
+        [
+            &Content::tool_call("call_1", "gh__search", "{\"q\":\"rust\"}"),
+            &answer("call_1", "found rust", false),
+            &Content::tool_call("call_2", "gh__search", "{}"),
+            &answer("call_2", "no access", true),
+        ]
+    );
+    // The model is sent them as its own tool turns: in Responses, its
+    // function calls and their outputs.
+    let sent = round_trip(&v);
+    let kinds: Vec<&str> = (sent["input"].as_array().into_iter().flatten())
+        .map(|item| item["type"].as_str().unwrap_or("message"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "message",
+            "message",
+            "function_call",
+            "function_call_output",
+            "function_call",
+            "function_call_output",
+            "message",
+            "message",
+        ]
+    );
+    assert_eq!(sent["input"][5]["output"], "Error: no access");
+    let anthropic = AnthropicMessages.encode_request(&chat).expect("written");
+    assert_eq!(
+        anthropic["messages"][2]["content"],
+        json!([{ "type": "tool_result", "tool_use_id": "call_1", "content": "found rust" }])
+    );
+}
+
+#[test]
+fn a_failed_calls_error_reads_back_in_each_form_the_spec_has() {
+    let call = |error: Value| {
+        let item = json!({ "id": "call_1", "type": "mcp_call", "server_label": "respan-gateway",
+            "name": "gh__search", "arguments": "{}", "output": null, "error": error });
+        let chat = decode_request(&json!({ "model": "m", "input": [item] }));
+        chat.messages[1].content.clone()
+    };
+    let failed = |text: &str| {
+        vec![Content::tool_result(
+            "call_1",
+            vec![Content::from(text)],
+            true,
+        )]
+    };
+    let execution = json!({ "type": "mcp_tool_execution_error",
+        "content": [{ "type": "text", "text": "no " }, { "type": "text", "text": "access" }] });
+    assert_eq!(call(execution), failed("no \naccess"));
+    let execution = json!({ "type": "mcp_tool_execution_error", "content": "no access" });
+    assert_eq!(call(execution), failed("no access"));
+    for kind in ["mcp_protocol_error", "http_error"] {
+        let error = json!({ "type": kind, "code": 500, "message": "down" });
+        assert_eq!(call(error), failed("down"));
+    }
+    assert_eq!(call(json!("no access")), failed("no access"));
+}
+
+#[test]
+fn another_servers_mcp_call_stays_an_item() {
+    let item = json!({ "id": "mcp_1", "type": "mcp_call", "status": "completed",
+        "server_label": "deepwiki", "name": "ask", "arguments": "{}", "output": "42", "error": null });
+    let v = json!({ "model": "m", "input": [{ "role": "user", "content": "hi" }, item] });
+    assert_eq!(round_trip(&v), v);
+    let sent = AnthropicMessages
+        .encode_request(&decode_request(&v))
+        .expect("written");
+    assert_eq!(
+        sent["messages"],
+        json!([{ "role": "user", "content": "hi" }])
+    );
+}
+
+#[test]
+fn a_conversation_reads_a_call_the_gateway_ran_back_by_its_id() {
+    let output = body_of(&ran_reply()).expect("a body")["output"].clone();
+    let items = output.as_array().cloned().unwrap_or_default();
+    let messages = conversations::messages(&items).expect("read");
+    let ids: Vec<&str> = (messages.iter().flat_map(|m| &m.content))
+        .filter_map(|c| match c {
+            Content::ToolCall { id, .. } | Content::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["call_1", "call_1", "call_2", "call_2"]);
 }

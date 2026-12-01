@@ -6,7 +6,9 @@
 
 use crate::Schema;
 use crate::gemini::GeminiGenerate;
+use crate::schema::only;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use respan_gateway_conversation::Detail;
 use respan_gateway_conversation::{
     Content, Effort, Input, Media, MediaSource, Message, ProviderTool, Reasoning, ResponseFormat,
     Role, Tool, ToolChoice,
@@ -17,8 +19,8 @@ use serde_json::{Map, Value, json};
 
 use super::{ROLES, SIGNATURE, SYNTHETIC};
 use crate::schema::{
-    Own, arguments_object, edit_native, effort_name, merge_fields, merge_missing, parse_effort,
-    remainder, sealed, set, untranslatable, write_search,
+    Own, arguments_object, base64_field, edit_native, effort_name, merge_fields, merge_missing,
+    no_such_tool, parse_effort, remainder, required_str, sealed, set, untranslatable,
 };
 
 /// The id a call of Gemini's without one is given: its position, so that its
@@ -55,7 +57,7 @@ impl Calls {
 }
 
 /// A request body's `contents` and `systemInstruction` as messages.
-pub(super) fn read_messages(v: &Value, chat: &mut Input) {
+pub(super) fn read_messages(v: &Value, chat: &mut Input) -> Result<(), Fault> {
     if let Some(system) = v.get("systemInstruction").filter(|s| !s.is_null()) {
         let mut message = Message::new(Role::System, "");
         message.content = Vec::new();
@@ -63,7 +65,7 @@ pub(super) fn read_messages(v: &Value, chat: &mut Input) {
         match system {
             Value::String(text) => message.content.push(Content::from(text.as_str())),
             system => {
-                message.content = read_parts(&system["parts"], 0, &mut calls);
+                message.content = read_parts(&system["parts"], 0, &mut calls)?;
                 let rest = remainder(system, &["parts", "role"]);
                 message.native = GeminiGenerate::native(rest);
             }
@@ -77,17 +79,18 @@ pub(super) fn read_messages(v: &Value, chat: &mut Input) {
             .value(name)
             .unwrap_or_else(|| Role::Native(GeminiGenerate::native(name)));
         let mut message = Message::new(role, "");
-        message.content = read_parts(&m["parts"], at, &mut calls);
+        message.content = read_parts(&m["parts"], at, &mut calls)?;
         message.native = GeminiGenerate::native(remainder(m, &["role", "parts"]));
         chat.messages.push(message);
     }
+    Ok(())
 }
 
-fn read_parts(parts: &Value, message: usize, calls: &mut Calls) -> Vec<Content> {
+fn read_parts(parts: &Value, message: usize, calls: &mut Calls) -> Result<Vec<Content>, Fault> {
     let parts = parts.as_array().into_iter().flatten();
     let mut out = Vec::new();
     for (at, p) in parts.enumerate() {
-        let part = read_part(p, message, at, calls);
+        let part = read_part(p, message, at, calls)?;
         let signed = !matches!(part, Content::Native(_));
         out.push(part);
         // A part's signature is a signature after it.
@@ -95,12 +98,12 @@ fn read_parts(parts: &Value, message: usize, calls: &mut Calls) -> Vec<Content> 
             out.push(Content::Signature(s.into()));
         }
     }
-    out
+    Ok(out)
 }
 
 /// A part as the kind's, or, if the kind has no form for all of it, as
 /// this format's own.
-fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Content {
+fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<Content, Fault> {
     let own = || Content::Native(GeminiGenerate::native(p.clone()));
     let payloads = [
         "text",
@@ -114,17 +117,17 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Content
         .copied()
         .filter(|k| p.get(*k).is_some())
         .collect();
-    let [which] = which[..] else { return own() };
+    let [which] = which[..] else { return Ok(own()) };
     let part_fields = |known: &[&str]| GeminiGenerate::native(remainder(p, known));
-    match which {
+    Ok(match which {
         "text" => {
             let Some(text) = p["text"].as_str() else {
-                return own();
+                return Ok(own());
             };
             let thought = match &p["thought"] {
                 Value::Null | Value::Bool(false) => false,
                 Value::Bool(true) => true,
-                _ => return own(),
+                _ => return Ok(own()),
             };
             let native = part_fields(&["text", "thought", SIGNATURE]);
             match thought {
@@ -141,18 +144,18 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Content
                 }
             }
         }
-        "inlineData" | "fileData" => read_media(p, which).unwrap_or_else(own),
+        "inlineData" | "fileData" => read_media(p, which)?.unwrap_or_else(own),
         "functionCall" => {
             let call = &p["functionCall"];
             let clean = call["args"].is_object() || call["args"].is_null();
             let (Some(name), true) = (call["name"].as_str(), clean) else {
-                return own();
+                return Ok(own());
             };
             if !call.as_object().is_some_and(|o| {
                 o.keys()
                     .all(|k| matches!(k.as_str(), "name" | "args" | "id"))
             }) {
-                return own();
+                return Ok(own());
             }
             let id = match call["id"].as_str() {
                 Some(id) => id.to_owned(),
@@ -177,7 +180,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Content
             });
             let name = response["name"].as_str();
             let (Some(name), true, true) = (name, clean, response["response"].is_object()) else {
-                return own();
+                return Ok(own());
             };
             let id = calls.id_of(response["id"].as_str(), name);
             let said = Content::from(response["response"].to_string());
@@ -187,22 +190,30 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Content
             }
             part
         }
-    }
+    })
 }
 
-/// An `inlineData` or `fileData` part, if the kind can say it.
-fn read_media(p: &Value, which: &str) -> Option<Content> {
+/// An `inlineData` or `fileData` part, if the kind can say it; one whose
+/// `data` is missing or does not decode is refused.
+fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
     let data = &p[which];
-    let mime = data["mimeType"].as_str()?;
-    let (source, known): (MediaSource, &[&str]) = match which {
-        "inlineData" => (
-            MediaSource::Bytes(STANDARD.decode(data["data"].as_str()?).ok()?.into()),
-            &["mimeType", "data"],
-        ),
-        _ => (
-            MediaSource::Url(data["fileUri"].as_str()?.into()),
-            &["mimeType", "fileUri"],
-        ),
+    let (mime, source, known): (&str, MediaSource, &[&str]) = match which {
+        "inlineData" => {
+            let mime = required_str(&data["mimeType"], "`inlineData.mimeType`")?;
+            let bytes = base64_field(&data["data"], "`inlineData.data`")?;
+            (
+                mime,
+                MediaSource::Bytes(bytes.into()),
+                &["mimeType", "data"],
+            )
+        }
+        _ => {
+            let uri = required_str(&data["fileUri"], "`fileData.fileUri`")?;
+            let Some(mime) = data["mimeType"].as_str() else {
+                return Ok(None);
+            };
+            (mime, MediaSource::Url(uri.into()), &["mimeType", "fileUri"])
+        }
     };
     let mut fields = remainder(p, &[which]);
     let nested = remainder(data, known);
@@ -210,13 +221,26 @@ fn read_media(p: &Value, which: &str) -> Option<Content> {
         fields.insert(which.into(), nested.into());
     }
     let mut media = Media::new(mime, source);
-    media.native = GeminiGenerate::native(fields);
-    match mime.split('/').next()? {
-        "image" => Some(Content::Image(media)),
-        "audio" => Some(Content::Audio(media)),
-        "video" => None,
-        _ => Some(Content::Document(media)),
+    media.detail = fields
+        .get("mediaResolution")
+        .filter(|r| only(r, &["level"]))
+        .and_then(|r| match r["level"].as_str()? {
+            "MEDIA_RESOLUTION_LOW" => Some(Detail::Low),
+            "MEDIA_RESOLUTION_MEDIUM" => Some(Detail::Medium),
+            "MEDIA_RESOLUTION_HIGH" => Some(Detail::High),
+            "MEDIA_RESOLUTION_ULTRA_HIGH" => Some(Detail::Max),
+            _ => None,
+        });
+    if media.detail.is_some() {
+        fields.shift_remove("mediaResolution");
     }
+    media.native = GeminiGenerate::native(fields);
+    Ok(match mime.split('/').next() {
+        Some("image") => Some(Content::Image(media)),
+        Some("audio") => Some(Content::Audio(media)),
+        Some("video") => None,
+        _ => Some(Content::Document(media)),
+    })
 }
 
 /// The messages `chat` has after its leading system ones, and the
@@ -436,6 +460,16 @@ fn write_media(media: &Media, in_result: bool) -> Value {
     if let (Some(name), Some(Value::Object(data)), true) = (&media.name, data, in_result) {
         data.insert("displayName".into(), name.as_str().into());
     }
+    let level = media.detail.and_then(|d| match d {
+        Detail::Low => Some("MEDIA_RESOLUTION_LOW"),
+        Detail::Medium => Some("MEDIA_RESOLUTION_MEDIUM"),
+        Detail::High => Some("MEDIA_RESOLUTION_HIGH"),
+        Detail::Max => Some("MEDIA_RESOLUTION_ULTRA_HIGH"),
+        _ => None,
+    });
+    if let (Some(level), Some(part)) = (level, part.as_object_mut()) {
+        part.insert("mediaResolution".into(), json!({ "level": level }));
+    }
     merge_fields(&mut part, &GeminiGenerate::fields(&media.native).clone());
     part
 }
@@ -474,51 +508,72 @@ pub(super) fn json_schema(schema: &Value) -> Value {
     }
 }
 
-/// The function declarations of `tools` and an empty `googleSearch`, if all
-/// of it is that; else the whole `tools` stays native.
-fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>)> {
-    let mut out = Vec::new();
-    let mut provided = Vec::new();
+/// The function declarations of `tools` and the tools Google runs that it
+/// names without options (`googleSearch`, `codeExecution`, `urlContext`),
+/// and whether that is all of it.
+fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
+    let mut out = (Vec::new(), Vec::new(), true);
     for tool in tools.as_array()? {
         if *tool == json!({ "googleSearch": {} }) {
-            provided.push(ProviderTool::WebSearch {
+            out.1.push(ProviderTool::WebSearch {
+                allowed_domains: Vec::new(),
+                blocked_domains: Vec::new(),
+                user_location: None,
                 native: Native::default(),
             });
+            continue;
+        }
+        if *tool == json!({ "codeExecution": {} }) {
+            let native = Native::default();
+            out.1.push(ProviderTool::CodeExecution { native });
+            continue;
+        }
+        if *tool == json!({ "urlContext": {} }) {
+            let native = Native::default();
+            out.1.push(ProviderTool::UrlFetch { native });
             continue;
         }
         let clean = tool
             .as_object()
             .is_some_and(|o| o.keys().all(|k| k == "functionDeclarations"));
         if !clean {
-            return None;
+            out.2 = false;
+            continue;
         }
         for d in tool["functionDeclarations"]
             .as_array()
             .into_iter()
             .flatten()
         {
-            let function = d.as_object()?;
-            let known = ["name", "description", "parameters", "parametersJsonSchema"];
-            let rest = remainder(d, &known);
-            let schema = match (
-                function.get("parameters"),
-                function.get("parametersJsonSchema"),
-            ) {
-                (Some(_), Some(_)) => return None,
-                (Some(p), None) => json_schema(p),
-                (None, Some(p)) => p.clone(),
-                (None, None) => Value::Null,
-            };
-            let mut tool = Tool::new(d["name"].as_str()?, schema);
-            tool.description = match &d["description"] {
-                Value::Null => None,
-                text => Some(text.as_str()?.to_owned()),
-            };
-            tool.native = GeminiGenerate::native(rest);
-            out.push(tool);
+            match declaration(d) {
+                Some(tool) => out.0.push(tool),
+                None => out.2 = false,
+            }
         }
     }
-    Some((out, provided))
+    Some(out)
+}
+
+/// A function declaration as the kind's tool, if the kind can say it.
+fn declaration(d: &Value) -> Option<Tool> {
+    let function = d.as_object()?;
+    let known = ["name", "description", "parameters", "parametersJsonSchema"];
+    let schema = match (
+        function.get("parameters"),
+        function.get("parametersJsonSchema"),
+    ) {
+        (Some(_), Some(_)) => return None,
+        (Some(p), None) => json_schema(p),
+        (None, Some(p)) => p.clone(),
+        (None, None) => Value::Null,
+    };
+    let mut tool = Tool::new(d["name"].as_str()?, schema);
+    tool.description = match &d["description"] {
+        Value::Null => None,
+        text => Some(text.as_str()?.to_owned()),
+    };
+    tool.native = GeminiGenerate::native(remainder(d, &known));
+    Some(tool)
 }
 
 /// The tool choice `toolConfig` says, if the kind has it all.
@@ -542,17 +597,23 @@ fn choice_of(config: &Value) -> Option<ToolChoice> {
         ("NONE", []) => Some(ToolChoice::None),
         ("ANY", []) => Some(ToolChoice::Required),
         ("ANY", [name]) => Some(ToolChoice::Tool((*name).into())),
+        ("ANY", names) => Some(ToolChoice::Allowed {
+            names: names.iter().map(|n| (*n).into()).collect(),
+            required: true,
+        }),
         _ => None,
     }
 }
 
-/// The request's tools and their choice, if the kind can say them: then they
-/// leave the request's `native`.
+/// The request's tools and their choice, those the kind can say; a `tools`
+/// the kind cannot say all of also stays whole in the request's `native`,
+/// which only this format writes.
 pub(super) fn read_tools(v: &Value, chat: &mut Input) {
-    if let Some((tools, provided)) = declarations(&v["tools"]) {
-        chat.tools = tools;
-        chat.provider_tools = provided;
-    } else if says(&v["tools"]) {
+    let mut all = false;
+    if let Some((tools, provided, every)) = declarations(&v["tools"]) {
+        (chat.tools, chat.provider_tools, all) = (tools, provided, every);
+    }
+    if !all && says(&v["tools"]) {
         let tools = v["tools"].clone();
         edit_native::<GeminiGenerate, _>(&mut chat.native, |f| f.insert("tools".into(), tools));
     }
@@ -604,12 +665,32 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         tools.push(json!({ "functionDeclarations": declarations }));
     }
     for provided in &chat.provider_tools {
-        write_search::<GeminiGenerate>(provided)?;
-        tools.push(json!({ "googleSearch": {} }));
+        let name = match provided {
+            ProviderTool::WebSearch { .. } => "googleSearch",
+            ProviderTool::CodeExecution { .. } => "codeExecution",
+            ProviderTool::UrlFetch { .. } => "urlContext",
+            _ => return Err(no_such_tool()),
+        };
+        tools.push(json!({ name: {} }));
     }
-    let tools = (!tools.is_empty())
-        .then(|| tools.into())
-        .or_else(|| native("tools"));
+    // A request of this format keeps its whole list, the kind's part of it
+    // too, then any function the list does not name, such as a plugin's.
+    let tools = match native("tools") {
+        Some(Value::Array(mut own)) => {
+            let listed = |name: &Value| {
+                let declared = |t: &Value| t["functionDeclarations"].as_array().cloned();
+                (own.iter().filter_map(declared).flatten()).any(|d| d["name"] == *name)
+            };
+            let added: Vec<Value> = (declarations.into_iter())
+                .filter(|d| !listed(&d["name"]))
+                .collect();
+            if !added.is_empty() {
+                own.push(json!({ "functionDeclarations": added }));
+            }
+            Some(own.into())
+        }
+        own => own.or_else(|| (!tools.is_empty()).then(|| tools.into())),
+    };
     set(v, "tools", tools);
     // WARN: Gemini cannot turn off parallel tool calls; the ask is dropped.
     let mode = match &chat.options.tool_choice {
@@ -620,6 +701,12 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         Some(ToolChoice::Tool(name)) => {
             Some(json!({ "mode": "ANY", "allowedFunctionNames": [name] }))
         }
+        Some(ToolChoice::Allowed {
+            names,
+            required: true,
+        }) => Some(json!({ "mode": "ANY", "allowedFunctionNames": names })),
+        // WARN: Gemini narrows the tools only when a call is required.
+        Some(ToolChoice::Allowed { .. }) => Some(json!({ "mode": "AUTO" })),
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
     let mut config = native("toolConfig").unwrap_or_else(|| json!({}));
@@ -657,6 +744,7 @@ fn read_format(config: &mut Map<String, Value>) -> Option<ResponseFormat> {
                     "responseSchema" => json_schema(schema),
                     _ => schema.clone(),
                 },
+                strict: None,
             }
         }
         _ => return None,
@@ -678,6 +766,8 @@ pub(super) fn read_config(v: &Value, chat: &mut Input) {
     chat.options.max_output_tokens = take("maxOutputTokens").and_then(|v| v.as_u64());
     chat.options.temperature = take("temperature").and_then(|v| v.as_f64());
     chat.options.top_p = take("topP").and_then(|v| v.as_f64());
+    chat.options.top_k = take("topK").and_then(|v| v.as_u64());
+    chat.options.seed = take("seed").and_then(|v| v.as_i64());
     if let Some(Value::Array(stops)) = take("stopSequences") {
         chat.options.stop = stops
             .iter()
@@ -714,6 +804,11 @@ pub(super) fn write_config(chat: &Input, v: &mut Map<String, Value>) -> Result<(
     set_field("maxOutputTokens", o.max_output_tokens.map(Into::into));
     set_field("temperature", o.temperature.map(Into::into));
     set_field("topP", o.top_p.map(Into::into));
+    set_field("topK", o.top_k.map(Into::into));
+    // WARN: Gemini's seed is 32 bits; a wider one is dropped. Its models
+    // refuse a penalty, so another format's is dropped too.
+    let seed = o.seed.filter(|seed| i32::try_from(*seed).is_ok());
+    set_field("seed", seed.map(Into::into));
     set_field("stopSequences", crate::schema::stop_json(&o.stop));
     match &o.response_format {
         None | Some(ResponseFormat::Text) => {}
@@ -803,8 +898,9 @@ fn gemini_version(model: &str) -> Option<u32> {
 /// A call whose `thinkingConfig` is an effort the kind wrote, its level or
 /// a budget of 0 for none, as a client of another format names it: on
 /// Gemini 3 and later, the level the model has for it (the flash line has
-/// `minimal` and `medium`, Gemini 3.1 Pro `medium`; others round to `low` or
-/// `high`, and none is the least level without thoughts); on Gemini 2.5 a
+/// `minimal` and `medium`, Gemini 3.1 Pro `medium`, Gemini 4 Neon `xhigh`;
+/// others round to `low` or `high`, and none is the least level without
+/// thoughts); on Gemini 2.5 a
 /// thinking budget for it (none is 0); before 2.5, which does not think,
 /// none. Thoughts are included but for none.
 pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
@@ -839,6 +935,7 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
             "minimal" | "none" => floor,
             "low" => "low",
             "medium" if medium => "medium",
+            "xhigh" if model.contains("gemini-4-neon") => "xhigh",
             _ => "high",
         };
         thinking.shift_remove("thinkingBudget");
@@ -866,17 +963,43 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     }
 }
 
+/// The call `v` to `model` of a client of another format, as Gemini takes
+/// it: at most five stop sequences, and, on Gemini 3 and later, the tools
+/// Google runs allowed beside function declarations.
+pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
+    let stops = v
+        .get_mut("generationConfig")
+        .and_then(|c| c.get_mut("stopSequences"));
+    if let Some(stops) = stops.and_then(Value::as_array_mut) {
+        // WARN: Gemini takes five stop sequences; the rest are dropped.
+        stops.truncate(5);
+    }
+    let tools = v.get("tools").and_then(Value::as_array);
+    let tools = tools.map(Vec::as_slice).unwrap_or_default();
+    let functions = |t: &&Value| t.get("functionDeclarations").is_some();
+    let both = tools.iter().any(|t| functions(&t)) && !tools.iter().all(|t| functions(&t));
+    if both && gemini_version(&model.to_ascii_lowercase()).is_some_and(|v| v >= 3) {
+        let config = v.entry("toolConfig").or_insert_with(|| json!({}));
+        if let Some(config) = config.as_object_mut() {
+            config
+                .entry("includeServerSideToolInvocations")
+                .or_insert(true.into());
+        }
+    }
+}
+
 /// Gemini's `thinkingLevel` of a named `effort`, which has none for `Off`
-/// (a budget of 0) or above `high`.
+/// (a budget of 0) and whose highest is `xhigh`.
 fn level_name(effort: Effort) -> Option<&'static str> {
     match effort {
-        Effort::Minimal | Effort::Low | Effort::Medium | Effort::High => effort_name(effort).ok(),
-        _ => None,
+        Effort::Off => None,
+        Effort::Max => Some("xhigh"),
+        effort => effort_name(effort).ok(),
     }
 }
 
 /// `thinkingConfig` of `config` with the kind's reasoning over its own: an
-/// effort above Gemini's levels is its highest, `high`.
+/// effort above Gemini's levels is its highest, `xhigh`.
 fn write_thinking(r: &Reasoning, config: &mut Value) {
     let Some(config) = config.as_object_mut() else {
         return;

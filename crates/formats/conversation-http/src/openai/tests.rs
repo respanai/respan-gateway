@@ -319,7 +319,7 @@ fn openai_chat_reads_reasoning_content_and_relays_a_vendors_field() {
     let body = json!({ "model": "m", "messages": [
         { "role": "assistant", "content": "ok", "reasoning_content": "hm" },
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(chat.messages[0].content, [Content::from("ok")]);
     assert_eq!(
         OpenAiChat::fields(&chat.messages[0].native).get("reasoning_content"),
@@ -365,6 +365,116 @@ fn reasoning_content_opens_a_reasoning_block_before_the_text() {
     let alias = body.to_string().replace("reasoning_content", "reasoning");
     let alias = serde_json::from_str(&alias).expect("a body");
     assert_eq!(decode_body(&alias)[1..], out[1..]);
+}
+
+#[test]
+fn content_parts_are_read_as_reasoning_then_text() {
+    // As Mistral's reasoning models answer: `content` an array of parts.
+    let chunks = [
+        "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+        "data: {\"id\":\"x\",\"p\":\"ab\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"hm\"}],\"closed\":true}]}}]}\n\n",
+        "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[]},{\"type\":\"text\",\"text\":\"READY\"}]}}]}\n\n",
+        "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ];
+    let (out, end) = decode_all(&chunks);
+    assert!(end.is_ok());
+    let events: Vec<_> = out
+        .iter()
+        .filter(|r| !matches!(r, Output::Start(_) | Output::Native(_)))
+        .cloned()
+        .collect();
+    assert_eq!(
+        events,
+        [
+            Output::block_start(0, Block::Reasoning),
+            Output::reasoning(0, "hm"),
+            Output::block_end(0),
+            Output::block_start(1, Block::Text),
+            Output::text(1, "READY"),
+            Output::block_end(1),
+            Output::finished(Finish::Stop),
+        ]
+    );
+    // A client of the format gets strings, never the parts.
+    let stream = stream_of(&out, false).expect("a stream");
+    assert!(!stream.contains("\"thinking\""), "{stream}");
+    let deltas: Vec<_> = chunks_of(&stream)
+        .iter()
+        .map(|c| c["choices"][0]["delta"].clone())
+        .collect();
+    assert!(
+        deltas.iter().any(|d| d["reasoning_content"] == "hm"),
+        "{stream}"
+    );
+    assert!(deltas.iter().any(|d| d["content"] == "READY"), "{stream}");
+    // A whole body's message is read the same way, and written as strings.
+    let body = json!({ "id": "x", "choices": [{ "index": 0, "finish_reason": "stop",
+        "message": { "role": "assistant", "content": [
+            { "type": "thinking", "thinking": "hm" },
+            { "type": "text", "text": "READY" },
+        ] } }] });
+    let whole = decode_body(&body);
+    assert_eq!(whole[1..], events);
+    let written = body_of(&whole).expect("a body");
+    assert_eq!(written["choices"][0]["message"]["content"], "READY");
+    assert_eq!(written["choices"][0]["message"]["reasoning_content"], "hm");
+}
+
+#[test]
+fn text_parts_alone_or_none_are_read_as_text() {
+    let body = |content: Value| {
+        json!({ "id": "x", "choices": [{ "index": 0, "finish_reason": "stop",
+            "message": { "role": "assistant", "content": content } }] })
+    };
+    let text = decode_body(&body(json!([
+        { "type": "text", "text": "RE" },
+        { "type": "text", "text": "ADY" },
+    ])));
+    let mut expected = vec![Output::block_start(0, Block::Text)];
+    expected.extend([Output::text(0, "RE"), Output::text(0, "ADY")]);
+    expected.extend([Output::block_end(0), Output::finished(Finish::Stop)]);
+    assert_eq!(text[1..], expected);
+    // No parts say nothing, and are not relayed as the vendor's own.
+    let empty = decode_body(&body(json!([])));
+    assert_eq!(empty[1..], [Output::finished(Finish::Stop)]);
+}
+
+#[test]
+fn content_with_a_parts_own_field_stays_as_it_came() {
+    // A signature, or any field the kind has no place for, is not dropped.
+    for parts in [
+        json!([{ "type": "thinking", "thinking": "hm", "signature": "sig" }]),
+        json!([{ "type": "text", "text": "ok", "annotations": [] }]),
+        json!([{ "type": "thinking", "thinking": [{ "type": "text", "text": "hm", "x": 1 }] }]),
+    ] {
+        let body = json!({ "id": "x", "choices": [{ "index": 0, "finish_reason": "stop",
+            "message": { "role": "assistant", "content": parts.clone() } }] });
+        let out = decode_body(&body);
+        assert!(
+            !out.iter().any(|r| matches!(r, Output::Delta { .. })),
+            "{out:?}"
+        );
+        let written = body_of(&out).expect("a body");
+        assert_eq!(written["choices"][0]["message"]["content"], parts);
+    }
+}
+
+#[test]
+fn content_with_a_part_the_kind_cannot_read_stays_as_it_came() {
+    let parts = json!([
+        { "type": "text", "text": "see" },
+        { "type": "image_url", "image_url": { "url": "https://x/y.png" } },
+    ]);
+    let body = json!({ "id": "x", "choices": [{ "index": 0, "finish_reason": "stop",
+        "message": { "role": "assistant", "content": parts.clone() } }] });
+    let out = decode_body(&body);
+    assert!(
+        !out.iter().any(|r| matches!(r, Output::Delta { .. })),
+        "{out:?}"
+    );
+    let written = body_of(&out).expect("a body");
+    assert_eq!(written["choices"][0]["message"]["content"], parts);
 }
 
 #[test]
@@ -578,7 +688,7 @@ fn a_whole_response_decodes_into_events() {
         Some(Output::Native(_))
     ));
     let parts = json!({ "choices": [{ "index": 0,
-        "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] } }] });
+        "message": { "role": "assistant", "content": [{ "type": "image_url", "image_url": { "url": "u" } }] } }] });
     assert!(matches!(
         decode_body(&parts).first(),
         Some(Output::Native(_))
@@ -929,7 +1039,7 @@ fn an_edited_tool_call_and_result_are_written_into_the_request() {
         { "role": "assistant", "content": null, "tool_calls": [call] },
         { "role": "tool", "tool_call_id": "c1", "content": "bob@x.io is Bob" },
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(
         chat.messages[1].content,
         [Content::tool_call(
@@ -1024,11 +1134,11 @@ fn tool_results_and_calls_are_written_as_openai_messages() {
 fn what_a_conversation_cannot_hold_is_kept_or_dropped() {
     let body = json!({ "model": "m", "messages": [
         { "role": "user", "name": "alice", "content": "hi" },
-    ], "tools": [{ "type": "function", "function": { "name": "f" } }], "seed": 7 });
-    let chat = OpenAiChat.decode_json(&body);
+    ], "tools": [{ "type": "function", "function": { "name": "f" } }], "logit_bias": { "50256": -100 } });
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(
-        OpenAiChat::fields(&chat.native).get("seed"),
-        Some(&json!(7))
+        OpenAiChat::fields(&chat.native).get("logit_bias"),
+        Some(&json!({ "50256": -100 }))
     );
     // A function tool is the kind's.
     assert_eq!(chat.tools, [Tool::new("f", Value::Null)]);
@@ -1037,9 +1147,9 @@ fn what_a_conversation_cannot_hold_is_kept_or_dropped() {
         OpenAiChat::fields(&chat.messages[0].native).get("name"),
         Some(&json!("alice"))
     );
-    // Another format drops its `seed`; OpenAI keeps it.
+    // Another format drops its `logit_bias`; OpenAI keeps it.
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
-    assert!(sent.expect("written").get("seed").is_none());
+    assert!(sent.expect("written").get("logit_bias").is_none());
     assert_eq!(written(body.clone(), |_| {}).ok(), Some(body));
 }
 
@@ -1047,7 +1157,7 @@ fn what_a_conversation_cannot_hold_is_kept_or_dropped() {
 fn token_probabilities_are_dropped_by_another_format_and_kept_by_this_one() {
     let body = json!({ "model": "m", "messages": [{ "role": "user", "content": "hi" }],
         "logprobs": true, "top_logprobs": 3 });
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     // To Anthropic it is sent without them, not refused.
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
     let sent = sent.unwrap_or_default();
@@ -1058,14 +1168,15 @@ fn token_probabilities_are_dropped_by_another_format_and_kept_by_this_one() {
 }
 
 #[test]
-fn several_choices_are_refused_as_a_bad_request() {
+fn several_choices_are_sent_to_openai_chat() {
     let body = json!({ "model": "m", "messages": [], "n": 2 });
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(OpenAiChat::fields(&chat.native).get("n"), Some(&json!(2)));
-    let refused = OpenAiChat.encode_request(&chat).err();
-    assert!(refused.is_some_and(|f| f.is(respan_gateway_core::FaultKind::Client)));
+    assert_eq!(written(body, |_| {}).expect("written")["n"], 2);
     // One choice is the default, and says nothing.
-    let one = OpenAiChat.decode_json(&json!({ "model": "m", "messages": [], "n": 1 }));
+    let one = OpenAiChat
+        .decode_json(&json!({ "model": "m", "messages": [], "n": 1 }))
+        .expect("read");
     assert!(one.native.is_empty());
 }
 
@@ -1073,7 +1184,7 @@ fn several_choices_are_refused_as_a_bad_request() {
 fn the_user_field_is_read_redacted_and_translated() {
     let body = json!({ "model": "m", "user": "bob@x.io",
         "messages": [{ "role": "user", "content": "hi" }] });
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(chat.user.as_deref(), Some("bob@x.io"));
     assert!(chat.native.is_empty());
     // Kept as it came, or changed or removed by a plugin.
@@ -1089,13 +1200,15 @@ fn the_user_field_is_read_redacted_and_translated() {
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
     let sent = sent.unwrap_or_default();
     assert_eq!(sent["metadata"], json!({ "user_id": "bob@x.io" }));
-    let back = OpenAiChat.encode_request(&AnthropicMessages.decode_json(&sent));
+    let back = OpenAiChat.encode_request(&AnthropicMessages.decode_json(&sent).expect("read"));
     assert_eq!(
         back.ok().map(|v| v["user"].clone()),
         Some(json!("bob@x.io"))
     );
     // A user that is not a string is not the kind's: it stays in `native`.
-    let odd = OpenAiChat.decode_json(&json!({ "user": 7, "messages": [] }));
+    let odd = OpenAiChat
+        .decode_json(&json!({ "user": 7, "messages": [] }))
+        .expect("read");
     assert_eq!(
         (odd.user, OpenAiChat::fields(&odd.native).get("user")),
         (None, Some(&json!(7)))
@@ -1121,7 +1234,11 @@ fn a_plugin_that_removes_tools_sends_the_request_without_them() {
 fn the_limit_is_read_as_the_larger_spelling_and_written_canonically() {
     let v = json!({ "max_tokens": 100_000, "max_completion_tokens": 10, "messages": [] });
     assert_eq!(
-        OpenAiChat.decode_json(&v).options.max_output_tokens,
+        OpenAiChat
+            .decode_json(&v)
+            .expect("read")
+            .options
+            .max_output_tokens,
         Some(100_000)
     );
     for (limits, want) in [
@@ -1154,7 +1271,8 @@ fn the_limit_is_read_as_the_larger_spelling_and_written_canonically() {
     }
     // Another format writes its own spelling.
     let chat = OpenAiChat
-        .decode_json(&json!({ "max_tokens": 7, "messages": [{"role":"user","content":"hi"}] }));
+        .decode_json(&json!({ "max_tokens": 7, "messages": [{"role":"user","content":"hi"}] }))
+        .expect("read");
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
     assert_eq!(sent.map(|v| v["max_tokens"].clone()).ok(), Some(json!(7)));
 }
@@ -1184,7 +1302,7 @@ fn keys_set_to_null_say_nothing() {
         { "role": "user", "name": null, "content": "hi" },
         { "role": "assistant", "content": "yo", "refusal": null },
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert!(chat.native.is_empty(), "{:?}", chat.native);
     assert_eq!(chat.messages.len(), 2);
     assert!(chat.messages.iter().all(Message::is_plain));
@@ -1232,7 +1350,7 @@ fn what_a_message_cannot_hold_is_kept_where_it_is() {
         { "role": "user", "content": [{ "type": "text", "text": "what is this?" }, image] },
         tool,
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(chat.messages[0].text(), "what is this?");
     // A tool message is a user message of one result.
     assert_eq!(chat.messages[1].role, Role::User);
@@ -1366,7 +1484,7 @@ fn an_edit_keeps_messages_a_conversation_cannot_hold() {
         removed.map(|v| v["messages"].clone()).ok(),
         Some(json!([{ "role": "user", "content": "hi" }]))
     );
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
     let image = json!({ "type": "image", "source": { "type": "url", "url": "u" } });
     assert_eq!(
@@ -1380,9 +1498,11 @@ fn an_edit_keeps_messages_a_conversation_cannot_hold() {
 fn what_is_already_in_the_targets_format_crosses_and_the_rest_is_dropped() {
     let pdf = json!({ "type": "document", "source": { "type": "base64",
         "media_type": "application/pdf", "data": "JVBERi0=" } });
-    let mut chat = OpenAiChat.decode_json(&json!({ "model": "m", "messages": [
+    let mut chat = OpenAiChat
+        .decode_json(&json!({ "model": "m", "messages": [
         { "role": "user", "content": [{ "type": "text", "text": "read" },
-            { "type": "file", "file": { "file_data": "x" } }] }] }));
+            { "type": "file", "file": { "file_id": "file-x" } }] }] }))
+        .expect("read");
     // A part in OpenAI's shape does not reach Anthropic.
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
     assert_eq!(
@@ -1416,7 +1536,7 @@ fn what_is_already_in_the_targets_format_crosses_and_the_rest_is_dropped() {
 fn fields_in_another_format_are_not_written_into_a_request() {
     let body = json!({ "model": "m", "messages": [{ "role": "user", "content": "hi" }],
         "tools": [{ "type": "function", "function": { "name": "f" } }] });
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     let thinking = json!({ "thinking": { "type": "enabled" } });
     let fields = thinking.as_object().cloned().unwrap_or_default();
     let mut foreign = chat.clone();
@@ -1530,10 +1650,12 @@ fn streamed_refusals_and_logprobs_join_in_a_whole_body() {
 
 #[test]
 fn reasoning_in_a_request_is_dropped_but_anthropics_thinking() {
-    let mut chat = OpenAiChat.decode_json(&json!({ "model": "m", "messages": [
-        { "role": "user", "content": "hi" },
-        { "role": "assistant", "content": "ok" },
-    ]}));
+    let mut chat = OpenAiChat
+        .decode_json(&json!({ "model": "m", "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "assistant", "content": "ok" },
+        ]}))
+        .expect("read");
     chat.messages[1].content.insert(
         0,
         Content::Reasoning {
@@ -1774,7 +1896,7 @@ fn efforts_above_high_are_written_verbatim_or_as_the_nearest() {
     let (name, effort) = ("xhigh", Effort::XHigh);
     let body = json!({ "model": "m", "max_tokens": 64, "reasoning_effort": name,
         "messages": [{ "role": "user", "content": "hi" }] });
-    let mut chat = OpenAiChat.decode_json(&body);
+    let mut chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(
         chat.options.reasoning.as_ref().and_then(|r| r.effort),
         Some(effort)
@@ -1797,15 +1919,12 @@ fn efforts_above_high_are_written_verbatim_or_as_the_nearest() {
         anthropic.ok().map(|v| v["output_config"].clone()),
         Some(json!({ "effort": name }))
     );
-    // Gemini has no thinking level above `high`, and gets that.
+    // Gemini's highest thinking level is `xhigh`.
     let gemini = GeminiGenerate.encode_request(&chat).map(Value::from);
     let level = gemini
         .ok()
         .map(|v| v["generationConfig"]["thinkingConfig"].clone());
-    assert_eq!(
-        level.map(|t| t["thinkingLevel"].clone()),
-        Some(json!("high"))
-    );
+    assert_eq!(level.map(|t| t["thinkingLevel"].clone()), Some(json!(name)));
     // A budget is the effort nearest it, and an effort beside it wins.
     chat.options.reasoning = Some(Reasoning::budget(1024));
     let sent = |chat: &Input| {
@@ -1844,7 +1963,7 @@ fn a_messages_vendor_fields_are_dropped_by_another_format_and_kept_by_this_one()
             assistant,
             { "role": "user", "content": "more" },
         ]});
-        let chat = OpenAiChat.decode_json(&body);
+        let chat = OpenAiChat.decode_json(&body).expect("read");
         let sent = OpenAiResponses.encode_request(&chat).map(Value::from);
         let input = sent.map(|v| v["input"][1].clone()).ok();
         assert_eq!(
@@ -1871,7 +1990,7 @@ fn a_messages_vendor_fields_are_dropped_by_another_format_and_kept_by_this_one()
     let body = json!({ "model": "m", "messages": [
         { "role": "user", "content": "hi", "cache_control": { "type": "ephemeral" } },
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     let fields = OpenAiChat::fields(&chat.messages[0].native);
     assert_eq!(
         fields.get("cache_control"),
@@ -1894,7 +2013,7 @@ fn a_messages_vendor_fields_are_dropped_by_another_format_and_kept_by_this_one()
             { "id": "t", "type": "function", "function": { "name": "f", "arguments": "{}" } }] },
         { "role": "tool", "tool_call_id": "t", "name": "f", "content": "42" },
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     assert!(OpenAiResponses.encode_request(&chat).is_ok());
     assert!(AnthropicMessages.encode_request(&chat).is_ok());
     assert_eq!(written(body.clone(), |_| {}).ok(), Some(body));
@@ -1914,7 +2033,7 @@ fn a_messages_vendor_fields_are_dropped_by_another_format_and_kept_by_this_one()
         { "role": "assistant", "content": null, "tool_calls": [
             { "id": "v", "type": "function", "function": { "name": "f", "arguments": "{}" } }] },
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     // Chat to Chat, each signature is written back where it was read.
     assert_eq!(written(body.clone(), |_| {}).ok(), Some(body));
     let sent = GeminiGenerate.encode_request(&chat).map(Value::from);
@@ -1977,7 +2096,7 @@ fn a_reply_sent_back_as_history_crosses_to_another_format() {
           "provider_specific_fields": { "x": 1 } },
         { "role": "tool", "tool_call_id": "t", "content": "42" },
     ]});
-    let chat = OpenAiChat.decode_json(&body);
+    let chat = OpenAiChat.decode_json(&body).expect("read");
     let sent = OpenAiResponses.encode_request(&chat).map(Value::from);
     assert_eq!(
         sent.map(|v| v["input"][1]["type"].clone()).ok(),
@@ -1994,11 +2113,145 @@ fn a_reply_sent_back_as_history_crosses_to_another_format() {
 
 #[test]
 fn a_providers_reasoning_beyond_its_output_stays_within_it() {
-    let usage = usage_of(&json!({
+    let read = usage_of(&json!({
         "prompt_tokens": 15, "completion_tokens": 76,
         "completion_tokens_details": { "reasoning_tokens": 87 },
     }))
     .expect("read");
+    let usage = respan_gateway_conversation::Totals::default().increment(&read);
     assert_eq!((usage.reasoning_tokens, usage.output_tokens), (76, 76));
     assert!(check_usage(&usage, USAGE).is_ok());
+}
+
+#[test]
+fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
+    let read = |part: Value| {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": [part]}]});
+        OpenAiChat.decode_request(Bytes::from(body.to_string()))
+    };
+    let image = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+    let audio_as = |data: &str, format: &str| json!({"type": "input_audio", "input_audio": {"data": data, "format": format}});
+    let audio = |data: &str| audio_as(data, "wav");
+    let file = |data: &str| json!({"type": "file", "file": {"file_data": data}});
+    let hello = |mime: &'static str| Ok((mime, b"hello".to_vec()));
+    let cases = [
+        (image("data:image/png;base64,aGVsbG8"), hello("image/png")),
+        (
+            image("data:image/png;BASE64,aGVs%0AbG8="),
+            hello("image/png"),
+        ),
+        (
+            image("data:image/png;base64;x=y,aGVsbG9="),
+            hello("image/png"),
+        ),
+        (
+            image("data:image/svg+xml,%3Csvg%2F%3E"),
+            Ok(("image/svg+xml", b"<svg/>".to_vec())),
+        ),
+        (audio("aGVsbG8"), hello("audio/wav")),
+        (
+            file("data:application/pdf;base64,aGVsbG8="),
+            hello("application/pdf"),
+        ),
+        (
+            image("data:image/png;base64,not*base64!"),
+            Err("`image_url.url` is not valid base64"),
+        ),
+        (
+            audio("not*base64!"),
+            Err("`input_audio.data` is not valid base64"),
+        ),
+        (
+            file("data:application/pdf;base64,%%%"),
+            Err("`file.file_data` is not valid base64"),
+        ),
+        (
+            file("aGVsbG8="),
+            Err("`file.file_data` must be a `data:` URL"),
+        ),
+        (
+            image("data:image/png;base64"),
+            Err("`image_url.url` is a `data:` URL with no data"),
+        ),
+        (audio_as("aGVsbG8=", "flac"), hello("audio/flac")),
+        (
+            json!({"type": "input_audio", "input_audio": {"data": "aGVsbG8="}}),
+            Err("`input_audio.format` is required"),
+        ),
+    ];
+    let media = |chat: &Input| match chat.messages[0].content.first() {
+        Some(Content::Image(m) | Content::Audio(m) | Content::Document(m)) => match &m.source {
+            MediaSource::Bytes(bytes) => (m.mime_type.clone(), bytes.to_vec()),
+            other => panic!("{other:?}"),
+        },
+        Some(Content::ToolResult { content, .. }) => match content.first() {
+            Some(Content::Image(m)) => match &m.source {
+                MediaSource::Bytes(bytes) => (m.mime_type.clone(), bytes.to_vec()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    for (part, read_as) in cases {
+        let said = part.to_string();
+        match (read(part), read_as) {
+            (Ok(chat), Ok((mime, expected))) => {
+                assert_eq!(media(&chat), (mime.to_owned(), expected), "{said}")
+            }
+            (Err(fault), Err(refusal)) => assert_eq!(fault.message(), refusal, "{said}"),
+            (read, _) => panic!("{said}: {read:?}"),
+        }
+    }
+}
+
+/// A reply, with or without a call the gateway ran and its result between
+/// its texts.
+fn reply_with_steps(ran: bool) -> Vec<Output> {
+    let mut events = vec![Output::start("c1", "gpt")];
+    events.extend(text_events(0, "Looking."));
+    if ran {
+        let call = Block::GatewayCall {
+            id: "call_1".into(),
+            name: "gh__search".into(),
+        };
+        let result = Block::ToolResult {
+            id: "call_1".into(),
+            is_error: false,
+        };
+        events.extend([
+            Output::block_start(1, call),
+            Output::arguments(1, "{}"),
+            Output::block_end(1),
+            Output::block_start(2, result),
+            Output::result(2, "found"),
+            Output::block_end(2),
+        ]);
+    }
+    events.extend(text_events(3, "Done."));
+    events.push(Output::usage(Usage::new(3, 2)));
+    events.push(Output::finished(Finish::Stop));
+    events
+}
+
+/// Chat has no place for a result in a response: a client of it gets what it
+/// got before the gateway's calls were shown.
+#[test]
+fn a_call_the_gateway_ran_and_its_result_are_left_out() {
+    let timeless = |mut v: Value| {
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("created");
+        }
+        v
+    };
+    let chunks = |ran| {
+        let stream = stream_of(&reply_with_steps(ran), true).expect("a stream");
+        chunks_of(&stream)
+            .into_iter()
+            .map(timeless)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(chunks(true), chunks(false));
+    let body = |ran| timeless(body_of(&reply_with_steps(ran)).expect("a body"));
+    assert_eq!(body(true), body(false));
 }

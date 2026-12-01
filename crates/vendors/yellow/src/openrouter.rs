@@ -1,5 +1,6 @@
 //! OpenRouter: Chat Completions, Responses and Messages, for many vendors'
-//! models, and images, embeddings, transcriptions, speech and videos.
+//! models, and images, embeddings, transcriptions, speech, videos and
+//! decisions.
 
 use respan_gateway_conversation::{Input, Output, Usage};
 use respan_gateway_conversation_http::Schema;
@@ -8,11 +9,13 @@ use respan_gateway_conversation_http::fields::media_url;
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_core::{Fault, Filter};
+use respan_gateway_decision_http::Decisions;
 use respan_gateway_http::bytes::Bytes;
+use respan_gateway_http::http::Request;
 use respan_gateway_http::http::request::Parts as RequestHead;
 use respan_gateway_http::http::response::Parts as ResponseHead;
 use respan_gateway_http::path::set_path;
-use respan_gateway_media::{image, speech, transcription};
+use respan_gateway_media::{embedding, image, speech, transcription};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions,
 };
@@ -26,6 +29,14 @@ const BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Where its Messages API is: the format adds the `/v1`.
 const MESSAGES_URL: &str = "https://openrouter.ai/api";
+
+/// The request field that is OpenRouter's own, not the gateway's: its
+/// routing among the providers of a model.
+const OWN_FIELDS: &[&str] = &["provider"];
+
+/// Where its decisions are, in alpha: System One's contract, at
+/// `/api/alpha/decisions`.
+const DECISIONS_URL: &str = "https://openrouter.ai/api/alpha";
 
 /// OpenRouter. Its models' names are `<vendor>/<model>`: a configured
 /// provider named `<vendor>` takes the name first. A chat goes in its
@@ -41,7 +52,10 @@ pub const VENDOR: Vendor = Vendor {
             &Dialected::new(OpenAiImages, OpenRouterImages),
             Some(BASE_URL),
         ),
-        (&OpenAiEmbeddings, Some(BASE_URL)),
+        (
+            &Dialected::new(OpenAiEmbeddings, OpenRouterEmbeddings),
+            Some(BASE_URL),
+        ),
         (
             &Dialected::new(OpenAiTranscriptions, OpenRouterTranscriptions),
             Some(BASE_URL),
@@ -51,9 +65,23 @@ pub const VENDOR: Vendor = Vendor {
             Some(BASE_URL),
         ),
         (&OpenRouterVideos, Some(BASE_URL)),
+        (&Decisions, Some(DECISIONS_URL)),
     ],
     ..Vendor::DEFAULT
 };
+
+/// OpenRouter's embeddings, which take its `provider`.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenRouterEmbeddings;
+
+impl Dialect for OpenRouterEmbeddings {
+    type Input = embedding::Input;
+    type Output = embedding::Output;
+
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+}
 
 /// OpenRouter's Chat Completions: a thinking budget, such as Anthropic's
 /// clients send, is its `reasoning.max_tokens`.
@@ -102,6 +130,10 @@ impl Dialect for OpenRouterImages {
     type Input = image::Input;
     type Output = image::Output;
 
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+
     fn inputs(&self) -> Option<Box<dyn Filter<image::Input>>> {
         Some(Box::new(referenced))
     }
@@ -118,9 +150,9 @@ impl Dialect for OpenRouterImages {
 
 /// `input` with its images in `input_references`, and no mask.
 fn referenced(input: &mut image::Input) -> Result<(), Fault> {
+    // WARN: OpenRouter takes no mask; it is dropped.
+    input.mask = None;
     input.native = OpenAiImages::with_fields(&input.native, |fields| {
-        // WARN: OpenRouter takes no mask; it is dropped.
-        fields.shift_remove("mask");
         if !input.images.is_empty() {
             let references = input
                 .images
@@ -177,7 +209,11 @@ impl Dialect for OpenRouterTranscriptions {
     type Input = transcription::Input;
     type Output = transcription::Output;
 
-    fn response(&self, _: &RequestHead, head: &mut ResponseHead) -> Option<Rewrite> {
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+
+    fn response(&self, _: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
         crate::json_answer(head).then(|| Box::new(timed) as Rewrite)
     }
 }
@@ -213,6 +249,10 @@ impl Dialect for OpenRouterSpeech {
     type Input = speech::Input;
     type Output = speech::Output;
 
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+
     fn inputs(&self) -> Option<Box<dyn Filter<speech::Input>>> {
         Some(Box::new(in_mp3))
     }
@@ -238,9 +278,8 @@ mod tests {
             "image/png",
             MediaSource::Url("https://a.example/cat.png".into()),
         )];
-        let mask = json!({ "mask": { "image_url": "https://a.example/mask.png" } });
-        input.native =
-            OpenAiImages::with_fields(&input.native, |f| *f = from_value(mask).expect("an object"));
+        let mask = MediaSource::Url("https://a.example/mask.png".into());
+        input.mask = Some(Media::new("image/png", mask));
         referenced(&mut input).expect("taken");
         assert!(input.images.is_empty());
         let fields = OpenAiImages::fields(&input.native);
@@ -248,7 +287,7 @@ mod tests {
             fields["input_references"],
             json!([{ "type": "image_url", "image_url": { "url": "https://a.example/cat.png" } }])
         );
-        assert!(!fields.contains_key("mask"), "a mask is dropped");
+        assert!(input.mask.is_none(), "a mask is dropped");
     }
 
     #[test]
@@ -279,11 +318,13 @@ mod tests {
                 AnthropicMessages::NAME
             ]
         );
-        // Messages' base leaves out the `/v1` its format adds.
+        // Messages' base leaves out the `/v1` its format adds; decisions
+        // are in alpha.
         assert!(VENDOR.formats.iter().all(|(f, base)| *base
-            == Some(match f.name() == AnthropicMessages::NAME {
-                true => MESSAGES_URL,
-                false => BASE_URL,
+            == Some(match f.name() {
+                AnthropicMessages::NAME => MESSAGES_URL,
+                "decisions" => DECISIONS_URL,
+                _ => BASE_URL,
             })));
     }
 
@@ -315,22 +356,26 @@ mod tests {
     #[test]
     fn a_thinking_budget_is_its_reasoning_limit() {
         use respan_gateway_conversation_http::anthropic::AnthropicMessages;
-        let mut messages = AnthropicMessages.decode_json(&json!({
-            "max_tokens": 9000,
-            "messages": [{ "role": "user", "content": "hi" }],
-            "thinking": { "type": "enabled", "budget_tokens": 2048 },
-            "context_management": { "edits": [] },
-        }));
+        let mut messages = AnthropicMessages
+            .decode_json(&json!({
+                "max_tokens": 9000,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "thinking": { "type": "enabled", "budget_tokens": 2048 },
+                "context_management": { "edits": [] },
+            }))
+            .expect("read");
         reasoning_limit(&mut messages).expect("taken");
         assert!(messages.options.reasoning.is_none());
         let sent = OpenAiChat.encode_request(&messages).expect("written");
         assert_eq!(sent["reasoning"], json!({ "max_tokens": 2048 }));
         assert!(sent.get("reasoning_effort").is_none());
         // Without a budget the input is as it came.
-        let plain = AnthropicMessages.decode_json(&json!({
-            "max_tokens": 9,
-            "messages": [{ "role": "user", "content": "hi" }],
-        }));
+        let plain = AnthropicMessages
+            .decode_json(&json!({
+                "max_tokens": 9,
+                "messages": [{ "role": "user", "content": "hi" }],
+            }))
+            .expect("read");
         let mut taken = plain.clone();
         reasoning_limit(&mut taken).expect("taken");
         assert_eq!(taken, plain);

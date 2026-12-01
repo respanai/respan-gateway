@@ -6,7 +6,7 @@ use crate::schema::{Own, Schema};
 use respan_gateway_http::bytes::{Bytes, BytesMut};
 
 use crate::openai::OpenAiChat;
-use respan_gateway_conversation::ToolChoice;
+use respan_gateway_conversation::{MediaSource, ToolChoice};
 use respan_gateway_http::http::{HeaderValue, header::CONTENT_TYPE};
 
 /// The events of `events`, each decoded in turn.
@@ -126,7 +126,7 @@ fn an_edited_tool_call_and_result_keep_their_blocks() {
             { "type": "tool_result", "tool_use_id": "t1", "content": "bob@x.io is Bob" },
         ] },
     ]});
-    let chat = AnthropicMessages.decode_json(&body);
+    let chat = AnthropicMessages.decode_json(&body).expect("read");
     assert_eq!(
         AnthropicMessages::fields(&chat.tools[0].native).get("cache_control"),
         Some(&marker)
@@ -190,7 +190,7 @@ fn the_metadata_user_id_is_the_user() {
     let body = json!({ "model": "c", "max_tokens": 5,
         "metadata": { "user_id": "bob@x.io" },
         "messages": [{ "role": "user", "content": "hi" }] });
-    let chat = AnthropicMessages.decode_json(&body);
+    let chat = AnthropicMessages.decode_json(&body).expect("read");
     assert_eq!(chat.user.as_deref(), Some("bob@x.io"));
     assert_eq!(written(body.clone(), |_| {}).ok(), Some(body.clone()));
     let redacted = written(body.clone(), |c| c.user = Some("[x]".into()));
@@ -378,18 +378,56 @@ fn a_system_prompt_with_cache_markers_is_written_as_it_is() {
     // Edited elsewhere, it is as it was.
     let edited = written(body.clone(), |c| c.messages[1].content = vec!["HI".into()]);
     assert_eq!(edited.map(|v| v["system"].clone()).ok(), Some(system));
-    // A part with a marker is text, with the marker in its own native.
-    let chat = AnthropicMessages.decode_json(&body);
+    // A part with a marker is text, with the kind's cache mark.
+    let chat = AnthropicMessages.decode_json(&body).expect("read");
     assert!(chat.messages[0].is_plain());
-    let Content::Text { text, native, .. } = &chat.messages[0].content[0] else {
+    let Content::Text { text, cache, .. } = &chat.messages[0].content[0] else {
         panic!("{:?}", chat.messages[0].content);
     };
     assert_eq!(text, "the repo");
     assert_eq!(
-        AnthropicMessages::fields(native).get("cache_control"),
-        Some(&json!({ "type": "ephemeral" }))
+        *cache,
+        Some(respan_gateway_conversation::CacheMark::Default)
+    );
+    // Which OpenAI's formats say as a breakpoint, and Gemini not at all.
+    let chat_sent = OpenAiChat.encode_request(&chat).expect("chat");
+    assert_eq!(
+        chat_sent["messages"][0]["content"][0]["prompt_cache_breakpoint"],
+        json!({ "mode": "explicit" })
     );
     assert_eq!(chat.messages[0].content[1], Content::from("be brief"));
+}
+
+#[test]
+fn a_cache_mark_reaches_only_a_gpt_that_takes_breakpoints() {
+    let mark = json!({ "mode": "explicit" });
+    let cases = [
+        ("gpt-5.6", true),
+        ("gpt-6.2-mini", true),
+        ("gpt-5.5", false),
+        ("gpt-5-mini", false),
+        ("gpt-4.1", false),
+        ("gpt-4o", false),
+        ("gpt-4o-mini", false),
+        ("m", true),
+    ];
+    for (model, kept) in cases {
+        let part = json!({ "type": "text", "text": "the repo",
+            "cache_control": { "type": "ephemeral" } });
+        let body = json!({ "max_tokens": 5,
+            "messages": [{ "role": "user", "content": [part] }] });
+        let mut chat = AnthropicMessages.decode_json(&body).expect("read");
+        chat.model = Some(model.into());
+        let mut sent = OpenAiChat.encode_request(&chat).expect("chat");
+        OpenAiChat::translated(&chat, &mut sent);
+        let said = &sent["messages"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+        let responses = crate::responses::OpenAiResponses;
+        let mut sent = responses.encode_request(&chat).expect("responses");
+        crate::responses::OpenAiResponses::translated(&chat, &mut sent);
+        let said = &sent["input"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+    }
 }
 
 #[test]
@@ -749,8 +787,10 @@ fn an_event_the_format_cannot_write_fails() {
 #[test]
 fn a_text_part_that_says_more_keeps_it_in_its_extra_and_is_still_plain() {
     let part = json!({ "type": "text", "text": "hi", "citations": [{ "type": "c" }] });
-    let chat = AnthropicMessages.decode_json(&json!({ "model": "m", "max_tokens": 1,
-        "messages": [{ "role": "user", "content": [part] }] }));
+    let chat = AnthropicMessages
+        .decode_json(&json!({ "model": "m", "max_tokens": 1,
+        "messages": [{ "role": "user", "content": [part] }] }))
+        .expect("read");
     assert!(chat.messages[0].is_plain());
     assert_eq!(chat.messages[0].text(), "hi");
     let again = AnthropicMessages.encode_request(&chat).map(Value::from);
@@ -1024,7 +1064,7 @@ fn a_large_content_edit_keeps_every_part_as_it_was_without_matching_them() {
             })
         })
         .collect();
-    let mut content = decode_content::<AnthropicMessages>(&old);
+    let mut content = decode_content::<AnthropicMessages>(&old).expect("read");
     content[5_000] = Content::from("edited");
     let written = encode_content::<AnthropicMessages>(&content).expect("content");
     assert_eq!(written.as_array().expect("an array").len(), 10_000);
@@ -1038,7 +1078,7 @@ fn large_content_in_another_order_is_written_in_that_order() {
     let old: Value = (0..1_000)
         .map(|n| json!({"type": "text", "text": n.to_string()}))
         .collect();
-    let was = decode_content::<AnthropicMessages>(&old);
+    let was = decode_content::<AnthropicMessages>(&old).expect("read");
     let now: Vec<_> = was.iter().rev().cloned().collect();
     let written = encode_content::<AnthropicMessages>(&now).expect("content");
     let reversed: Vec<Value> = old
@@ -1056,7 +1096,7 @@ fn every_output_effort_is_the_kinds_and_reaches_openai() {
     for name in ["low", "medium", "high", "xhigh"] {
         let v = json!({ "model": "m", "max_tokens": 64, "output_config": { "effort": name },
             "messages": [{ "role": "user", "content": "hi" }] });
-        let chat = AnthropicMessages.decode_json(&v);
+        let chat = AnthropicMessages.decode_json(&v).expect("read");
         assert!(chat.native.is_empty(), "{name}");
         let back = AnthropicMessages.encode_request(&chat).map(Value::from);
         assert_eq!(
@@ -1069,27 +1109,37 @@ fn every_output_effort_is_the_kinds_and_reaches_openai() {
             Some(json!(name))
         );
     }
-    // `max` is Anthropic's own: written back, dropped by OpenAI.
+    // `max` reaches Responses as it is, and Chat, which has none, as `xhigh`.
     let v = json!({ "model": "m", "max_tokens": 64, "output_config": { "effort": "max" },
         "messages": [{ "role": "user", "content": "hi" }] });
-    let chat = AnthropicMessages.decode_json(&v);
-    assert!(chat.options.reasoning.is_none());
+    let chat = AnthropicMessages.decode_json(&v).expect("read");
+    assert!(chat.native.is_empty());
     let back = AnthropicMessages.encode_request(&chat).map(Value::from);
     assert_eq!(
         back.ok().map(|v| v["output_config"].clone()),
         Some(json!({ "effort": "max" }))
     );
     let sent = OpenAiChat.encode_request(&chat).map(Value::from);
-    assert!(sent.is_ok_and(|v| v.get("reasoning_effort").is_none()));
+    assert_eq!(
+        sent.ok().map(|v| v["reasoning_effort"].clone()),
+        Some(json!("xhigh"))
+    );
+    let responses = crate::responses::OpenAiResponses.encode_request(&chat);
+    assert_eq!(
+        responses.ok().map(|v| Value::from(v)["reasoning"].clone()),
+        Some(json!({ "effort": "max" }))
+    );
 }
 
 #[test]
 fn a_chats_json_output_is_written_as_anthropic_takes_it() {
     let chat = |format: Value| {
-        OpenAiChat.decode_json(&json!({
-            "messages": [{ "role": "user", "content": "JSON please" }],
-            "response_format": format,
-        }))
+        OpenAiChat
+            .decode_json(&json!({
+                "messages": [{ "role": "user", "content": "JSON please" }],
+                "response_format": format,
+            }))
+            .expect("read")
     };
     // A JSON object without a schema asks for nothing the prompt does not.
     let sent = AnthropicMessages
@@ -1218,10 +1268,12 @@ fn a_chats_effort_thinks_as_its_claude_does() {
 
 #[test]
 fn a_chats_reasoning_object_is_dropped_for_anthropic() {
-    let chat = OpenAiChat.decode_json(&json!({
-        "messages": [{ "role": "user", "content": "hi" }],
-        "reasoning": { "effort": "high" },
-    }));
+    let chat = OpenAiChat
+        .decode_json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning": { "effort": "high" },
+        }))
+        .expect("read");
     let sent = AnthropicMessages.encode_request(&chat).expect("written");
     assert!(sent.get("reasoning").is_none());
     assert_eq!(
@@ -1296,4 +1348,203 @@ fn a_chats_effort_adds_no_thinking_beside_what_anthropic_refuses_with_it() {
         let v = claude_call("claude-sonnet-4-6", extra.clone());
         assert_eq!(v["thinking"], json!({ "type": "adaptive" }), "{extra}: {v}");
     }
+}
+
+#[test]
+fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
+    let read = |block: Value| {
+        let body = json!({"max_tokens": 1, "messages": [{"role": "user", "content": [block]}]});
+        AnthropicMessages.decode_request(Bytes::from(body.to_string()))
+    };
+    let image = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+    let result =
+        |block: Value| json!({"type": "tool_result", "tool_use_id": "t", "content": [block]});
+    let hello = |mime: &'static str| Ok((mime, b"hello".to_vec()));
+    let cases = [
+        (image("aGVsbG8"), hello("image/png")),
+        (
+            json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "hello"}}),
+            hello("text/plain"),
+        ),
+        (result(image("-_8=")), Ok(("image/png", vec![0xfb, 0xff]))),
+        (
+            image("not*base64!"),
+            Err("`source.data` is not valid base64"),
+        ),
+        (
+            result(image("not*base64!")),
+            Err("`source.data` is not valid base64"),
+        ),
+        (
+            json!({"type": "image", "source": {"type": "base64", "data": "aGVsbG8="}}),
+            Err("`source.media_type` is required"),
+        ),
+    ];
+    let media = |chat: &Input| match chat.messages[0].content.first() {
+        Some(Content::Image(m) | Content::Audio(m) | Content::Document(m)) => match &m.source {
+            MediaSource::Bytes(bytes) => (m.mime_type.clone(), bytes.to_vec()),
+            other => panic!("{other:?}"),
+        },
+        Some(Content::ToolResult { content, .. }) => match content.first() {
+            Some(Content::Image(m)) => match &m.source {
+                MediaSource::Bytes(bytes) => (m.mime_type.clone(), bytes.to_vec()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    for (part, read_as) in cases {
+        let said = part.to_string();
+        match (read(part), read_as) {
+            (Ok(chat), Ok((mime, expected))) => {
+                assert_eq!(media(&chat), (mime.to_owned(), expected), "{said}")
+            }
+            (Err(fault), Err(refusal)) => assert_eq!(fault.message(), refusal, "{said}"),
+            (read, _) => panic!("{said}: {read:?}"),
+        }
+    }
+}
+
+/// A reply in which the gateway ran a call: text, the call (its input in
+/// two parts), its result (in two parts) and the text after it.
+fn ran_reply(is_error: bool) -> Vec<Output> {
+    let call = Block::GatewayCall {
+        id: "toolu_1".into(),
+        name: "gh__search".into(),
+    };
+    let result = Block::ToolResult {
+        id: "toolu_1".into(),
+        is_error,
+    };
+    let mut events = vec![Output::start("msg_1", "claude")];
+    events.extend(text_events(0, "Looking."));
+    events.extend([
+        Output::block_start(1, call),
+        Output::arguments(1, "{\"q\":"),
+        Output::arguments(1, "\"rust\"}"),
+        Output::block_end(1),
+        Output::block_start(2, result),
+        Output::result(2, "found "),
+        Output::result(2, "rust"),
+        Output::block_end(2),
+    ]);
+    events.extend(text_events(3, "Done."));
+    events.push(Output::usage(Usage::new(5, 2)));
+    events.push(Output::finished(Finish::Stop));
+    events
+}
+
+#[test]
+fn a_call_the_gateway_ran_is_an_mcp_tool_use_then_its_result() {
+    let replies = ran_reply(false);
+    let call = json!({ "type": "mcp_tool_use", "id": "toolu_1", "name": "gh__search",
+        "server_name": "respan-gateway", "input": { "q": "rust" } });
+    let result = json!({ "type": "mcp_tool_result", "tool_use_id": "toolu_1", "is_error": false,
+        "content": [{ "type": "text", "text": "found rust" }] });
+    let body = body_of(&replies).expect("a body");
+    let text = |text: &str| json!({ "type": "text", "text": text });
+    assert_eq!(
+        body["content"],
+        json!([text("Looking."), call, result, text("Done.")])
+    );
+    // Streamed, the call and its result each come whole as they end: the
+    // call's input in its start, as an SDK without the beta types drops the
+    // input_json_deltas of an mcp_tool_use.
+    let events = stream_events(&stream_of(&replies).expect("a stream"));
+    let blocks: Vec<&Value> = (events.iter())
+        .filter(|e| e["index"] == 1 || e["index"] == 2)
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            &json!({ "type": "content_block_start", "index": 1, "content_block": call }),
+            &json!({ "type": "content_block_stop", "index": 1 }),
+            &json!({ "type": "content_block_start", "index": 2, "content_block": result }),
+            &json!({ "type": "content_block_stop", "index": 2 }),
+        ]
+    );
+    assert_eq!(
+        events.last().map(|e| &e["type"]),
+        Some(&json!("message_stop"))
+    );
+    // A failed call says so.
+    let failed = body_of(&ran_reply(true)).expect("a body");
+    assert_eq!(failed["content"][2]["is_error"], true);
+}
+
+#[test]
+fn a_history_with_the_gateways_calls_reads_as_its_tool_turns() {
+    let said = body_of(&ran_reply(true)).expect("a body");
+    let request = json!({ "model": "claude", "max_tokens": 50, "messages": [
+        { "role": "user", "content": "find rust" },
+        { "role": "assistant", "content": said["content"] },
+        { "role": "user", "content": "thanks" },
+    ]});
+    let chat = AnthropicMessages.decode_json(&request).expect("read");
+    let turns: Vec<(Role, Vec<Content>)> = (chat.messages.iter())
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    let call = Content::tool_call("toolu_1", "gh__search", "{\"q\":\"rust\"}");
+    let result = Content::tool_result("toolu_1", vec!["found rust".into()], true);
+    assert_eq!(
+        turns,
+        [
+            (Role::User, vec!["find rust".into()]),
+            (Role::Assistant, vec!["Looking.".into(), call]),
+            (Role::User, vec![result]),
+            (Role::Assistant, vec!["Done.".into()]),
+            (Role::User, vec!["thanks".into()]),
+        ]
+    );
+    // The model is sent them as its own tool turns, in any format.
+    let sent = AnthropicMessages.encode_request(&chat).expect("written");
+    assert_eq!(
+        sent["messages"],
+        json!([
+            { "role": "user", "content": "find rust" },
+            { "role": "assistant", "content": [
+                { "type": "text", "text": "Looking." },
+                { "type": "tool_use", "id": "toolu_1", "name": "gh__search", "input": { "q": "rust" } },
+            ] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "found rust", "is_error": true },
+            ] },
+            { "role": "assistant", "content": "Done." },
+            { "role": "user", "content": "thanks" },
+        ])
+    );
+    let chat_sent = OpenAiChat.encode_request(&chat).expect("written");
+    let roles: Vec<&Value> = (chat_sent["messages"].as_array().into_iter().flatten())
+        .map(|m| &m["role"])
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant", "user"]);
+    assert_eq!(
+        chat_sent["messages"][1]["tool_calls"][0]["function"]["name"],
+        "gh__search"
+    );
+}
+
+#[test]
+fn another_servers_blocks_and_a_call_without_its_result_stay_as_they_came() {
+    let request = json!({ "model": "c", "max_tokens": 5, "messages": [
+        { "role": "user", "content": "echo" },
+        { "role": "assistant", "content": [
+            { "type": "mcp_tool_use", "id": "mcptoolu_1", "name": "echo",
+              "server_name": "example-mcp", "input": { "x": 1 } },
+            { "type": "mcp_tool_result", "tool_use_id": "mcptoolu_1", "is_error": false,
+              "content": [{ "type": "text", "text": "1" }] },
+            { "type": "mcp_tool_use", "id": "toolu_9", "name": "gh__search",
+              "server_name": "respan-gateway", "input": {} },
+            { "type": "text", "text": "ok" },
+        ] },
+        { "role": "user", "content": "more" },
+    ]});
+    assert_eq!(written(request.clone(), |_| {}).ok(), Some(request.clone()));
+    let chat = AnthropicMessages.decode_json(&request).expect("read");
+    assert_eq!(chat.messages.len(), 3);
+    let calls = (chat.messages.iter().flat_map(|m| &m.content))
+        .filter(|c| matches!(c, Content::ToolCall { .. } | Content::ToolResult { .. }))
+        .count();
+    assert_eq!(calls, 0);
 }

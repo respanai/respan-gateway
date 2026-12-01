@@ -60,13 +60,13 @@ mod request;
 mod tests;
 
 use crate::schema::{
-    Asked, Names, Own, Schema, UsageFields, check_usage, count, decode_message, edit_native,
-    merge_details, merge_fields, merge_into, parse_effort, parts_within_totals, set, stop_json,
-    take_native, take_text, tidy, unix_now, unsupported_fields, usage_extra,
+    Asked, Names, Own, Schema, UsageFields, check_usage, count, decode_message, merge_details,
+    merge_fields, merge_into, parse_effort, read_openai_options, set, stop_json, take_native, tidy,
+    unix_now, unsupported_fields, usage_extra, write_openai_options,
 };
 use respan_gateway_conversation::{
-    Assembled, AssembledBlock, AssembledItem, Block, Content, Finish, Input, Output, Reasoning,
-    Role, Usage,
+    Assembled, AssembledBlock, AssembledItem, Block, CacheMark, Content, Finish, Input, Output,
+    Reasoning, Role, Usage,
 };
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
@@ -78,6 +78,7 @@ use std::marker::PhantomData;
 
 use decode::OpenAiDecoder;
 use encode::{Chunks, call_json, envelope, merge_call, merge_choice};
+pub(crate) use request::fit_gpt;
 use request::{
     read_openai_message, read_openai_tools, read_response_format, write_openai_message,
     write_openai_tools, write_reasoning, write_response_format,
@@ -197,7 +198,7 @@ impl Format<ProviderIo, Output, Input> for OpenAiChat {
 }
 
 /// Several choices cannot be represented as conversation events.
-fn check_choice_count(n: &Value) -> Result<(), Fault> {
+pub(crate) fn check_choice_count(n: &Value) -> Result<(), Fault> {
     if n.as_f64().is_some_and(|n| n > 1.0 && n.fract() == 0.0) {
         return Err(Fault::bad_request(
             "several choices (n > 1) cannot be represented",
@@ -216,15 +217,13 @@ const KNOWN: &[&str] = &[
     "temperature",
     "top_p",
     "stop",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
 ];
 
 /// Keys that change nothing at these values, as SDKs send by default.
-const INERT: &[(&str, f64)] = &[
-    ("n", 1.0),
-    ("presence_penalty", 0.0),
-    ("frequency_penalty", 0.0),
-    ("logprobs", 0.0),
-];
+const INERT: &[(&str, f64)] = &[("n", 1.0), ("logprobs", 0.0)];
 
 const ROLES: Names<Role> = Names(
     &[
@@ -267,11 +266,7 @@ impl Schema for OpenAiChat {
         self.decoder().body(v, out)
     }
 
-    fn validate_request_json(&self, v: &Value) -> Result<(), Fault> {
-        check_choice_count(&v["n"])
-    }
-
-    fn decode_json(&self, v: &Value) -> Input {
+    fn decode_json(&self, v: &Value) -> Result<Input, Fault> {
         let mut chat = Input::default();
         // The larger of both spellings, so the limit read bounds what any
         // provider enforces.
@@ -280,6 +275,11 @@ impl Schema for OpenAiChat {
             .max(v["max_tokens"].as_u64());
         chat.options.temperature = v["temperature"].as_f64();
         chat.options.top_p = v["top_p"].as_f64();
+        chat.options.seed = v["seed"].as_i64();
+        // A penalty of 0, as SDKs send by default, changes nothing.
+        let penalty = |key: &str| v[key].as_f64().filter(|p| *p != 0.0);
+        chat.options.presence_penalty = penalty("presence_penalty");
+        chat.options.frequency_penalty = penalty("frequency_penalty");
         chat.options.stop = match &v["stop"] {
             Value::String(s) => vec![s.clone()],
             Value::Array(a) => a
@@ -288,14 +288,10 @@ impl Schema for OpenAiChat {
                 .collect(),
             _ => Vec::new(),
         };
-        chat.user = v["user"].as_str().map(Into::into);
         chat.native = OpenAiChat::native(unsupported_fields(v, KNOWN, INERT));
-        if chat.user.is_some() {
-            edit_native::<Self, _>(&mut chat.native, |f| f.shift_remove("user"));
-        }
-        chat.options.service_tier = take_text::<OpenAiChat>(&mut chat, "service_tier");
+        read_openai_options::<Self>(&mut chat);
         for m in v["messages"].as_array().into_iter().flatten() {
-            let mut message = decode_message::<Self>(m, &ROLES);
+            let mut message = decode_message::<Self>(m, &ROLES)?;
             read_openai_message(m, &mut message);
             tidy::<OpenAiChat>(&mut message);
             chat.messages.push(message);
@@ -307,19 +303,13 @@ impl Schema for OpenAiChat {
                 parse_effort(e.as_str()?)
             })
             .map(Reasoning::effort);
-        chat
+        crate::schema::lift_marks::<Self>(&mut chat);
+        Ok(chat)
     }
 
     fn encode_json(&self, chat: &Input) -> Result<Map<String, Value>, Fault> {
-        if let Some(n) = OpenAiChat::fields(&chat.native).get("n") {
-            check_choice_count(n)?;
-        }
         let mut v = Map::new();
-        set(
-            &mut v,
-            "service_tier",
-            chat.options.service_tier.clone().map(Into::into),
-        );
+        write_openai_options(chat, &mut v);
         let mut messages = Vec::new();
         for m in &chat.messages {
             messages.extend(write_openai_message(m, &ROLES)?);
@@ -337,14 +327,21 @@ impl Schema for OpenAiChat {
             chat.options.temperature.map(Into::into),
         );
         set(&mut v, "top_p", chat.options.top_p.map(Into::into));
+        set(&mut v, "seed", chat.options.seed.map(Into::into));
+        let penalties = [
+            ("presence_penalty", chat.options.presence_penalty),
+            ("frequency_penalty", chat.options.frequency_penalty),
+        ];
+        for (key, penalty) in penalties {
+            set(&mut v, key, penalty.map(Into::into));
+        }
         set(&mut v, "stop", stop_json(&chat.options.stop));
-        set(&mut v, "user", chat.user.clone().map(Into::into));
         set(&mut v, "response_format", write_response_format(chat));
         set(&mut v, "reasoning_effort", write_reasoning(chat)?);
         Ok(v)
     }
 
-    fn decode_part(p: &Value) -> Option<Content> {
+    fn decode_part(p: &Value) -> Result<Option<Content>, Fault> {
         request::decode_part(p)
     }
 
@@ -358,6 +355,8 @@ impl Schema for OpenAiChat {
 
     /// One text of every block, then the tool calls, as one choice; other
     /// events as the choices they came in.
+    // WARN: a call the gateway ran and its result are dropped: Chat has no
+    // place for a result in a response.
     fn encode_whole(&self, whole: &Assembled) -> Result<Value, Fault> {
         check_usage(&whole.usage, USAGE)?;
         let join = |kind: Block| -> String {
@@ -460,6 +459,20 @@ impl Schema for OpenAiChat {
         json!({ "error": merge_details(error, fault) })
     }
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        crate::schema::openai_cache_field(mark, false)
+    }
+
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        crate::schema::openai_cache_mark(fields, false)
+    }
+
+    /// A client of another format cannot know what a GPT refuses: it is
+    /// sent only the effort and sampling its model takes (`fit_gpt`).
+    fn translated(_: &Input, v: &mut Map<String, Value>) {
+        fit_gpt(v, false);
+    }
+
     /// Asks a provider stream for usage, which the encoder hides from a client that
     /// did not ask.
     fn prepare_call(v: &mut Map<String, Value>) {
@@ -496,7 +509,7 @@ fn usage_of(u: &Value) -> Result<Usage, Fault> {
     usage.cached_input_tokens = n("/prompt_tokens_details/cached_tokens")?;
     usage.cache_write_input_tokens = n("/prompt_tokens_details/cache_write_tokens")?;
     usage.reasoning_tokens = n("/completion_tokens_details/reasoning_tokens")?;
-    Ok(parts_within_totals(usage))
+    Ok(usage)
 }
 
 /// What a usage object `u` says that has no unit: vendor fields, and

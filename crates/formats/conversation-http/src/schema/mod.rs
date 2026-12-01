@@ -15,7 +15,8 @@
 //! it reads ([`Schema::fields`]), and is written only by that format;
 //! another drops it. A request that asks
 //! for several OpenAI Chat choices (`n > 1`) is refused on input, before
-//! translation can drop the choice count.
+//! translation can drop the choice count, and so is one with media a
+//! reader cannot decode, before translation can drop the part.
 
 mod errors;
 mod exchange;
@@ -30,20 +31,23 @@ pub(crate) use errors::{says, says_error};
 pub use exchange::Asked;
 #[cfg(test)]
 pub(crate) use exchange::Held;
-pub(crate) use exchange::{Gate, error_event, response_encoder, unreadable_event};
-pub(crate) use values::parts_within_totals;
+pub(crate) use exchange::{Gate, error_event, response_encoder, unreadable_event, write_error};
 pub(crate) use values::{
     EFFORT_BUDGETS, claude_sampling, effort_for, effort_name, parse_effort, take_native,
 };
 pub(crate) use values::{
-    FAILED_RESULT_PREFIX, Names, Totals, UsageFields, arguments_object, check_usage, count,
-    decode_content, decode_message, decode_tools, each_tool, edit_native, encode_content,
-    encode_message, ended, fits, merge_fields, merge_into, merge_missing, only, own_fields,
-    own_shapes, read_search, remainder, sealed, set, source_url, stop_json, take_strict, take_text,
-    tidy, unsupported_fields, untranslatable, unwritable_content, usage_extra, write_search,
+    FAILED_RESULT_PREFIX, GATEWAY_SERVER, GatewaySteps, Names, UsageFields, allowed_choice,
+    arguments_object, base64_field, check_usage, count, data_media, decode_content, decode_message,
+    decode_tools, each_tool, edit_native, encode_content, encode_message, ended, fits,
+    is_gateway_step, lift_marks, location_value, merge_fields, merge_into, merge_missing,
+    no_such_tool, only, openai_cache_field, openai_cache_mark, openai_detail, openai_detail_name,
+    own_fields, own_shapes, provided_fields, read_openai_options, remainder, required_str, sealed,
+    search_of, set, source_url, stop_json, take_location, take_strict, take_strings, tidy,
+    unless_file_id, unreadable_media, unsupported_fields, untranslatable, unwritable_content,
+    usage_extra, write_openai_options,
 };
 
-use respan_gateway_conversation::{Assembled, Content, Input, Output};
+use respan_gateway_conversation::{Assembled, CacheMark, Content, Input, Output};
 use respan_gateway_core::{Connection, EventSink, Fault, Native};
 use respan_gateway_http::bytes::{Bytes, BytesMut};
 use respan_gateway_http::http::{
@@ -141,14 +145,18 @@ pub trait Schema: Copy + Send + Sync + 'static {
     fn validate_request_json(&self, _v: &Value) -> Result<(), Fault> {
         Ok(())
     }
-    /// A JSON request as a conversation, noting what it has no place for.
-    fn decode_json(&self, v: &Value) -> Input;
+    /// A JSON request as a conversation, noting what it has no place for,
+    /// refusing a part it reads the media of but cannot, such as base64 that
+    /// does not decode.
+    fn decode_json(&self, v: &Value) -> Result<Input, Fault>;
     /// A conversation as a request, but for its own `native` fields and the
     /// model, refusing what the kind says that this format cannot.
     fn encode_json(&self, chat: &Input) -> Result<Map<String, Value>, Fault>;
     /// A message part the kind has a form for beyond text, such as media or
-    /// a tool block; `None` keeps the part this format's own.
-    fn decode_part(p: &Value) -> Option<Content>;
+    /// a tool block; `None` keeps the part this format's own. A part of media
+    /// that cannot be read is refused, as another format's provider would
+    /// never receive it.
+    fn decode_part(p: &Value) -> Result<Option<Content>, Fault>;
     /// A part beyond text and this format's own parts, as it writes it, or
     /// `Value::Null` for one it drops.
     fn encode_part(c: &Content) -> Result<Value, Fault>;
@@ -164,6 +172,16 @@ pub trait Schema: Copy + Send + Sync + 'static {
     /// says: `status` itself, unless the vendor uses one of its own.
     fn status(status: StatusCode) -> StatusCode {
         status
+    }
+    /// The cache mark of a text part as this format's field of the part, by
+    /// name; `None` in a format that marks no part.
+    fn cache_field(_mark: CacheMark) -> Option<(&'static str, Value)> {
+        None
+    }
+    /// The cache mark a text part's `fields` say, and the name of the field
+    /// that says it, if all the field says is a mark the kind has.
+    fn cache_mark(_fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        None
     }
     /// Prepare the request sent to a provider: add what the gateway needs of it,
     /// such as usage in a stream.
@@ -209,7 +227,7 @@ pub trait Schema: Copy + Send + Sync + 'static {
             _ => return Err(values::not_an_object()),
         };
         self.validate_request_json(&v)?;
-        let mut chat = self.decode_json(&v);
+        let mut chat = self.decode_json(&v)?;
         chat.model = v["model"].as_str().map(Into::into);
         Ok(chat)
     }

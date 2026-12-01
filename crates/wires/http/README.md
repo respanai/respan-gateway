@@ -11,7 +11,9 @@ A format implements core directly in two orientations:
 - `Format<ClientIo, Input, Output>` accepts a request and writes its response.
 - `Format<ProviderIo, Output, Input>` sends a request and reads its response.
 
-`ClientIo` owns one accepted exchange. `ProviderIo` owns one provider attempt.
+`ClientIo` owns one accepted exchange. `ProviderIo` owns one provider attempt;
+`ProviderIo::another` is the I/O of one more call of the same attempt, such
+as a poll of the job its call made.
 Their `bind`s mirror each other: a format gives each a reader and a writer,
 in the order they happen on its edge, and the binding drives them over the
 body.
@@ -56,6 +58,7 @@ stream. `request` and `response` see the call and its answer on the wire,
 their heads and, if they say how (`Rewrite`), their whole bodies: they are
 `ProviderIo::with_request` and `ProviderIo::with_response`, which run on a
 call after its format wrote it and on an answer before its format reads it.
+`response` is given the call as its format wrote it, body included.
 `key` says where the vendor takes its key, if not where the format does. A
 dialect never learns who the client is: what is native to a format reaches
 only a client of that format, which is the formats' rule, not the vendor's.

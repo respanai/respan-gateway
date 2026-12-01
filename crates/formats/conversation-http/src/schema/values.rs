@@ -2,16 +2,17 @@
 //! the fields a value keeps for its own format, tools, usage totals, the
 //! faults of what cannot be written, and small JSON helpers.
 
-use crate::fields;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::fields::{self, base64_bytes, data_url};
 use respan_gateway_conversation::{
-    Block, Content, Delta, Finish, Input, Message, Output, ProviderTool, Role, Tool, ToolChoice,
+    Block, CacheMark, Content, Delta, Finish, Input, Message, Output, ProviderTool, Role, Tool,
+    ToolChoice,
 };
-use respan_gateway_conversation::{Effort, GenerationOptions, MediaSource, Start, Usage};
-use respan_gateway_core::{ErrorCode, Fault, Native};
-use respan_gateway_http::http::StatusCode;
-use respan_gateway_http_faults::Status;
-use serde_json::{Map, Value};
+use respan_gateway_conversation::{
+    Detail, Effort, GenerationOptions, Location, MediaSource, Start, Usage,
+};
+use respan_gateway_core::{Fault, Native};
+use respan_gateway_http_faults as faults;
+use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
@@ -33,17 +34,55 @@ pub(crate) fn arguments_object(arguments: &str) -> Result<Value, Fault> {
     }
 }
 
-/// The media type and source of a URL: the data of a `data:` URL, else the
-/// URL, of type `fallback`.
-pub(crate) fn source_url(url: &str, fallback: &str) -> Option<(String, MediaSource)> {
-    match url.strip_prefix("data:") {
-        Some(data) => {
-            let (mime, data) = data.split_once(";base64,")?;
-            let bytes = STANDARD.decode(data).ok()?;
-            Some((mime.into(), MediaSource::Bytes(bytes.into())))
-        }
-        None => Some((fallback.into(), MediaSource::Url(url.into()))),
+/// The refusal of a request whose `field`, as its format names it, holds
+/// media no provider would read, as `what` says.
+pub(crate) fn unreadable_media(field: &str, what: &str) -> Fault {
+    Fault::bad_request(format!("{field} {what}"))
+}
+
+/// The string in `value`, the client's `field`; one that is missing is
+/// refused.
+pub(crate) fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, Fault> {
+    value
+        .as_str()
+        .ok_or_else(|| unreadable_media(field, "is required"))
+}
+
+/// The part of a media `holder` that names no source of its own: one that
+/// names a file by `file_id` is a form the kind cannot carry, `None`; one
+/// that names nothing is refused, as `wanted` says.
+pub(crate) fn unless_file_id(holder: &Value, wanted: &str) -> Result<Option<Content>, Fault> {
+    match holder["file_id"].is_null() {
+        true => Err(unreadable_media(wanted, "is required")),
+        false => Ok(None),
     }
+}
+
+/// The bytes of the base64 in `value`, the client's `field`; a field that is
+/// missing, or whose base64 does not decode, is refused.
+pub(crate) fn base64_field(value: &Value, field: &str) -> Result<Vec<u8>, Fault> {
+    base64_bytes(required_str(value, field)?)
+        .ok_or_else(|| unreadable_media(field, "is not valid base64"))
+}
+
+/// The media type and bytes of `url`, the client's `field`, if it is a
+/// `data:` URL ([`data_url`]); `None` for any other URL. One with no data,
+/// or whose base64 does not decode, is refused.
+pub(crate) fn data_media(url: &str, field: &str) -> Result<Option<(String, Vec<u8>)>, Fault> {
+    data_url(url).map_err(|e| unreadable_media(field, e.reason()))
+}
+
+/// The media type and source of `url`, the client's `field`: the bytes of a
+/// `data:` URL ([`data_media`]), else the URL, of type `fallback`.
+pub(crate) fn source_url(
+    url: &str,
+    fallback: &str,
+    field: &str,
+) -> Result<(String, MediaSource), Fault> {
+    Ok(match data_media(url, field)? {
+        Some((mime, bytes)) => (mime, MediaSource::Bytes(bytes.into())),
+        None => (fallback.into(), MediaSource::Url(url.into())),
+    })
 }
 
 /// A request body that is not a JSON object.
@@ -72,15 +111,107 @@ fn holds_foreign<C: Schema>(part: &Content) -> bool {
     }
 }
 
+/// A cache mark as OpenAI's two formats say it, a text part's
+/// `prompt_cache_breakpoint`, with the longer lifetime if the format takes
+/// one there (`lifetimes`).
+// WARN: Chat Completions takes no lifetime on a part; a longer one is its
+// default.
+pub(crate) fn openai_cache_field(
+    mark: CacheMark,
+    lifetimes: bool,
+) -> Option<(&'static str, Value)> {
+    let field = match mark {
+        CacheMark::Long if lifetimes => json!({ "mode": "explicit", "ttl": "12h" }),
+        CacheMark::Default | CacheMark::Long => json!({ "mode": "explicit" }),
+        _ => return None,
+    };
+    Some(("prompt_cache_breakpoint", field))
+}
+
+/// The cache mark a text part's `prompt_cache_breakpoint` says, if it says
+/// only that; a lifetime it spells out that is its default stays its own.
+pub(crate) fn openai_cache_mark(
+    fields: &Map<String, Value>,
+    lifetimes: bool,
+) -> Option<(&'static str, CacheMark)> {
+    let key = "prompt_cache_breakpoint";
+    let said = |mark: &CacheMark| {
+        openai_cache_field(*mark, lifetimes).is_some_and(|(_, f)| fields.get(key) == Some(&f))
+    };
+    let marks = match lifetimes {
+        true => &[CacheMark::Default, CacheMark::Long][..],
+        false => &[CacheMark::Default],
+    };
+    marks.iter().copied().find(said).map(|mark| (key, mark))
+}
+
+/// Whether a part, or one in a tool result, is a text with a cache mark.
+fn marked(part: &Content) -> bool {
+    match part {
+        Content::Text { cache, .. } => cache.is_some(),
+        Content::ToolResult { content, .. } => content.iter().any(marked),
+        _ => false,
+    }
+}
+
+/// The cache mark of each text of `parts` as `C`'s field of the part, among
+/// its own fields.
+// WARN: a mark in a format that marks no part is dropped here, silently.
+fn write_marks<C: Schema>(parts: &mut [Content]) {
+    for part in parts {
+        match part {
+            Content::Text { cache, native, .. } => {
+                if let Some((key, mark)) = cache.take().and_then(C::cache_field) {
+                    let mut fields = C::fields(native).clone();
+                    fields.insert(key.into(), mark);
+                    *native = C::native(fields);
+                }
+            }
+            Content::ToolResult { content, .. } => write_marks::<C>(content),
+            _ => {}
+        }
+    }
+}
+
+/// The cache mark each text of `parts` says in a field of `C`'s, as the
+/// kind's, the field out of the part's own.
+fn read_marks<C: Schema>(parts: &mut [Content]) {
+    for part in parts {
+        match part {
+            Content::Text { cache, native, .. } => {
+                if let Some((key, mark)) = C::cache_mark(C::fields(native)) {
+                    *cache = Some(mark);
+                    edit_native::<C, _>(native, |fields| fields.shift_remove(key));
+                }
+            }
+            Content::ToolResult { content, .. } => read_marks::<C>(content),
+            _ => {}
+        }
+    }
+}
+
+/// The cache marks `chat`'s texts say in `C`'s fields, as the kind's.
+pub(crate) fn lift_marks<C: Schema>(chat: &mut Input) {
+    for message in &mut chat.messages {
+        read_marks::<C>(&mut message.content);
+    }
+}
+
 /// `chat` without the parts in another format's shape and the messages in
-/// another format's role, each dropped.
+/// another format's role, each dropped, and each text's cache mark as
+/// `C`'s field of the part.
 pub(crate) fn own_shapes<C: Schema>(chat: &Input) -> Cow<'_, Input> {
     let foreign_role = |m: &Message| matches!(&m.role, Role::Native(n) if C::value(n).is_none());
-    let holds = |m: &Message| foreign_role(m) || m.content.iter().any(holds_foreign::<C>);
+    let holds = |m: &Message| {
+        foreign_role(m) || m.content.iter().any(|c| holds_foreign::<C>(c) || marked(c))
+    };
     if !chat.messages.iter().any(holds) {
         return Cow::Borrowed(chat);
     }
     let mut chat = chat.clone();
+    for message in &mut chat.messages {
+        write_marks::<C>(&mut message.content);
+    }
     chat.messages.retain_mut(|m| {
         // WARN: a message in another format's role is dropped here, silently.
         if foreign_role(m) {
@@ -150,16 +281,6 @@ pub(crate) fn check_usage(usage: &Usage, fields: UsageFields) -> Result<(), Faul
         return Err(unwritable_usage());
     }
     Ok(())
-}
-
-/// A provider's counts with each part within its whole: some report more
-/// reasoning than output, and an answer already given is not failed for it.
-pub(crate) fn parts_within_totals(mut usage: Usage) -> Usage {
-    usage.reasoning_tokens = usage.reasoning_tokens.min(usage.output_tokens);
-    usage.cached_input_tokens = usage.cached_input_tokens.min(usage.input_tokens);
-    let uncached = usage.input_tokens - usage.cached_input_tokens;
-    usage.cache_write_input_tokens = usage.cache_write_input_tokens.min(uncached);
-    usage
 }
 
 /// A provider's usage count at `v`: `None` if it says none (absent or
@@ -255,7 +376,49 @@ pub(crate) fn fits(delta: &Delta, block: &Block) -> bool {
         (Delta::Text(_), Block::Text)
             | (Delta::Arguments(_), Block::ToolCall { .. })
             | (Delta::Reasoning(_), Block::Reasoning)
+            | (Delta::Arguments(_), Block::GatewayCall { .. })
+            | (Delta::Result(_), Block::ToolResult { .. })
     )
+}
+
+/// The server a call the gateway ran is said to be of, in a format that
+/// names one (Responses' `server_label`, Anthropic's `server_name`): its
+/// reader takes such a call, with its result, back as the kind's tool call
+/// and result, and leaves a server's of another name as it is.
+pub(crate) const GATEWAY_SERVER: &str = "respan-gateway";
+
+/// Whether a block is a step the gateway ran: a call of its own, or the
+/// result after it.
+pub(crate) fn is_gateway_step(kind: &Block) -> bool {
+    matches!(kind, Block::GatewayCall { .. } | Block::ToolResult { .. })
+}
+
+/// The blocks of the steps the gateway ran, for an encoder whose format has
+/// no form for them: it leaves out every event of such a block, as if the
+/// step had not been shown.
+#[derive(Debug, Default)]
+pub(crate) struct GatewaySteps(Vec<u32>);
+
+impl GatewaySteps {
+    /// Whether `reply` is of such a step's block, which is left out.
+    pub fn leaves_out(&mut self, reply: &Output) -> bool {
+        let block = match reply {
+            Output::BlockStart { block, kind } if is_gateway_step(kind) => {
+                self.0.push(*block);
+                return true;
+            }
+            Output::BlockStart { .. } => return false,
+            Output::Delta { block, .. }
+            | Output::BlockEnd { block }
+            | Output::BlockFields { block, .. }
+            | Output::BlockNative { block, .. }
+            | Output::Signature {
+                block: Some(block), ..
+            } => *block,
+            _ => return false,
+        };
+        self.0.contains(&block)
+    }
 }
 
 /// Whether a reply shows the client something: not a start, usage, or the
@@ -286,13 +449,16 @@ pub(crate) fn encode_content<C: Schema>(content: &[Content]) -> Result<Value, Fa
 }
 
 /// Content of format `C` as parts: a string is one text part.
-pub(crate) fn decode_content<C: Schema>(v: &Value) -> Vec<Content> {
-    match v {
+pub(crate) fn decode_content<C: Schema>(v: &Value) -> Result<Vec<Content>, Fault> {
+    Ok(match v {
         Value::String(text) => vec![Content::from(text.as_str())],
-        Value::Array(parts) => parts.iter().map(decode_any_part::<C>).collect(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(decode_any_part::<C>)
+            .collect::<Result<_, _>>()?,
         Value::Null => Vec::new(),
         other => vec![Content::Native(C::native(other.clone()))],
-    }
+    })
 }
 
 /// A part as format `C` has it: text, a part in that format only, or what
@@ -314,11 +480,11 @@ fn encode_any_part<C: Schema>(c: &Content) -> Result<Value, Fault> {
 /// What the format reads of a part as the kind's ([`Schema::decode_part`]); a
 /// text part, whose other fields, such as a cache marker, are its `native`;
 /// or other content, which only a call in the format it is in can send.
-fn decode_any_part<C: Schema>(p: &Value) -> Content {
-    if let Some(part) = C::decode_part(p) {
-        return part;
+fn decode_any_part<C: Schema>(p: &Value) -> Result<Content, Fault> {
+    if let Some(part) = C::decode_part(p)? {
+        return Ok(part);
     }
-    match (p["type"].as_str(), p["text"].as_str()) {
+    Ok(match (p["type"].as_str(), p["text"].as_str()) {
         (Some("text"), Some(text)) => {
             let fields = p.as_object().into_iter().flatten();
             let fields = fields.filter(|(k, v)| *k != "type" && *k != "text" && says(v));
@@ -330,12 +496,12 @@ fn decode_any_part<C: Schema>(p: &Value) -> Content {
             part
         }
         _ => Content::Native(C::native(p.clone())),
-    }
+    })
 }
 
 /// A message of format `C` as a conversation keeps it: its other fields in
 /// its `native`.
-pub(crate) fn decode_message<C: Schema>(m: &Value, roles: &Names<Role>) -> Message {
+pub(crate) fn decode_message<C: Schema>(m: &Value, roles: &Names<Role>) -> Result<Message, Fault> {
     let name = m["role"].as_str().unwrap_or_default();
     let role = roles
         .value(name)
@@ -343,10 +509,10 @@ pub(crate) fn decode_message<C: Schema>(m: &Value, roles: &Names<Role>) -> Messa
     let fields = m.as_object().into_iter().flatten();
     let fields = fields.filter(|(k, v)| *k != "role" && *k != "content" && says(v));
     let mut message = Message::new(role, "");
-    message.content = decode_content::<C>(&m["content"]);
+    message.content = decode_content::<C>(&m["content"])?;
     let fields: Map<_, _> = fields.map(|(k, v)| (k.clone(), v.clone())).collect();
     message.native = C::native(fields);
-    message
+    Ok(message)
 }
 
 /// Leave a message no `native` if it says nothing the kind has no form for.
@@ -429,48 +595,190 @@ pub(crate) fn each_tool(
     (v.is_null() || v.is_array()).then_some(out)
 }
 
-/// A web search of `C`, `fields` its native.
-pub(crate) fn read_search<C: Schema>(fields: Map<String, Value>) -> ProviderTool {
+/// A web search of `C`: what the kind says of it, and `fields` its native.
+pub(crate) fn search_of<C: Schema>(
+    allowed_domains: Vec<String>,
+    blocked_domains: Vec<String>,
+    user_location: Option<Location>,
+    fields: Map<String, Value>,
+) -> ProviderTool {
     ProviderTool::WebSearch {
+        allowed_domains,
+        blocked_domains,
+        user_location,
         native: C::native(fields),
     }
 }
 
-/// The fields of a provider tool to write in `C`: a web search's own,
-/// its hints among them.
-pub(crate) fn write_search<C: Schema>(tool: &ProviderTool) -> Result<Map<String, Value>, Fault> {
-    let ProviderTool::WebSearch { native } = tool else {
-        return Err(untranslatable(
-            "a provider tool this format has no form for",
-        ));
+/// The list of strings at `key` of `fields`, out of them; one of another
+/// shape stays there.
+pub(crate) fn take_strings(fields: &mut Map<String, Value>, key: &str) -> Vec<String> {
+    let strings = fields.get(key).and_then(Value::as_array).and_then(|a| {
+        a.iter()
+            .map(|s| s.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+    });
+    if strings.is_some() {
+        fields.shift_remove(key);
+    }
+    strings.unwrap_or_default()
+}
+
+/// The approximate `user_location` of `fields`, out of them, its parts at
+/// its top or, `nested`, under `approximate`; one that says more stays.
+pub(crate) fn take_location(fields: &mut Map<String, Value>, nested: bool) -> Option<Location> {
+    let place = fields.get("user_location")?;
+    let parts = if nested { &place["approximate"] } else { place };
+    let outer: &[&str] = if nested {
+        &["type", "approximate"]
+    } else {
+        &[]
+    };
+    let known = ["type", "city", "region", "country", "timezone"];
+    let plain = place["type"] == "approximate"
+        && (!nested || only(place, outer))
+        && only(parts, if nested { &known[1..] } else { &known })
+        && known[1..]
+            .iter()
+            .all(|k| parts.get(*k).is_none_or(Value::is_string));
+    if !plain {
+        return None;
+    }
+    let part = |k: &str| parts[k].as_str().map(str::to_owned);
+    let mut location = Location::default();
+    location.city = part("city");
+    location.region = part("region");
+    location.country = part("country");
+    location.timezone = part("timezone");
+    fields.shift_remove("user_location");
+    Some(location)
+}
+
+/// `location` as an approximate `user_location`, its parts at its top or,
+/// `nested`, under `approximate`.
+pub(crate) fn location_value(location: &Location, nested: bool) -> Value {
+    let mut parts = Map::new();
+    for (key, part) in [
+        ("city", &location.city),
+        ("region", &location.region),
+        ("country", &location.country),
+        ("timezone", &location.timezone),
+    ] {
+        set(&mut parts, key, part.clone().map(Into::into));
+    }
+    match nested {
+        true => json!({ "type": "approximate", "approximate": parts }),
+        false => {
+            parts.insert("type".into(), "approximate".into());
+            parts.into()
+        }
+    }
+}
+
+/// The fields of a provider tool to write in `C` beside what the kind says
+/// of it: its own, a search's hints among them.
+pub(crate) fn provided_fields<C: Schema>(tool: &ProviderTool) -> Result<Map<String, Value>, Fault> {
+    let native = match tool {
+        ProviderTool::WebSearch { native, .. }
+        | ProviderTool::CodeExecution { native }
+        | ProviderTool::UrlFetch { native } => native,
+        _ => return Err(no_such_tool()),
     };
     Ok(C::fields(native).clone())
 }
 
-/// `key` of `input`'s `native`, out of it if it is a string; one of another
-/// type stays there.
-pub(crate) fn take_text<C: Schema>(input: &mut Input, key: &str) -> Option<String> {
-    take_native::<C, _>(&mut input.native, key, |v| v.as_str().map(str::to_owned))
+/// The refusal of a provider tool the format written has no form for.
+pub(crate) fn no_such_tool() -> Fault {
+    untranslatable("a provider tool this format has no form for")
 }
 
-/// Moves `tool`'s boolean `strict`, which OpenAI's formats say the same way,
-/// out of its `native`; one that is no boolean stays there.
-pub(crate) fn take_strict<C: Schema>(tool: &mut Tool) {
-    if let Some(strict) = take_native::<C, _>(&mut tool.native, "strict", Value::as_bool) {
-        tool.strict = Some(strict);
+/// The tools `allowed` names, each by `name`, and whether it says a call is
+/// `required` (else `auto`); `None` if it says more.
+pub(crate) fn allowed_choice(
+    allowed: &Value,
+    name: fn(&Value) -> Option<&str>,
+) -> Option<ToolChoice> {
+    if !only(allowed, &["mode", "tools"]) {
+        return None;
+    }
+    let required = match allowed["mode"].as_str()? {
+        "auto" => false,
+        "required" => true,
+        _ => return None,
+    };
+    let names = allowed["tools"]
+        .as_array()?
+        .iter()
+        .map(|t| name(t).map(Into::into));
+    Some(ToolChoice::Allowed {
+        names: names.collect::<Option<_>>()?,
+        required,
+    })
+}
+
+/// An image detail as OpenAI names it, `low` or `high`; `auto`, its
+/// default, says nothing.
+pub(crate) fn openai_detail(name: &Value) -> Option<Detail> {
+    match name.as_str()? {
+        "low" => Some(Detail::Low),
+        "high" => Some(Detail::High),
+        _ => None,
     }
 }
 
-/// Turns a provider's running usage totals into increments.
-#[derive(Debug, Default)]
-pub(crate) struct Totals(Usage);
+/// OpenAI's name of `detail`: its highest, `high`, for `Max`, and none for
+/// `Medium`.
+pub(crate) fn openai_detail_name(detail: Detail) -> Option<&'static str> {
+    match detail {
+        Detail::Low => Some("low"),
+        Detail::High | Detail::Max => Some("high"),
+        _ => None,
+    }
+}
 
-impl Totals {
-    /// What `total` adds to the totals seen so far; usage only grows.
-    pub fn increment(&mut self, total: &Usage) -> Usage {
-        let step = total.saturating_sub(&self.0);
-        self.0 += &step;
-        step
+/// Reads request fields shared by Chat Completions and Responses.
+pub(crate) fn read_openai_options<C: Schema>(input: &mut Input) {
+    input.user = take_text::<C>(input, "user");
+    input.options.safety_identifier = take_text::<C>(input, "safety_identifier");
+    input.options.service_tier = take_text::<C>(input, "service_tier");
+    input.options.prompt_cache_key = take_text::<C>(input, "prompt_cache_key");
+    input.options.prompt_cache_retention = take_text::<C>(input, "prompt_cache_retention");
+    input.options.prompt_cache_options =
+        take_native::<C, _>(&mut input.native, "prompt_cache_options", |v| {
+            v.as_object().cloned()
+        });
+}
+
+/// Writes request fields shared by Chat Completions and Responses.
+pub(crate) fn write_openai_options(input: &Input, body: &mut Map<String, Value>) {
+    let options = &input.options;
+    for (key, value) in [
+        ("user", &input.user),
+        ("safety_identifier", &options.safety_identifier),
+        ("service_tier", &options.service_tier),
+        ("prompt_cache_key", &options.prompt_cache_key),
+        ("prompt_cache_retention", &options.prompt_cache_retention),
+    ] {
+        set(body, key, value.clone().map(Into::into));
+    }
+    set(
+        body,
+        "prompt_cache_options",
+        options.prompt_cache_options.clone().map(Value::Object),
+    );
+}
+
+/// `key` of `input`'s `native`, out of it if it is a string; one of another
+/// type stays there.
+fn take_text<C: Schema>(input: &mut Input, key: &str) -> Option<String> {
+    take_native::<C, _>(&mut input.native, key, |v| v.as_str().map(str::to_owned))
+}
+
+/// Moves `tool`'s boolean `strict`, which OpenAI's formats and Anthropic say
+/// the same way, out of its `native`; one that is no boolean stays there.
+pub(crate) fn take_strict<C: Schema>(tool: &mut Tool) {
+    if let Some(strict) = take_native::<C, _>(&mut tool.native, "strict", Value::as_bool) {
+        tool.strict = Some(strict);
     }
 }
 
@@ -535,14 +843,14 @@ pub(crate) const FAILED_RESULT_PREFIX: &str = "Error: ";
 
 /// A request carrying `what` cannot be sent in another format.
 pub(crate) fn untranslatable(what: &str) -> Fault {
-    Fault::bad_request(format!("{what} cannot be translated to another format yet"))
+    faults::unsupported(format!("{what} cannot be translated to another format yet"))
 }
 
-/// A 502 for content the client's format cannot write anew, such as a tool call.
+/// Content the client's format cannot write anew, such as a tool call.
 pub(crate) fn unwritable_content() -> Fault {
-    Fault::new("the response holds content that cannot yet be written anew in this format")
-        .with(ErrorCode("untranslatable".into()))
-        .with(Status(StatusCode::BAD_GATEWAY))
+    faults::untranslatable(
+        "the response holds content that cannot yet be written anew in this format",
+    )
 }
 
 /// A stream that ended before its end event, unless it is `done`.
@@ -582,7 +890,7 @@ pub(crate) fn set(v: &mut Map<String, Value>, key: &str, value: Option<Value>) {
     };
 }
 
-/// An effort as vendors name it: `none` (thinking off) to `xhigh`, refused
+/// An effort as vendors name it: `none` (thinking off) to `max`, refused
 /// for one this format has no name for.
 pub(crate) fn effort_name(effort: Effort) -> Result<&'static str, Fault> {
     Ok(match effort {
@@ -592,6 +900,7 @@ pub(crate) fn effort_name(effort: Effort) -> Result<&'static str, Fault> {
         Effort::Medium => "medium",
         Effort::High => "high",
         Effort::XHigh => "xhigh",
+        Effort::Max => "max",
         _ => return Err(untranslatable("a reasoning effort with no name")),
     })
 }
@@ -672,19 +981,4 @@ pub(crate) fn edit_native<C: Schema, T>(
     let edited = edit(&mut fields);
     *native = C::native(fields);
     edited
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_totals_become_increments() {
-        let mut totals = Totals::default();
-        let total = |n| Usage::new(0, n);
-        assert_eq!(totals.increment(&total(1)).output_tokens, 1);
-        assert_eq!(totals.increment(&total(3)).output_tokens, 2);
-        assert!(totals.increment(&total(3)).is_empty());
-        assert!(totals.increment(&total(2)).is_empty(), "never negative");
-    }
 }

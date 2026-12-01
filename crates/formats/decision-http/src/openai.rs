@@ -11,7 +11,7 @@ const MAX_QUESTIONS: usize = 400;
 
 type Key = crate::Own<OpenAiDecisions>;
 
-/// OpenAI's decisions contract, as Azure OpenAI serves it: a client's
+/// OpenAI's decisions contract, as Azure serves it: a client's
 /// `POST` to its path (`/v1/decisions` unless [`OpenAiDecisions::serving`]
 /// says another), and a provider called at `/decisions`.
 ///
@@ -109,24 +109,11 @@ impl Format<ClientIo, Input, Output> for OpenAiDecisions {
     }
 
     fn bind(&self, io: ClientIo) -> Result<Connection<Input, Output>, Fault> {
-        Ok(io.with_error(refusal).bind(
-            |_| {
-                Box::new(|raw: Bytes, out: &mut Vec<Input>| {
-                    out.push(decode_request(&raw)?);
-                    Ok(())
-                })
-            },
-            |reply| {
-                let mut head = reply.head();
-                let json = HeaderValue::from_static("application/json");
-                head.headers.insert(CONTENT_TYPE, json);
-                // An answer is written as the client asked its question.
-                let asked = serde_json::from_slice::<Value>(reply.request().body());
-                let asked = asked.unwrap_or_default()["questions"].clone();
-                let encoder = All::new(move |e: &[Output]| encode_response(e, &asked));
-                Ok(reply.write(head, Box::new(encoder)))
-            },
-        ))
+        serve(io, refusal, decode_request, |events, request| {
+            // An answer is written as the client asked its question.
+            let asked = serde_json::from_slice::<Value>(request).unwrap_or_default();
+            encode_response(events, &asked["questions"])
+        })
     }
 }
 
@@ -149,31 +136,13 @@ impl Format<ProviderIo, Output, Input> for OpenAiDecisions {
     /// A call: a `POST` of the whole request to `/decisions`, its answer
     /// read against the questions it sent.
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(io.with_refusal(read_provider_error).bind(
-            move |head, input: Option<&Input>| {
-                let input = input.ok_or_else(|| {
-                    Fault::config(format!("{OPENAI} does not accept streaming inputs"))
-                })?;
-                head.method = Method::POST;
-                set_path(head, PATH)?;
-                let json = HeaderValue::from_static("application/json");
-                head.headers.insert(CONTENT_TYPE, json);
-                let body = to_bytes(&encode_request(input)?)?;
-                Ok(Box::new(move |_: &Input, out: &mut Vec<Bytes>| {
-                    out.push(body.clone());
-                    Ok(())
-                }) as Box<dyn Encoder<Input>>)
-            },
-            |_, sent| {
-                let sent = serde_json::from_slice::<Value>(sent.body()).unwrap_or_default();
-                let asked = sent["questions"].as_array().cloned().unwrap_or_default();
-                Some(
-                    Box::new(Whole::new(move |raw: Bytes, out: &mut Vec<Output>| {
-                        decode_response(&raw, &asked, out)
-                    })) as Box<dyn Decoder<Output>>,
-                )
-            },
-        ))
+        call(io, OPENAI, encode_request, |sent| {
+            let sent = serde_json::from_slice::<Value>(sent.body()).unwrap_or_default();
+            let asked = sent["questions"].as_array().cloned().unwrap_or_default();
+            Box::new(Whole::new(move |raw: Bytes, out: &mut Vec<Output>| {
+                decode_response(&raw, &asked, out)
+            }))
+        })
     }
 }
 
@@ -223,7 +192,7 @@ fn ids(questions: &[Value]) -> Vec<String> {
 
 /// Whether `v` is evidence: a text, or user messages of text and image
 /// parts, each image at a URL.
-fn is_evidence(v: &Value) -> bool {
+pub(crate) fn is_evidence(v: &Value) -> bool {
     let part = |p: &Value| match p["type"].as_str() {
         Some("input_text") => p["text"].is_string(),
         Some("input_image") => p["image_url"].is_string() && p.get("file_id").is_none(),
@@ -341,6 +310,7 @@ fn decode_question(id: String, v: Value) -> Result<Question, Fault> {
 /// The call of `input`: its state as the evidence, as JSON text if it is
 /// none, as of a client of another format; each question named for its id.
 fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
+    refuse_media(input, OPENAI)?;
     let mut questions = Vec::with_capacity(input.questions.len());
     for q in &input.questions {
         let mut v = Map::new();
@@ -566,6 +536,15 @@ mod tests {
     }
 
     #[test]
+    fn media_evidence_of_another_format_is_refused() {
+        let mut own = Map::new();
+        own.insert("input".into(), json!([{"type": "image", "data": "aGk="}]));
+        let mut input = Input::new(json!("s"), vec![Question::new("q", Ask::Noul)]);
+        input.native = Native::json::<crate::Own<crate::GeminiDecisions>>(own);
+        assert!(encode_request(&input).is_err_and(|f| f.is(FaultKind::Client)));
+    }
+
+    #[test]
     fn a_question_of_another_formats_own_type_is_dropped() {
         for own in [
             json!({"type": "date", "instructions": "When?"}),
@@ -660,7 +639,7 @@ mod tests {
         ]});
         let asked = call["questions"].as_array().cloned().unwrap_or_default();
         let events = events_of(&answers, &asked).expect("events");
-        let written = super::super::encode_response(&events).expect("body");
+        let written = super::super::encode_response(&events, &Asked::new(b"{}")).expect("body");
         let written: Value = serde_json::from_slice(&written).unwrap_or_default();
         assert_eq!(written["answers"]["tone"]["choice"], "calm");
         assert_eq!(

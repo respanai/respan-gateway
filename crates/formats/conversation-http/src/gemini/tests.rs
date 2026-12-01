@@ -60,7 +60,7 @@ fn uri(path: &str) -> http::Uri {
 }
 
 fn written(body: Value, edit: impl FnOnce(&mut Input)) -> Result<Value, Fault> {
-    let mut chat = GeminiGenerate.decode_json(&body);
+    let mut chat = GeminiGenerate.decode_json(&body).expect("read");
     edit(&mut chat);
     Ok(GeminiGenerate.encode_request(&chat)?.into())
 }
@@ -139,7 +139,7 @@ fn a_request_reads_as_the_conversation_it_says_and_writes_back() {
         "generationConfig": { "temperature": 0.5, "topP": 0.9, "maxOutputTokens": 50,
             "stopSequences": ["END"], "candidateCount": 1 },
     });
-    let chat = GeminiGenerate.decode_json(&body);
+    let chat = GeminiGenerate.decode_json(&body).expect("read");
     assert!(chat.native.is_empty(), "{:?}", chat.native);
     assert_eq!(chat.messages[0].role, Role::System);
     assert_eq!(chat.messages[0].text(), "be brief");
@@ -235,18 +235,18 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
             { "videoMetadata": { "startOffset": "1s" }, "fileData": { "mimeType": "video/mp4", "fileUri": "gs://v" } },
         ] }],
         "safetySettings": [{ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" }],
-        "tools": [{ "codeExecution": {} }],
+        "tools": [{ "googleMaps": {} }],
         "toolConfig": { "functionCallingConfig": { "mode": "VALIDATED" } },
-        "generationConfig": { "seed": 3, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
+        "generationConfig": { "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
     });
-    let chat = GeminiGenerate.decode_json(&body);
+    let chat = GeminiGenerate.decode_json(&body).expect("read");
     let native = GeminiGenerate::fields(&chat.native);
     for key in ["safetySettings", "tools", "toolConfig", "generationConfig"] {
         assert!(native.contains_key(key), "{key}");
     }
     assert_eq!(
         native["generationConfig"],
-        json!({ "seed": 3, "thinkingConfig": { "thinkingBudget": -1 } })
+        json!({ "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 } })
     );
     assert_eq!(chat.options.temperature, Some(1.0));
     assert!(matches!(chat.messages[0].content[1], Content::Native(..)));
@@ -255,7 +255,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     assert_eq!(back["tools"], body["tools"]);
     assert_eq!(back["toolConfig"], body["toolConfig"]);
     assert_eq!(back["contents"], body["contents"]);
-    assert_eq!(back["generationConfig"]["seed"], 3);
+    assert_eq!(back["generationConfig"]["responseLogprobs"], true);
     assert_eq!(back["generationConfig"]["temperature"], 1.0);
 }
 
@@ -275,7 +275,7 @@ fn media_reads_by_its_mime_type_and_writes_as_it_came() {
         { "inlineData": { "mimeType": "audio/wav", "data": "aGk=" } },
         { "fileData": { "mimeType": "application/pdf", "fileUri": "https://x/y.pdf" } },
     ] }] });
-    let chat = GeminiGenerate.decode_json(&body);
+    let chat = GeminiGenerate.decode_json(&body).expect("read");
     let parts = &chat.messages[0].content;
     assert!(matches!(parts[0], Content::Image(..)));
     assert!(matches!(parts[1], Content::Audio(..)));
@@ -336,7 +336,9 @@ fn results_of_one_turn_are_one_content_and_name_their_tools() {
             { "type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "r.pdf" }] },
         { "type": "function_call_output", "call_id": "b", "output": [text(r#"{"ok":true}"#)] },
     ] });
-    let chat = crate::responses::OpenAiResponses.decode_json(&body);
+    let chat = crate::responses::OpenAiResponses
+        .decode_json(&body)
+        .expect("read");
     let written = GeminiGenerate.encode_request(&chat).expect("written");
     assert_eq!(
         written["contents"][2]["parts"],
@@ -356,7 +358,7 @@ fn structured_output_is_a_mime_type_and_a_schema() {
     let body = json!({ "contents": [{ "parts": [{ "text": "x" }] }],
         "generationConfig": { "responseMimeType": "application/json",
             "responseSchema": { "type": "OBJECT", "properties": { "a": { "type": "INTEGER" } } } } });
-    let chat = GeminiGenerate.decode_json(&body);
+    let chat = GeminiGenerate.decode_json(&body).expect("read");
     assert!(chat.native.is_empty());
     assert_eq!(
         chat.options.response_format,
@@ -364,6 +366,7 @@ fn structured_output_is_a_mime_type_and_a_schema() {
             name: "response".into(),
             description: None,
             schema: schema.clone(),
+            strict: None,
         })
     );
     let back = written(body, |_| {}).expect("a request");
@@ -374,7 +377,7 @@ fn structured_output_is_a_mime_type_and_a_schema() {
     );
     let json_object = json!({ "contents": [{ "parts": [{ "text": "x" }] }],
         "generationConfig": { "responseMimeType": "application/json" } });
-    let chat = GeminiGenerate.decode_json(&json_object);
+    let chat = GeminiGenerate.decode_json(&json_object).expect("read");
     assert_eq!(
         chat.options.response_format,
         Some(respan_gateway_conversation::ResponseFormat::JsonObject)
@@ -443,8 +446,8 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
-            reasoning_tokens: 3
+            reasoning_tokens: 3,
+            ..Usage::default()
         }
     );
     let words: Vec<_> = events
@@ -458,7 +461,11 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
         })
         .collect();
     assert_eq!(words, [(0, "Hel"), (0, "lo"), (0, "!")]);
-    assert!(matches!(&events[0], Output::Start(s) if s.id == "r1" && s.model == "gemini-x"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Output::Start(s) if s.id == "r1" && s.model == "gemini-x"))
+    );
     assert!(events.contains(&Output::finished(Finish::Stop)));
     assert_eq!(
         events
@@ -473,6 +480,22 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
 fn a_stream_that_ends_without_a_finish_was_cut() {
     let cut = decode(&[text_chunk("Hel")]);
     assert!(cut.is_err());
+}
+
+#[test]
+fn a_native_chunk_cannot_bypass_a_filter_that_edits_its_text() {
+    let mut events = decode(&[last_chunk("upstream text", "STOP")]).expect("events");
+    let text = events.iter_mut().find_map(|event| match event {
+        Output::Delta {
+            delta: Delta::Text(text),
+            ..
+        } => Some(text),
+        _ => None,
+    });
+    *text.expect("text delta") = "filtered text".into();
+    let stream = stream_of(&events).expect("stream");
+    assert!(stream.contains("filtered text"));
+    assert!(!stream.contains("upstream text"));
 }
 
 #[test]
@@ -514,7 +537,14 @@ fn a_function_call_is_a_tool_block_and_stop_with_it_is_a_tool_use() {
     // Each signature is the kind's, over its part's block.
     assert!(events.contains(&Output::signature(Some(1), "s")));
     assert!(events.contains(&Output::signature(Some(2), "t")));
-    assert_eq!(decode_body(&chunk), events);
+    assert_eq!(
+        decode_body(&chunk),
+        events
+            .iter()
+            .filter(|e| super::decode::Chunk::of(e).is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    );
 
     // A Chat client has them in `extra_content`: the call's on its entry, the
     // text's on the message, whole and streamed.
@@ -533,6 +563,7 @@ fn a_function_call_is_a_tool_block_and_stop_with_it_is_a_tool_use() {
         .iter()
         .try_for_each(|e| stream.encode(e, &mut frames))
         .expect("a stream");
+    stream.end(Ok(()), &mut frames).expect("end of stream");
     let text: String = frames.iter().map(|f| String::from_utf8_lossy(f)).collect();
     let deltas: Vec<Value> = text
         .split("\n\n")
@@ -554,7 +585,7 @@ fn a_function_call_is_a_tool_block_and_stop_with_it_is_a_tool_use() {
         { "role": "user", "content": "go" }, message,
     ] });
     let back = GeminiGenerate
-        .encode_request(&chat.decode_json(&turn))
+        .encode_request(&chat.decode_json(&turn).expect("read"))
         .expect("a request");
     let parts = &Value::from(back)["contents"][1]["parts"];
     assert_eq!(parts[0]["thoughtSignature"], "t");
@@ -640,8 +671,8 @@ fn a_stream_is_written_a_response_per_delta_and_a_last_with_the_finish() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
             reasoning_tokens: 3,
+            ..Usage::default()
         }),
         Output::finished(Finish::ToolUse),
     ];
@@ -759,18 +790,25 @@ fn a_json_array_element_joins_the_data_lines_of_its_event() {
 }
 
 #[test]
-fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
+fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_own() {
     use respan_gateway_conversation::{Effort, Reasoning};
     for level in ["minimal", "low", "medium", "high"] {
         let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
             "generationConfig": { "thinkingConfig": { "thinkingLevel": level } } });
-        let chat = GeminiGenerate.decode_json(&v);
+        let chat = GeminiGenerate.decode_json(&v).expect("read");
         assert!(chat.options.reasoning.is_some(), "{level}");
         assert_eq!(written(v.clone(), |_| {}).ok(), Some(v), "{level}");
     }
     let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
         "generationConfig": { "thinkingConfig": { "thinkingLevel": "max" } } });
-    assert!(GeminiGenerate.decode_json(&v).options.reasoning.is_none());
+    assert!(
+        GeminiGenerate
+            .decode_json(&v)
+            .expect("read")
+            .options
+            .reasoning
+            .is_none()
+    );
     assert_eq!(written(v.clone(), |_| {}).ok(), Some(v));
     let one = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }] });
     let sent = written(one, |c| {
@@ -778,7 +816,7 @@ fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
     });
     assert_eq!(
         sent.ok().map(|v| v["generationConfig"].clone()),
-        Some(json!({ "thinkingConfig": { "thinkingLevel": "high" } }))
+        Some(json!({ "thinkingConfig": { "thinkingLevel": "xhigh" } }))
     );
 }
 
@@ -828,4 +866,89 @@ fn a_chats_effort_is_the_thinking_its_gemini_has() {
         effort_thinking("gemini-2.5-flash", "xhigh").ok(),
         Some(budget(4096, true))
     );
+}
+
+#[test]
+fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
+    let read = |part: Value| {
+        let body = json!({"contents": [{"role": "user", "parts": [part]}]});
+        GeminiGenerate.decode_request(Bytes::from(body.to_string()))
+    };
+    let inline = |data: &str| json!({"inlineData": {"mimeType": "image/png", "data": data}});
+    let cases = [
+        (inline("aGVsbG8"), Ok(b"hello".to_vec())),
+        (
+            inline("not*base64!"),
+            Err("`inlineData.data` is not valid base64"),
+        ),
+        (
+            json!({"inlineData": {"data": "aGVsbG8="}}),
+            Err("`inlineData.mimeType` is required"),
+        ),
+    ];
+    let bytes = |chat: &Input| match chat.messages[0].content.first() {
+        Some(Content::Image(m) | Content::Audio(m) | Content::Document(m)) => match &m.source {
+            MediaSource::Bytes(bytes) => bytes.to_vec(),
+            other => panic!("{other:?}"),
+        },
+        Some(Content::ToolResult { content, .. }) => match content.first() {
+            Some(Content::Image(m)) => match &m.source {
+                MediaSource::Bytes(bytes) => bytes.to_vec(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    for (part, read_as) in cases {
+        let said = part.to_string();
+        match (read(part), read_as) {
+            (Ok(chat), Ok(expected)) => assert_eq!(bytes(&chat), expected, "{said}"),
+            (Err(fault), Err(refusal)) => assert_eq!(fault.message(), refusal, "{said}"),
+            (read, _) => panic!("{said}: {read:?}"),
+        }
+    }
+}
+
+/// Gemini has no part for a call the gateway ran: a client of it gets what
+/// it got before such calls were shown.
+#[test]
+fn a_call_the_gateway_ran_and_its_result_are_left_out() {
+    let reply = |ran: bool| {
+        let text = |block: u32, text: &str| {
+            [
+                Output::block_start(block, Block::Text),
+                Output::text(block, text),
+                Output::block_end(block),
+            ]
+        };
+        let mut events = vec![Output::start("r1", "gemini-x")];
+        events.extend(text(0, "Looking."));
+        if ran {
+            let call = Block::GatewayCall {
+                id: "call_1".into(),
+                name: "gh__search".into(),
+            };
+            let result = Block::ToolResult {
+                id: "call_1".into(),
+                is_error: true,
+            };
+            events.extend([
+                Output::block_start(1, call),
+                Output::arguments(1, "{}"),
+                Output::block_end(1),
+                Output::block_start(2, result),
+                Output::result(2, "no access"),
+                Output::block_end(2),
+            ]);
+        }
+        events.extend(text(3, "Done."));
+        events.push(Output::usage(Usage::new(3, 2)));
+        events.push(Output::finished(Finish::Stop));
+        events
+    };
+    let stream = |ran| stream_of(&reply(ran)).expect("a stream");
+    assert_eq!(stream(true), stream(false));
+    let body = |ran| body_of(&reply(ran)).expect("a body");
+    assert_eq!(body(true), body(false));
 }

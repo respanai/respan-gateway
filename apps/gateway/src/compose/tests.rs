@@ -1,4 +1,4 @@
-use mockllm::{Answer, FakeAnthropic, FakeOpenAi};
+use mockllm::{Answer, FakeAnthropic, FakeGemini, FakeOpenAi};
 use respan_gateway_http::Body;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::{self, StatusCode};
@@ -6,6 +6,8 @@ use respan_gateway_http::http_body_util::BodyExt;
 
 use super::*;
 use crate::App;
+
+mod gemini_wire;
 
 /// Hand `req` to `gateway` as an HTTP server does: whole.
 async fn serve(
@@ -141,7 +143,7 @@ async fn a_vendor_routes_its_models_with_its_key() {
 }
 
 #[tokio::test]
-async fn several_chat_choices_are_refused_before_calling_any_provider() {
+async fn several_chat_choices_are_supported_only_on_chat_completions() {
     let openai = FakeOpenAi::start().await;
     let anthropic = FakeAnthropic::start().await;
     let text = format!(
@@ -154,7 +156,6 @@ async fn several_chat_choices_are_refused_before_calling_any_provider() {
         ("anthropic/claude-sonnet-4-5", "2"),
         ("anthropic/claude-sonnet-4-5", "2.0"),
         ("anthropic/claude-sonnet-4-5", "2e0"),
-        ("openai/gpt-4.1-mini", "2"),
     ] {
         let body = format!(
             r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}],"n":{n}}}"#
@@ -187,6 +188,36 @@ async fn several_chat_choices_are_refused_before_calling_any_provider() {
             .get("n")
             .is_none()
     );
+
+    for stream in [false, true] {
+        openai.answer(Answer::text("hi"));
+        let request = serde_json::json!({"model":"openai/gpt-4.1-mini","messages":[{"role":"user","content":"hi"}],"n":2,"stream":stream});
+        let (response, _) =
+            serve(&gateway, post("/v1/chat/completions", request.to_string())).await;
+        let (status, _, body) = read_whole(response).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("response body");
+        let text = std::str::from_utf8(&body).expect("UTF-8");
+        let events: Vec<serde_json::Value> = if stream {
+            assert!(text.contains("data: [DONE]"));
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        } else {
+            vec![serde_json::from_str(text).expect("OpenAI response")]
+        };
+        let indices: std::collections::BTreeSet<_> = events
+            .iter()
+            .flat_map(|event| event["choices"].as_array().into_iter().flatten())
+            .filter_map(|choice| choice["index"].as_u64())
+            .collect();
+        assert_eq!(indices, [0, 1].into());
+    }
+    gateway.idle().await;
+    for request in openai.requests() {
+        assert_eq!(request.object().expect("request JSON")["n"], 2);
+    }
 }
 
 #[tokio::test]
@@ -265,7 +296,7 @@ fn plan(text: &str) -> Result<Plan, String> {
 #[test]
 fn a_vendor_is_every_format_it_speaks() {
     let plan = plan(
-        "providers = { openai = { vendor = \"openai\", key = \"sk\" }, gemini = { vendor = \"gemini\", key = \"AIza\", formats = { gemini-generate = \"http://g.test/v1beta\", openai-chat = \"http://g.test/v1beta/openai\", gemini-live = \"http://g.test\", openai-images = \"http://g.test/v1beta/openai\", gemini-veo = \"http://g.test/v1beta\", openai-embeddings = \"http://g.test/v1beta/openai\" } } }\n",
+        "providers = { openai = { vendor = \"openai\", key = \"sk\" }, gemini = { vendor = \"gemini\", key = \"AIza\", formats = { gemini-generate = \"http://g.test/v1beta\", openai-chat = \"http://g.test/v1beta/openai\", gemini-live = \"http://g.test\", openai-images = \"http://g.test/v1beta/openai\", gemini-omni = \"http://g.test/v1beta\", openai-embeddings = \"http://g.test/v1beta/openai\" } } }\n",
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let entries = |i: usize| -> Vec<(String, String, String)> {
@@ -286,11 +317,6 @@ fn a_vendor_is_every_format_it_speaks() {
             entry(
                 "openai-realtime",
                 "openai:openai-realtime",
-                "wss://api.openai.com/v1"
-            ),
-            entry(
-                "responses-ws",
-                "openai:responses-ws",
                 "wss://api.openai.com/v1"
             ),
             entry(
@@ -340,7 +366,7 @@ fn a_vendor_is_every_format_it_speaks() {
                 "gemini:openai-images",
                 "http://g.test/v1beta/openai"
             ),
-            entry("gemini-veo", "gemini:gemini-veo", "http://g.test/v1beta"),
+            entry("gemini-omni", "gemini:gemini-omni", "http://g.test/v1beta"),
             entry(
                 "openai-embeddings",
                 "gemini:openai-embeddings",
@@ -363,7 +389,7 @@ fn a_vendor_is_every_format_it_speaks() {
     assert_eq!(header(1, 4, "x-goog-api-key").as_deref(), Some("AIza"));
     assert!(plan.upstreams.iter().all(|u| u.own_key));
     // Served by default: the chat formats, each chat, media, realtime and
-    // decision client format, and Responses over WebSocket.
+    // decision client format.
     assert_eq!(
         plan.serve,
         [
@@ -378,14 +404,15 @@ fn a_vendor_is_every_format_it_speaks() {
             "openai-videos",
             "openai-embeddings",
             "gemini-generate",
+            "gemini-embeddings",
             "gemini-images",
             "gemini-live",
             "mistral-realtime",
             "phonic-sts",
-            "gemini-veo",
+            "gemini-omni",
             "decisions",
             "openai-decisions",
-            "responses-ws"
+            "gemini-decisions"
         ]
     );
 }
@@ -421,8 +448,7 @@ fn a_key_goes_where_its_own_vendor_takes_it() {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     };
-    assert_eq!(auth(0, "api-key").as_deref(), Some("a"));
-    assert_eq!(auth(0, "authorization"), None);
+    assert_eq!(auth(0, "authorization").as_deref(), Some("Bearer a"));
     assert_eq!(auth(1, "authorization").as_deref(), Some("Bearer o"));
     assert_eq!(auth(2, "authorization").as_deref(), Some("Bearer p"));
     // A vendor's dialect is no format of its own.
@@ -515,13 +541,11 @@ fn client_keys_are_literal_or_from_the_environment_and_named() {
 }
 
 #[test]
-fn two_providers_of_a_session_format_no_other_translates_are_an_error() {
-    let text = "providers = { openai = { vendor = \"openai\", key = \"k\" }, responses = { formats = \"responses-ws\", base_url = \"wss://x.test/v1\" } }\n";
+fn two_providers_of_passthrough_are_an_error() {
+    let text = "providers = { a = { formats = \"passthrough\", base_url = \"https://a.test\" }, b = { formats = \"passthrough\", base_url = \"https://b.test\" } }\nformats = [\"passthrough\"]\n";
     assert_eq!(
         plan(text).err().as_deref(),
-        Some(
-            "formats: responses-ws needs exactly one provider of that format; openai, responses all speak it"
-        )
+        Some("formats: passthrough needs exactly one provider of that format; a, b all speak it")
     );
     // A realtime session goes to any provider of the kind.
     let text = "providers = { openai = { vendor = \"openai\", key = \"k\" }, realtime = { formats = \"openai-realtime\", base_url = \"wss://x.test/v1\" } }\nformats = [\"openai-realtime\", \"gemini-live\"]\n";
@@ -595,9 +619,9 @@ fn a_session_provider_is_websocket_and_its_clients_go_to_it_alone() {
     assert!(resolve(lone).is_ok(), "{:?}", resolve(lone).err());
     let cases = [
         (
-            "providers = { p = { formats = \"openai-chat\", base_url = \"http://x.test\" } }\nformats = [\"responses-ws\"]\n"
+            "providers = { p = { formats = \"openai-chat\", base_url = \"http://x.test\" } }\nformats = [\"passthrough\"]\n"
                 .to_owned(),
-            "formats: responses-ws needs exactly one provider of that format",
+            "formats: passthrough needs exactly one provider of that format",
         ),
     ];
     for (text, expected) in cases {
@@ -767,17 +791,62 @@ fn empiriolabs_is_called_at_each_of_its_apis() {
             ("openai-images", api),
             ("openai-embeddings", api),
             ("openai-speech", api),
+            ("openai-realtime", "wss://api.empiriolabs.ai/v1"),
             ("decisions", api),
+            ("empiriolabs-videos", "https://api.empiriolabs.ai"),
         ]
     );
 }
 
+/// The formats and base URLs a provider of `vendor` is planned with.
+fn planned(vendor: &str, more: &str) -> Vec<(String, String)> {
+    let text = format!("providers = {{ p = {{ vendor = \"{vendor}\", key = \"k\"{more} }} }}\n");
+    let plan = plan(&text).unwrap_or_else(|e| panic!("{e}"));
+    let entries = plan.upstreams[0].entries.iter();
+    entries
+        .map(|e| (e.format.clone(), e.base_url.clone()))
+        .collect()
+}
+
 #[test]
-fn veo_is_served_to_its_clients() {
+fn realtime_is_called_where_each_vendor_serves_it() {
+    let at = |vendor: &str, more: &str, format: &str| {
+        let entries = planned(vendor, more);
+        let entry = entries.into_iter().find(|(f, _)| f == format);
+        entry.map(|(_, base_url)| base_url)
+    };
+    let xai = at("xai", "", "openai-realtime");
+    assert_eq!(xai.as_deref(), Some("wss://api.x.ai/v1"));
+    // Azure's is at its resource, as its chat is, in the session's scheme.
+    let resource = ", base_url = \"https://r.test/openai/v1\"";
+    let azure = at("azure", resource, "openai-realtime");
+    assert_eq!(azure.as_deref(), Some("wss://r.test/openai/v1"));
+    let qwen = at("qwen", "", "openai-realtime-beta");
+    assert_eq!(
+        qwen.as_deref(),
+        Some("wss://dashscope-intl.aliyuncs.com/api-ws/v1")
+    );
+}
+
+#[test]
+fn azure_realtime_takes_its_key_in_api_key() {
+    let text = "providers = { az = { vendor = \"azure\", base_url = \"https://r.test/openai/v1\", key = \"a\", formats = [\"openai-realtime\"] } }\n";
+    let plan = plan(text).unwrap_or_else(|e| panic!("{e}"));
+    let parts = plan.upstreams[0].provider.parts().unwrap_or_default();
+    let headers = parts.first().map(|p| p.headers.clone()).unwrap_or_default();
+    assert_eq!(
+        headers.get("api-key").and_then(|v| v.to_str().ok()),
+        Some("a")
+    );
+    assert!(!headers.contains_key("authorization"));
+}
+
+#[test]
+fn omni_is_served_to_its_clients() {
     let text =
-        "providers = { g = { vendor = \"gemini\", key = \"k\" } }\nformats = [\"gemini-veo\"]\n";
+        "providers = { g = { vendor = \"gemini\", key = \"k\" } }\nformats = [\"gemini-omni\"]\n";
     let served = plan(text).map(|p| p.serve);
-    assert_eq!(served, Ok(vec!["gemini-veo".to_owned()]));
+    assert_eq!(served, Ok(vec!["gemini-omni".to_owned()]));
 }
 
 #[test]
@@ -1069,6 +1138,79 @@ async fn azure_decisions_uses_the_reserved_path_and_api_key() {
             assert!(headers.get("authorization").is_none());
             assert_eq!(body["model"], "deployment");
         }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn gemini_decisions_use_the_goog_key_and_answer_each_contract_in_its_own() {
+    use axum::{Json, Router, extract::State, routing::post as route_post};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    type Captured = Arc<Mutex<Vec<(http::HeaderMap, Value)>>>;
+    async fn fake(
+        State(seen): State<Captured>,
+        headers: http::HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let answers: serde_json::Map<String, Value> = (body["questions"].as_object())
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| {
+                (
+                    id.clone(),
+                    json!({"type": "noul", "noul": 0.7, "confidence": 0.7}),
+                )
+            })
+            .collect();
+        seen.lock().expect("capture").push((headers, body));
+        Json(
+            json!({"answers": answers, "usage": {"total_input_tokens": 4, "total_output_tokens": 0}}),
+        )
+    }
+    let seen: Captured = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/v1beta/decisions", route_post(fake))
+                .with_state(seen.clone()),
+        )
+        .into_future(),
+    );
+    let text = format!(
+        "providers = {{ g = {{ vendor = \"gemini\", base_url = \"http://{addr}/v1beta\", key = \"provider-secret\", formats = [\"gemini-decisions\"] }} }}\nformats = [\"gemini-decisions\", \"decisions\", \"openai-decisions\"]\n"
+    );
+    let gateway = resolve(&text).expect("gateway");
+    let asked = json!({"model":"g/gemini-decision-1","input":"hello","questions":{"spam":{"type":"noul","instructions":"Is it spam?"}}});
+    let (resp, _) = serve(&gateway, post("/v1beta/decisions", asked.to_string())).await;
+    let (status, _, body) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let result: Value = serde_json::from_slice(&body.expect("response body")).expect("json");
+    assert_eq!(result["answers"]["spam"]["noul"], 0.7);
+    assert_eq!(result["usage"]["total_input_tokens"], 4);
+    // A client of `decisions` is asked of Google in its contract.
+    let legacy = json!({"model":"g/gemini-decision-1","state":"hello","questions":{"spam":{"type":"noul","instructions":"Is it spam?"}}});
+    let (resp, _) = serve(&gateway, post("/v1/decisions", legacy.to_string())).await;
+    let (status, _, body) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let result: Value = serde_json::from_slice(&body.expect("response body")).expect("json");
+    assert_eq!(result["answers"]["spam"]["noul"], 0.7);
+    gateway.idle().await;
+    {
+        let captured = seen.lock().expect("capture");
+        assert_eq!(captured.len(), 2);
+        for (headers, _) in captured.iter() {
+            let key = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok());
+            assert_eq!(key, Some("provider-secret"));
+            assert!(headers.get("authorization").is_none());
+        }
+        assert_eq!(captured[1].1["input"], "hello");
+        assert_eq!(captured[0].1["model"], "gemini-decision-1");
     }
     server.abort();
 }

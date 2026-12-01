@@ -321,10 +321,7 @@ impl Provider {
         };
         let mut messages = Vec::new();
         self.encode(&event, &mut messages)?;
-        for message in &messages {
-            out.push(json::frame(message)?);
-        }
-        Ok(())
+        json::frames(messages, out)
     }
 
     fn encode(&mut self, event: &Input, out: &mut Vec<Value>) -> Result<(), Fault> {
@@ -333,7 +330,7 @@ impl Provider {
         let (mut v, native) = match event {
             Input::Session(s) if !self.opened => {
                 self.opened = true;
-                out.push(setup::encode(s, refuse)?);
+                out.push(setup::encode(s).map_err(refuse)?);
                 self.shared.lock().applied = Some(s.clone());
                 return Ok(());
             }

@@ -21,7 +21,8 @@
 //! ([`Dialect::request`], [`Dialect::response`]), their heads, and a whole
 //! body if it rewrites one.
 
-use http::{request::Parts as RequestHead, response::Parts as ResponseHead};
+use bytes::Bytes;
+use http::{Request, request::Parts as RequestHead, response::Parts as ResponseHead};
 use respan_gateway_core::{Connection, Fault, Filter, Format, Provider};
 
 use crate::{Connect, KeyIn, ProviderIo, Reach, Rewrite, Upstream};
@@ -56,10 +57,11 @@ pub trait Dialect: Clone + Send + Sync + 'static {
         Ok(None)
     }
 
-    /// The answer to the call `sent`, as the format wrote it, before the
+    /// The answer to the call `sent`, as the format wrote it, its body the
+    /// whole bytes of one input, or empty for live input, before the
     /// format reads it: its head edited, and its whole body rewritten if
     /// this says how. Every answer, a refusal too.
-    fn response(&self, sent: &RequestHead, head: &mut ResponseHead) -> Option<Rewrite> {
+    fn response(&self, sent: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
         let _ = (sent, head);
         None
     }
@@ -67,6 +69,13 @@ pub trait Dialect: Clone + Send + Sync + 'static {
     /// Where the vendor takes its key, if not where the format does.
     fn key(&self) -> Option<KeyIn> {
         None
+    }
+
+    /// The request fields the vendor takes as its own, which the format
+    /// would otherwise keep from a provider as the gateway's: the format
+    /// asks [`ProviderIo::owns`].
+    fn own_fields(&self) -> &'static [&'static str] {
+        &[]
     }
 }
 
@@ -126,6 +135,7 @@ where
     fn bind(&self, io: ProviderIo) -> Result<Connection<D::Output, D::Input>, Fault> {
         let (request, response) = (self.dialect.clone(), self.dialect.clone());
         let io = io
+            .owning(self.dialect.own_fields())
             .with_request(move |head| request.request(head))
             .with_response(move |sent, head| response.response(sent, head));
         let (opening, sink) = self.format.bind(io)?;
@@ -235,9 +245,9 @@ mod tests {
             })))
         }
 
-        fn response(&self, sent: &RequestHead, head: &mut ResponseHead) -> Option<Rewrite> {
+        fn response(&self, sent: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
             // The call as the format wrote it.
-            assert_eq!(sent.uri.path(), "/echo");
+            assert_eq!(sent.uri().path(), "/echo");
             head.headers
                 .insert("x-loud", http::HeaderValue::from_static("1"));
             Some(Box::new(|body: Bytes| {
@@ -276,6 +286,39 @@ mod tests {
             called,
             Some(("/loud".to_owned(), Bytes::from_static(b"HI!")))
         );
+    }
+
+    #[tokio::test]
+    async fn a_format_is_told_the_fields_its_vendors_dialect_owns() {
+        #[derive(Debug, Clone, Copy)]
+        struct Owner;
+        impl Dialect for Owner {
+            type Input = String;
+            type Output = Bytes;
+
+            fn own_fields(&self) -> &'static [&'static str] {
+                &["provider"]
+            }
+        }
+        /// A format that binds only for a vendor that owns `provider`.
+        #[derive(Debug, Clone, Copy)]
+        struct Asks;
+        impl Format<ProviderIo, Bytes, String> for Asks {
+            fn name(&self) -> &str {
+                "asks"
+            }
+
+            fn bind(&self, io: ProviderIo) -> Result<Connection<Bytes, String>, Fault> {
+                match io.owns("provider") && !io.owns("user") {
+                    true => Echo.bind(io),
+                    false => Err(Fault::internal("not its own")),
+                }
+            }
+        }
+        let send = |_: http::Request<Body>| async { Ok((http::Response::default(), None)) };
+        let io = || connect(send, 64)(Extensions::new());
+        assert!(Dialected::new(Asks, Owner).bind(io()).is_ok());
+        assert!(Dialected::new(Asks, Loud).bind(io()).is_err());
     }
 
     #[test]
