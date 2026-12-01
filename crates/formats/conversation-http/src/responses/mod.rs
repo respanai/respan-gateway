@@ -95,7 +95,9 @@ use crate::schema::{
     unsupported_fields, unwritable_content, usage_extra,
 };
 
-use respan_gateway_conversation::{Assembled, Content, Finish, Input, Output, Start, Usage};
+use respan_gateway_conversation::{
+    Assembled, CacheMark, Content, Finish, Input, Output, Start, Usage,
+};
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
 use respan_gateway_http::{ClientIo, Encoder, ProviderIo};
@@ -198,9 +200,19 @@ impl Schema for OpenAiResponses {
     const OWN: &'static [&'static str] = &["text", "reasoning", request::INSTRUCTIONS];
     type Decoding = ResponsesDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        crate::schema::openai_cache_field(mark, true)
+    }
+
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        crate::schema::openai_cache_mark(fields, true)
+    }
+
     /// A client of another format can name no response: none is stored,
-    /// and its reasoning comes signed, for its client to send back.
+    /// and its reasoning comes signed, for its client to send back. It is
+    /// sent only the effort and sampling its model takes (`fit_gpt`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
+        crate::openai::fit_gpt(v, true);
         v.entry("store").or_insert(false.into());
         let include = v.entry("include").or_insert_with(|| json!([]));
         if let Some(include) = include.as_array_mut() {
@@ -241,6 +253,7 @@ impl Schema for OpenAiResponses {
         request::read_format(v, &mut chat);
         chat.options.service_tier = crate::schema::take_text::<Self>(&mut chat, "service_tier");
         request::read_reasoning(&mut chat);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 
@@ -304,6 +317,8 @@ pub(crate) fn usage_of(u: &Value) -> Result<Usage, Fault> {
     let mut usage = Usage::new(n("/input_tokens")?, n("/output_tokens")?);
     usage.cached_input_tokens = n("/input_tokens_details/cached_tokens")?;
     usage.cache_write_input_tokens = n("/input_tokens_details/cache_write_tokens")?;
+    let long = n("/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens")?;
+    usage.cache_write_long_input_tokens = long.min(usage.cache_write_input_tokens);
     usage.reasoning_tokens = n("/output_tokens_details/reasoning_tokens")?;
     Ok(usage)
 }
@@ -325,10 +340,20 @@ pub(crate) fn extra_usage(u: &Value) -> Map<String, Value> {
 fn usage_body(u: &Usage, more: &Map<String, Value>) -> Value {
     // Both are required, 0 included: a client that validates replies refuses
     // a usage without either.
-    let input = json!({
+    let long = u
+        .cache_write_long_input_tokens
+        .min(u.cache_write_input_tokens);
+    let mut input = json!({
         "cached_tokens": u.cached_input_tokens,
         "cache_write_tokens": u.cache_write_input_tokens,
     });
+    // A usage read in this format says its own lifetimes, in `more`.
+    if long > 0 {
+        input["cache_write_tokens_details"] = json!({
+            "ttl_30m_tokens": u.cache_write_input_tokens - long,
+            "ttl_12h_tokens": long,
+        });
+    }
     let mut body = json!({
         "input_tokens": u.input_tokens,
         "input_tokens_details": input,

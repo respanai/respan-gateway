@@ -15,6 +15,13 @@ pub struct Usage {
     // WARN: only Anthropic and Converse count them; OpenAI's formats and
     // Gemini report none.
     pub cache_write_input_tokens: u64,
+    /// Of `cache_write_input_tokens`, those kept for the longer of the
+    /// provider's two lifetimes, which it bills at another rate: Anthropic's
+    /// hour, not its five minutes, and OpenAI's twelve hours, not its thirty
+    /// minutes.
+    // WARN: only Anthropic and Responses say which; Chat Completions and
+    // Converse count every write as the shorter.
+    pub cache_write_long_input_tokens: u64,
     /// Of `output_tokens`, those spent on reasoning.
     pub reasoning_tokens: u64,
 }
@@ -43,6 +50,10 @@ impl Usage {
             cache_write_input_tokens: f(
                 self.cache_write_input_tokens,
                 other.cache_write_input_tokens,
+            ),
+            cache_write_long_input_tokens: f(
+                self.cache_write_long_input_tokens,
+                other.cache_write_long_input_tokens,
             ),
             reasoning_tokens: f(self.reasoning_tokens, other.reasoning_tokens),
         }
@@ -78,6 +89,8 @@ impl Totals {
         step.cached_input_tokens = step.cached_input_tokens.min(room);
         room -= step.cached_input_tokens;
         step.cache_write_input_tokens = step.cache_write_input_tokens.min(room);
+        let long = step.cache_write_long_input_tokens;
+        step.cache_write_long_input_tokens = long.min(step.cache_write_input_tokens);
         self.0 += &step;
         step
     }
