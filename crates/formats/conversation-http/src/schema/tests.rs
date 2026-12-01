@@ -391,21 +391,19 @@ fn a_safety_identifier_is_the_end_user_and_keeps_its_spelling() {
     let v =
         json!({ "messages": [{ "role": "user", "content": "hi" }], "safety_identifier": "u-1" });
     let input = OpenAiChat.decode_json(&v).expect("read");
-    assert_eq!(input.user.as_deref(), Some("u-1"));
+    assert_eq!(input.options.safety_identifier.as_deref(), Some("u-1"));
     assert!(input.native.is_empty());
     let anthropic = AnthropicMessages.encode_request(&input).expect("anthropic");
     assert_eq!(anthropic["metadata"], json!({ "user_id": "u-1" }));
-    let mut sent = OpenAiChat.encode_request(&input).expect("chat");
-    OpenAiChat::respell(&v, &mut sent);
+    let sent = OpenAiChat.encode_request(&input).expect("chat");
     assert_eq!(sent.get("safety_identifier"), Some(&json!("u-1")));
     assert!(sent.get("user").is_none());
     let v = json!({ "input": "hi", "safety_identifier": "u-2" });
     let input = OpenAiResponses.decode_json(&v).expect("read");
-    let mut sent = OpenAiResponses.encode_request(&input).expect("responses");
-    OpenAiResponses::respell(&v, &mut sent);
+    let sent = OpenAiResponses.encode_request(&input).expect("responses");
     assert_eq!(sent.get("safety_identifier"), Some(&json!("u-2")));
     assert_eq!(
-        OpenAiChat.encode_request(&input).expect("chat")["user"],
+        OpenAiChat.encode_request(&input).expect("chat")["safety_identifier"],
         "u-2"
     );
 }
@@ -429,6 +427,7 @@ fn a_gemini_function_beside_a_google_tool_still_reaches_another_format() {
         anthropic["tools"],
         json!([
             { "name": "get_weather", "input_schema": schema },
+            { "type": "web_fetch_20250910", "name": "web_fetch" },
             { "type": "web_search_20250305", "name": "web_search" },
         ])
     );
@@ -596,4 +595,38 @@ fn a_gemini_clients_own_call_keeps_its_thinking_as_it_asked() {
     let sent: Value = serde_json::from_slice(&frames.concat()).expect("json");
     let thinking = &sent["generationConfig"]["thinkingConfig"];
     assert_eq!(thinking, &json!({ "thinkingLevel": "low" }), "{sent}");
+}
+
+#[test]
+fn openai_request_options_survive_both_openai_formats() {
+    let fields = json!({
+        "prompt_cache_key": "shared-prefix",
+        "prompt_cache_retention": "24h",
+        "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+        "safety_identifier": "safety-id",
+        "service_tier": "default",
+        "user": "legacy-id",
+    });
+    let mut chat = fields.clone();
+    chat["messages"] = json!([{"role": "user", "content": "hi"}]);
+    let mut responses = fields.clone();
+    responses["input"] = json!("hi");
+
+    for input in [
+        OpenAiChat.decode_json(&chat).expect("read Chat"),
+        OpenAiResponses
+            .decode_json(&responses)
+            .expect("read Responses"),
+    ] {
+        for sent in [
+            OpenAiChat.encode_request(&input).expect("write Chat"),
+            OpenAiResponses
+                .encode_request(&input)
+                .expect("write Responses"),
+        ] {
+            for (key, expected) in fields.as_object().expect("request options object") {
+                assert_eq!(sent.get(key), Some(expected), "{key}");
+            }
+        }
+    }
 }

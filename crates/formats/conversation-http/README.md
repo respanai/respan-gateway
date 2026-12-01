@@ -131,8 +131,10 @@ What the kind has no form for stays native and is dropped in translation:
 `previous_response_id` and `conversation` (another provider cannot resolve
 them), `store: false`, `include`, `truncation`, the rest of `reasoning`
 (a summary but `auto`), `metadata`, built-in tools (file search, computer use,
-code interpreter, MCP; a web search is the kind's, with its allowed domains
-and the user's location, its other options its own) and the items they make (but the gateway's own calls,
+MCP; a web search is the kind's, with its allowed domains
+and the user's location, its other options its own, and so is the code
+interpreter, its container its own: another format's is given one of
+OpenAI's choosing) and the items they make (but the gateway's own calls,
 [below](#calls-the-gateway-ran)), refusals, and annotations. A
 relay in this format sends them back. A function tool's `strict` is the kind's,
 as Chat Completions and Anthropic say it too: a tool that does not say it
@@ -184,7 +186,7 @@ tool, with more an allowed set); `serviceTier` is the service tier, its
 
 What the kind has no form for stays native and is dropped in another format:
 `safetySettings`, `cachedContent`, a `thinkingConfig` beyond what
-[reasoning](#reasoning-and-sampling) maps, and other `generationConfig` fields, tools Google runs (`googleSearch` but an empty one), a `toolConfig`
+[reasoning](#reasoning-and-sampling) maps, and other `generationConfig` fields, tools Google runs (but a `googleSearch`, `codeExecution` or `urlContext` without options), a `toolConfig`
 beyond the choice, video parts, a part's `thoughtSignature` (Gemini 3 needs one
 on a function call in the history: written for one, the first call of each turn
 without one takes Google's documented placeholder). Function declarations
@@ -234,6 +236,23 @@ answer alone. Chat Completions and Gemini have no place for a tool's result
 in a response, so they return no steps: a client that uses the gateway's
 tools and keeps them in its history uses Responses or Anthropic Messages.
 
+## Cache marks
+
+A text part's mark that the conversation up to its end is cached
+(`Content::Text::cache`) is Anthropic's `cache_control: {type: "ephemeral"}`
+and the `prompt_cache_breakpoint: {mode: "explicit"}` of OpenAI's two
+formats. `CacheMark::Long` is the longer lifetime of each: Anthropic's
+`ttl: "1h"` and Responses' `ttl: "12h"`; Chat Completions takes no lifetime
+on a part, so its mark is written without one. A mark that says more, a
+lifetime spelled out that is the default (`5m`, `30m`), and a mark on a part
+that is no text or on a tool stay native. Gemini and Converse mark no part
+and drop it, and so does a vendor of Chat Completions that refuses the field,
+in its dialect. Of the cache writes a provider then reports,
+`Usage::cache_write_long_input_tokens` are those of the longer lifetime:
+Anthropic's `cache_creation.ephemeral_1h_input_tokens` and Responses'
+`cache_write_tokens_details.ttl_12h_tokens`, each written for the other's
+client.
+
 ## Reasoning and sampling
 
 `Input.options.reasoning` is the kind's; each format reads and
@@ -249,8 +268,8 @@ to its own format unchanged, and is dropped by another.
 | --- | --- | --- | --- | --- | --- |
 | `effort: Off` | `reasoning_effort: "none"` | `reasoning.effort: "none"` | `thinking: {type: "disabled"}`, the least effort where refused (below) | `thinkingBudget: 0` | as Anthropic's for a Claude, else dropped |
 | `effort: Minimal/Low/Medium/High` | `reasoning_effort` | `reasoning.effort` | `output_config.effort` (`low` for `Minimal`) | `thinkingLevel` | as Anthropic's for a Claude, else dropped |
-| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "high"` | as Anthropic's for a Claude, else dropped |
-| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "high"` | as Anthropic's for a Claude, else dropped |
+| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
+| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
 | `budget_tokens: n` | the nearest effort (below) | the nearest effort | `thinking: {type: "enabled", budget_tokens: n}` (at least 1024), on Claude 4.6+ adaptive at the nearest effort | `thinkingBudget: n` | as Anthropic's for a Claude, else dropped |
 | `summary: true` | (dropped) | `reasoning.summary: "auto"` | `thinking.display: "summarized"`, beside a budget or the request's own `thinking` | `includeThoughts: true` | as Anthropic's for a Claude |
 | `summary: false` | (nothing) | (no summary) | `thinking.display: "omitted"`, likewise | `includeThoughts: false` | as Anthropic's for a Claude |
@@ -275,8 +294,23 @@ not open with its thinking. Opus and Sonnet 5.5, Fable and Mythos refuse
 and Mythos, and later refuse a `top_k`, a `top_p` and a temperature but 1: a
 client of another format sends them none. Opus and Sonnet 5.5, and Fable and
 Mythos 5.1 and later, refuse to force a tool: their forced tool choice is
-`auto`.
-Gemini levels are read in either case and written in lower case.
+`auto`. Claude 4.6 has no `xhigh`: a client of another format sends it `high`.
+
+A client of another format sends a GPT-5 or later only what it takes, on
+Chat Completions and Responses alike: the nearest effort its model has
+(GPT-5 has no `none`, which is its `minimal`; GPT-5.1 and later have no
+`minimal`, which is `low`; GPT-6.2 has neither; `xhigh` is GPT-5.2's and
+later, and Responses' `max` GPT-5.6's), no `stop`, and, where the model
+thinks, no `top_p`, penalty or temperature but 1: GPT-5 always does, and a
+later one unless its effort is `none`, which GPT-5.1 to 5.4 take an unnamed
+effort as. A GPT before 5.6 refuses a cache breakpoint, so its call is sent
+none.
+
+Gemini levels are read in either case and written in lower case. A client of
+another format sends a Gemini 3 or later the level its model has (only
+Gemini 4 Neon has `xhigh`; the others get `high`), at most five stop
+sequences, and `toolConfig.includeServerSideToolInvocations` when a tool
+Google runs is beside function declarations, which Gemini refuses without.
 
 ## Finish
 

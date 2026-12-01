@@ -378,18 +378,56 @@ fn a_system_prompt_with_cache_markers_is_written_as_it_is() {
     // Edited elsewhere, it is as it was.
     let edited = written(body.clone(), |c| c.messages[1].content = vec!["HI".into()]);
     assert_eq!(edited.map(|v| v["system"].clone()).ok(), Some(system));
-    // A part with a marker is text, with the marker in its own native.
+    // A part with a marker is text, with the kind's cache mark.
     let chat = AnthropicMessages.decode_json(&body).expect("read");
     assert!(chat.messages[0].is_plain());
-    let Content::Text { text, native, .. } = &chat.messages[0].content[0] else {
+    let Content::Text { text, cache, .. } = &chat.messages[0].content[0] else {
         panic!("{:?}", chat.messages[0].content);
     };
     assert_eq!(text, "the repo");
     assert_eq!(
-        AnthropicMessages::fields(native).get("cache_control"),
-        Some(&json!({ "type": "ephemeral" }))
+        *cache,
+        Some(respan_gateway_conversation::CacheMark::Default)
+    );
+    // Which OpenAI's formats say as a breakpoint, and Gemini not at all.
+    let chat_sent = OpenAiChat.encode_request(&chat).expect("chat");
+    assert_eq!(
+        chat_sent["messages"][0]["content"][0]["prompt_cache_breakpoint"],
+        json!({ "mode": "explicit" })
     );
     assert_eq!(chat.messages[0].content[1], Content::from("be brief"));
+}
+
+#[test]
+fn a_cache_mark_reaches_only_a_gpt_that_takes_breakpoints() {
+    let mark = json!({ "mode": "explicit" });
+    let cases = [
+        ("gpt-5.6", true),
+        ("gpt-6.2-mini", true),
+        ("gpt-5.5", false),
+        ("gpt-5-mini", false),
+        ("gpt-4.1", false),
+        ("gpt-4o", false),
+        ("gpt-4o-mini", false),
+        ("m", true),
+    ];
+    for (model, kept) in cases {
+        let part = json!({ "type": "text", "text": "the repo",
+            "cache_control": { "type": "ephemeral" } });
+        let body = json!({ "max_tokens": 5,
+            "messages": [{ "role": "user", "content": [part] }] });
+        let mut chat = AnthropicMessages.decode_json(&body).expect("read");
+        chat.model = Some(model.into());
+        let mut sent = OpenAiChat.encode_request(&chat).expect("chat");
+        OpenAiChat::translated(&chat, &mut sent);
+        let said = &sent["messages"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+        let responses = crate::responses::OpenAiResponses;
+        let mut sent = responses.encode_request(&chat).expect("responses");
+        crate::responses::OpenAiResponses::translated(&chat, &mut sent);
+        let said = &sent["input"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+    }
 }
 
 #[test]
