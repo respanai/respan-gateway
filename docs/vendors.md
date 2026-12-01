@@ -30,6 +30,7 @@ Each vendor is in one of two tiers:
 | <img src="assets/vendors/gemini.svg" width="20" height="20" alt=""> | Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-generate`, `openai-chat`, `gemini-live`, `gemini-images`, `gemini-omni`, `gemini-decisions`, `gemini-embeddings`, `gemini-speech`, `gemini-transcriptions` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/ollama-dark.svg"><img src="assets/vendors/ollama.svg" width="20" height="20" alt=""></picture> | Ollama | `ollama` | none; `OLLAMA_HOST` says where | `openai-chat`, `openai-embeddings` |
 | <img src="assets/vendors/typesafe.png" width="20" height="20" alt=""> | TypeSafe | `typesafe` | `TYPESAFE_API_KEY` | `decisions` |
+| <img src="assets/vendors/coreweave.png" width="20" height="20" alt=""> | [CoreWeave](https://docs.coreweave.com/products/inference/serverless/api-reference) | `coreweave` | `COREWEAVE_INFERENCE_API_KEY` (Forge API key) | `openai-chat` |
 
 ## 🟡 Yellow
 
@@ -64,6 +65,10 @@ Each vendor is in one of two tiers:
 These tables are kept by hand: a vendor added to `ALL` in
 [`crates/vendors`](../crates/vendors/README.md), or a format added to a
 vendor, is a row or an entry here too.
+
+CoreWeave serves open-weight models on GPU infrastructure it owns and operates.
+Set `COREWEAVE_INFERENCE_API_KEY` to a Forge API key and request `/v1/models`
+to discover model IDs for regular or streaming chat completions.
 
 MiniMax H3 image calls use `https://api.minimax.io/v1` and the shared
 OpenAI Images format. Partial failures are retained as `failed_images`,
