@@ -544,7 +544,9 @@ fn gpt_version(model: &str) -> Option<(u32, u32)> {
         Some((s.get(..digits)?.parse().ok()?, s.get(digits..)?))
     }
     let (major, rest) = number(model.split_once("gpt-")?.1)?;
-    // `gpt-4o` names no minor, and `gpt-35-turbo` is 3.5.
+    // `gpt-4o` is a GPT-4.
+    let rest = rest.strip_prefix('o').unwrap_or(rest);
+    // `gpt-35-turbo` is 3.5.
     if major > 9 || !(rest.is_empty() || rest.starts_with(['.', '-'])) {
         return None;
     }
@@ -566,18 +568,41 @@ fn gpt_effort(version: (u32, u32), effort: &str, max: bool) -> &str {
     }
 }
 
-/// The GPT-5 or later call `v` of a client of another format, of Chat
+/// `v` without the `prompt_cache_breakpoint` of each part of its `items`,
+/// a message's content or a tool's output.
+fn drop_breakpoints(v: &mut Map<String, Value>, items: &str) {
+    let items = v.get_mut(items).and_then(Value::as_array_mut);
+    for item in items.into_iter().flatten() {
+        for parts in ["content", "output"] {
+            let parts = item.get_mut(parts).and_then(Value::as_array_mut);
+            for part in parts.into_iter().flatten() {
+                if let Some(part) = part.as_object_mut() {
+                    part.remove("prompt_cache_breakpoint");
+                }
+            }
+        }
+    }
+}
+
+/// The GPT call `v` of a client of another format, of Chat
 /// Completions or, `responses`, of Responses, with what its model takes:
 /// the nearest effort it has ([`gpt_effort`]), no `stop`, and, where it
 /// thinks, no `top_p`, penalty or temperature but 1: GPT-5 always does, and
 /// a later one unless its effort is `none`, which GPT-5.1 to 5.4 take an
-/// unnamed effort as. Another model's call stays as written.
+/// unnamed effort as. A GPT before 5.6 takes no cache breakpoint. Another
+/// model's call stays as written.
 pub(crate) fn fit_gpt(v: &mut Map<String, Value>, responses: bool) {
     let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
-    let version = gpt_version(&model.to_ascii_lowercase()).filter(|v| *v >= (5, 0));
-    let Some(version) = version else {
+    let Some(version) = gpt_version(&model.to_ascii_lowercase()) else {
         return;
     };
+    if version < (5, 6) {
+        // WARN: a cache mark this GPT refuses is dropped.
+        drop_breakpoints(v, if responses { "input" } else { "messages" });
+    }
+    if version < (5, 0) {
+        return;
+    }
     let mut thinks = version >= (5, 5);
     let named = match responses {
         true => v.get_mut("reasoning").and_then(|r| r.get_mut("effort")),

@@ -61,8 +61,8 @@ mod tests;
 
 use crate::schema::{
     Asked, Names, Own, Schema, UsageFields, check_usage, count, decode_message, merge_details,
-    merge_fields, merge_into, parse_effort, read_user, respell_user, set, stop_json, take_native,
-    take_text, tidy, unix_now, unsupported_fields, usage_extra,
+    merge_fields, merge_into, parse_effort, read_openai_options, set, stop_json, take_native, tidy,
+    unix_now, unsupported_fields, usage_extra, write_openai_options,
 };
 use respan_gateway_conversation::{
     Assembled, AssembledBlock, AssembledItem, Block, CacheMark, Content, Finish, Input, Output,
@@ -289,8 +289,7 @@ impl Schema for OpenAiChat {
             _ => Vec::new(),
         };
         chat.native = OpenAiChat::native(unsupported_fields(v, KNOWN, INERT));
-        read_user::<Self>(v, &mut chat);
-        chat.options.service_tier = take_text::<OpenAiChat>(&mut chat, "service_tier");
+        read_openai_options::<Self>(&mut chat);
         for m in v["messages"].as_array().into_iter().flatten() {
             let mut message = decode_message::<Self>(m, &ROLES)?;
             read_openai_message(m, &mut message);
@@ -310,11 +309,7 @@ impl Schema for OpenAiChat {
 
     fn encode_json(&self, chat: &Input) -> Result<Map<String, Value>, Fault> {
         let mut v = Map::new();
-        set(
-            &mut v,
-            "service_tier",
-            chat.options.service_tier.clone().map(Into::into),
-        );
+        write_openai_options(chat, &mut v);
         let mut messages = Vec::new();
         for m in &chat.messages {
             messages.extend(write_openai_message(m, &ROLES)?);
@@ -341,7 +336,6 @@ impl Schema for OpenAiChat {
             set(&mut v, key, penalty.map(Into::into));
         }
         set(&mut v, "stop", stop_json(&chat.options.stop));
-        set(&mut v, "user", chat.user.clone().map(Into::into));
         set(&mut v, "response_format", write_response_format(chat));
         set(&mut v, "reasoning_effort", write_reasoning(chat)?);
         Ok(v)
@@ -505,7 +499,6 @@ impl Schema for OpenAiChat {
                 v.remove("max_completion_tokens");
             }
         }
-        respell_user(original, v);
     }
 }
 

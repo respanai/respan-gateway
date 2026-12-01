@@ -223,10 +223,6 @@ impl Schema for OpenAiResponses {
         }
     }
 
-    fn respell(original: &Value, v: &mut Map<String, Value>) {
-        crate::schema::respell_user(original, v);
-    }
-
     fn decoder(&self) -> ResponsesDecoder {
         ResponsesDecoder::default()
     }
@@ -241,7 +237,7 @@ impl Schema for OpenAiResponses {
         chat.options.temperature = v["temperature"].as_f64();
         chat.options.top_p = v["top_p"].as_f64();
         chat.native = OpenAiResponses::native(unsupported_fields(v, KNOWN, DEFAULTS));
-        crate::schema::read_user::<Self>(v, &mut chat);
+        crate::schema::read_openai_options::<Self>(&mut chat);
         // Its leading system message goes back as `instructions` alone.
         if crate::schema::says(&v["instructions"]) {
             let instructions = request::INSTRUCTIONS.into();
@@ -251,7 +247,6 @@ impl Schema for OpenAiResponses {
         request::read_tools(v, &mut chat);
         edit_native::<Self, _>(&mut chat.native, |_| {});
         request::read_format(v, &mut chat);
-        chat.options.service_tier = crate::schema::take_text::<Self>(&mut chat, "service_tier");
         request::read_reasoning(&mut chat);
         crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
@@ -262,11 +257,7 @@ impl Schema for OpenAiResponses {
         let mut v = Map::new();
         request::write_input(chat, &mut v)?;
         request::write_tools(chat, &mut v)?;
-        crate::schema::set(
-            &mut v,
-            "service_tier",
-            chat.options.service_tier.clone().map(Into::into),
-        );
+        crate::schema::write_openai_options(chat, &mut v);
         crate::schema::set(
             &mut v,
             "max_output_tokens",
@@ -278,7 +269,6 @@ impl Schema for OpenAiResponses {
             chat.options.temperature.map(Into::into),
         );
         crate::schema::set(&mut v, "top_p", chat.options.top_p.map(Into::into));
-        crate::schema::set(&mut v, "user", chat.user.clone().map(Into::into));
         request::write_format(chat, &mut v);
         request::write_reasoning(chat, &mut v)?;
         Ok(v)
