@@ -398,7 +398,11 @@ impl Schema for AnthropicMessages {
         set(&mut v, "top_k", o.top_k.map(Into::into));
         set(&mut v, "stop_sequences", stop_json(&chat.options.stop));
         let mut metadata = Value::Object(Map::new());
-        if let Some(user) = &chat.user {
+        if let Some(user) = chat
+            .user
+            .as_ref()
+            .or(chat.options.safety_identifier.as_ref())
+        {
             metadata["user_id"] = user.as_str().into();
         }
         if let Some(more) = Self::fields(&chat.native)

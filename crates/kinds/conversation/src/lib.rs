@@ -74,6 +74,14 @@ pub struct GenerationOptions {
     // Converse have tiers under fields of their own (Anthropic's names differ
     // too), and drop it.
     pub service_tier: Option<String>,
+    /// The key used by OpenAI formats to group requests for prompt caching.
+    pub prompt_cache_key: Option<String>,
+    /// The maximum cache lifetime requested in OpenAI formats.
+    pub prompt_cache_retention: Option<String>,
+    /// The prompt cache policy object used by OpenAI formats.
+    pub prompt_cache_options: Option<serde_json::Map<String, Value>>,
+    /// The end-user safety identifier used by OpenAI formats.
+    pub safety_identifier: Option<String>,
     /// Maximum generated tokens.
     pub max_output_tokens: Option<u64>,
     /// Sampling temperature.

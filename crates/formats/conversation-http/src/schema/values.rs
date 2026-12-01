@@ -736,30 +736,41 @@ pub(crate) fn openai_detail_name(detail: Detail) -> Option<&'static str> {
     }
 }
 
-/// The end user an OpenAI request names, by `user` or else by the newer
-/// `safety_identifier`, out of the request's `native`.
-pub(crate) fn read_user<C: Schema>(v: &Value, input: &mut Input) {
-    let key = match v.get("user") {
-        Some(_) => "user",
-        None => "safety_identifier",
-    };
-    input.user = take_text::<C>(input, key);
+/// Reads request fields shared by Chat Completions and Responses.
+pub(crate) fn read_openai_options<C: Schema>(input: &mut Input) {
+    input.user = take_text::<C>(input, "user");
+    input.options.safety_identifier = take_text::<C>(input, "safety_identifier");
+    input.options.service_tier = take_text::<C>(input, "service_tier");
+    input.options.prompt_cache_key = take_text::<C>(input, "prompt_cache_key");
+    input.options.prompt_cache_retention = take_text::<C>(input, "prompt_cache_retention");
+    input.options.prompt_cache_options =
+        take_native::<C, _>(&mut input.native, "prompt_cache_options", |v| {
+            v.as_object().cloned()
+        });
 }
 
-/// `user` of `v` as `safety_identifier`, if the client's `original` request
-/// named its end user so.
-pub(crate) fn respell_user(original: &Value, v: &mut Map<String, Value>) {
-    if original.get("user").is_none()
-        && original.get("safety_identifier").is_some()
-        && let Some(user) = v.remove("user")
-    {
-        v.insert("safety_identifier".into(), user);
+/// Writes request fields shared by Chat Completions and Responses.
+pub(crate) fn write_openai_options(input: &Input, body: &mut Map<String, Value>) {
+    let options = &input.options;
+    for (key, value) in [
+        ("user", &input.user),
+        ("safety_identifier", &options.safety_identifier),
+        ("service_tier", &options.service_tier),
+        ("prompt_cache_key", &options.prompt_cache_key),
+        ("prompt_cache_retention", &options.prompt_cache_retention),
+    ] {
+        set(body, key, value.clone().map(Into::into));
     }
+    set(
+        body,
+        "prompt_cache_options",
+        options.prompt_cache_options.clone().map(Value::Object),
+    );
 }
 
 /// `key` of `input`'s `native`, out of it if it is a string; one of another
 /// type stays there.
-pub(crate) fn take_text<C: Schema>(input: &mut Input, key: &str) -> Option<String> {
+fn take_text<C: Schema>(input: &mut Input, key: &str) -> Option<String> {
     take_native::<C, _>(&mut input.native, key, |v| v.as_str().map(str::to_owned))
 }
 
