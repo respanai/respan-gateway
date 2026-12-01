@@ -544,7 +544,9 @@ fn gpt_version(model: &str) -> Option<(u32, u32)> {
         Some((s.get(..digits)?.parse().ok()?, s.get(digits..)?))
     }
     let (major, rest) = number(model.split_once("gpt-")?.1)?;
-    // `gpt-4o` names no minor, and `gpt-35-turbo` is 3.5.
+    // `gpt-4o` is a GPT-4.
+    let rest = rest.strip_prefix('o').unwrap_or(rest);
+    // `gpt-35-turbo` is 3.5.
     if major > 9 || !(rest.is_empty() || rest.starts_with(['.', '-'])) {
         return None;
     }

@@ -407,6 +407,8 @@ fn a_cache_mark_reaches_only_a_gpt_that_takes_breakpoints() {
         ("gpt-5.5", false),
         ("gpt-5-mini", false),
         ("gpt-4.1", false),
+        ("gpt-4o", false),
+        ("gpt-4o-mini", false),
         ("m", true),
     ];
     for (model, kept) in cases {
