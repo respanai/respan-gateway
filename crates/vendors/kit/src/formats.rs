@@ -14,7 +14,7 @@ use respan_gateway_media_http::dashscope::{
 };
 use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
 use respan_gateway_media_http::gemini::{
-    GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
+    GeminiEmbeddings, GeminiImagen, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::meta::MetaTranscriptions;
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
@@ -61,6 +61,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &MiniMaxVideos,
     &MiniMaxSpeech,
     &GeminiImages,
+    &GeminiImagen,
     &BedrockEmbeddings,
     &BedrockImages,
     &GeminiEmbeddings,
