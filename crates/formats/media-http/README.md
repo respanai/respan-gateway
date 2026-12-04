@@ -86,7 +86,7 @@ vendor's own settings by the id the vendors' config names it with
 (`ProviderIo::vendor`); a form sends it as JSON text. A provider-only format
 (`minimax-speech`, `minimax-videos`, `dashscope-transcriptions`,
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
-`together-videos`, `empiriolabs-videos`) reads the settings of its call's vendor
+`together-videos`, `empiriolabs-videos`, `bfl-images`) reads the settings of its call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
 these three clients. A key it does not list, or one a field of the request
@@ -104,6 +104,7 @@ reads of a request. The keys:
 | `zai-videos` | `zai` | `fps`, `quality` |
 | `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
+| `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
@@ -479,6 +480,31 @@ its key a bearer token.
   `output.text`, or its first choice's text, is the transcript; its usage is
   the seconds billed and its tokens, if any. A translation, a prompt and a
   temperature are refused, 400, before the call.
+
+`bfl::BflImages`, named `bfl-images`: Black Forest Labs' FLUX models on its
+own API, as a provider only, the key in `x-key`. Each model is an endpoint,
+`POST /{model}` (`/flux-2-pro`), which answers a task at once; the task is
+run to its end within the call, so its client waits as for any other image.
+
+- The task's `polling_url` is at a host of the region that runs it, not the
+  base URL's, so the poll names its own location (`path::set_location`): the
+  format allows Black Forest Labs' hosts over HTTPS alone, and a poll at
+  another host carries no key, which it does not need.
+- The prompt is the `prompt`. The images to edit, each a URL or a data URL
+  of its bytes, are FLUX.3's `images`, FLUX1.1 and FLUX.1 dev's one
+  `image_prompt`, and any other model's `input_image`, `input_image_2` and
+  so on. A `size` is the `width` and `height`, or the `aspect_ratio` it has
+  for Kontext and FLUX1.1 Ultra, which take no sides; `auto` sends none. An
+  `aspect_ratio`, `resolution`, `seed` and `output_format` go as they are.
+- It draws one image a call: a count above one, a mask, and a
+  `response_format` but `url` are refused, 400, before the call.
+- A task is `Pending`, `Reasoning` or `Generating` until `Ready`: its image
+  is its `result`'s `sample`, at a URL signed for about ten minutes. A
+  moderated one (`Request Moderated`, `Content Moderated`) is a 400 naming
+  why, and any other end a 502.
+- What the task said of its charge when made, its `cost` in credits and the
+  megapixels it read and drew (`input_mp`, `output_mp`), where the model
+  reports them, is a native `{"usage": {..}}` after the image.
 
 `dashscope::DashScopeImages`, named `dashscope-images`: Alibaba Cloud Model
 Studio's image models, as a provider only, at the same base URL. Qwen-Image

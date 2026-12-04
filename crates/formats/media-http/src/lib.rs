@@ -10,6 +10,8 @@
 //! - [`minimax`]: MiniMax's video generation and speech synthesis, on its
 //!   own API.
 //! - [`openrouter`]: OpenRouter's video generation.
+//! - [`bfl`]: Black Forest Labs' FLUX image generation, each a task run to
+//!   its end.
 //! - [`dashscope`]: Alibaba Cloud Model Studio's speech synthesis,
 //!   recognition, image generation and video generation, on DashScope's own
 //!   API.
@@ -27,6 +29,7 @@ use respan_gateway_http::native::Json;
 use serde_json::{Map, Value};
 
 pub mod bedrock;
+pub mod bfl;
 pub mod dashscope;
 mod edge;
 pub mod empiriolabs;
@@ -99,6 +102,7 @@ impl Natives for gemini::GeminiTranscriptions {}
 impl Natives for gemini::GeminiOmni {}
 impl Natives for minimax::MiniMaxVideos {}
 impl Natives for openrouter::OpenRouterVideos {}
+impl Natives for bfl::BflImages {}
 impl Natives for dashscope::DashScopeImages {}
 impl Natives for dashscope::DashScopeSpeech {}
 impl Natives for dashscope::DashScopeTranscriptions {}

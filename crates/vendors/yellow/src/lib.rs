@@ -5,6 +5,7 @@
 pub mod azure;
 pub mod baseten;
 pub mod bedrock;
+pub mod bfl;
 pub mod cerebras;
 pub mod cloudflare;
 pub mod concentrate;
@@ -64,6 +65,7 @@ pub const ALL: &[&Vendor] = &[
     &primeintellect::VENDOR,
     &zai::VENDOR,
     &deeprelay::VENDOR,
+    &bfl::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,

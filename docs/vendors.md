@@ -56,6 +56,7 @@ Each vendor is in one of two tiers:
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/primeintellect-dark.png"><img src="assets/vendors/primeintellect.png" width="20" height="20" alt=""></picture> | Prime Intellect | `primeintellect` | `PRIME_API_KEY` | `openai-chat`, `decisions` (its evaluations, at `/evaluations`) |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/morph-dark.svg"><img src="assets/vendors/morph.svg" width="20" height="20" alt=""></picture> | Morph | `morph` | `MORPH_API_KEY` | `openai-chat`, `openai-transcriptions`, `decisions` (at `/systemone`) |
 | <img src="assets/vendors/deeprelay.svg" width="20" height="20" alt=""> | DeepRelay | `deeprelay` | `DEEPRELAY_API_KEY` | `openai-chat`, `openai-embeddings`, `openai-images`, `openai-videos` (a creation's `seconds` a number) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/bfl-dark.svg"><img src="assets/vendors/bfl.svg" width="20" height="20" alt=""></picture> | Black Forest Labs | `bfl` | `BFL_API_KEY` | `bfl-images` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/phonic-dark.svg"><img src="assets/vendors/phonic.svg" width="20" height="20" alt=""></picture> | Phonic | `phonic` | `PHONIC_API_KEY` | `phonic-sts` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/groq-dark.svg"><img src="assets/vendors/groq.svg" width="20" height="20" alt=""></picture> | Groq | `groq` | `GROQ_API_KEY` | `openai-chat`, `openai-transcriptions`, `openai-speech` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/cerebras-dark.svg"><img src="assets/vendors/cerebras.svg" width="20" height="20" alt=""></picture> | Cerebras | `cerebras` | `CEREBRAS_API_KEY` | `openai-chat` |
@@ -122,6 +123,7 @@ covers, such as a video's size, is set by that field only.
 | `zai-videos` | `zai` | `fps`, `quality` |
 | `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
+| `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
 | `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
 
 `provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,
@@ -214,6 +216,11 @@ speech synthesis, recognition, Qwen-Image and Wan image generation and Wan
 video generation, which its
 OpenAI-compatible endpoint does not serve), take its region's API with the
 version, `https://dashscope-intl.aliyuncs.com/api/v1`, the key a bearer token.
+
+Black Forest Labs' format, `bfl-images` (FLUX image generation and editing),
+takes its API with the version, `https://api.bfl.ai/v1`, the key in `x-key`.
+Each model is an endpoint below it, and a task is polled at the host of the
+region that runs it, which its answer names, without the key.
 
 Z.ai's formats, its OpenAI-compatible ones and `zai-videos` (CogVideoX
 video generation), take its international site's API with the version,

@@ -119,6 +119,11 @@ const POLL: Duration = Duration::from_secs(2);
 pub(crate) enum Step<O> {
     /// A job not ended, by its id as its video format gives it.
     Wait(String),
+    /// A job not ended, by its id, and what its making already said, such
+    /// as its usage, given after its outputs.
+    Made(String, Vec<O>),
+    /// The job last named, not ended.
+    Pending,
     /// Its outputs.
     Done(Vec<O>),
 }
@@ -143,7 +148,8 @@ pub(crate) fn job_in(
 /// The provider edge of `format`, whose provider may run a call as a job,
 /// run to its end within the call: `call` is its call and `read` reads
 /// each answer, the call's and a poll's alike. A job not ended is polled
-/// with `poll`, its video format's call, after a rest, until one is; a
+/// with `poll`, its video format's call, after a rest, until one is, and
+/// what its making said beside it ([`Step::Made`]) follows its outputs; a
 /// client that leaves ends the polling. Nothing times the wait but each
 /// call's own transport.
 pub(crate) fn bind_waited<I, O>(
@@ -161,19 +167,27 @@ where
     let (opening, sink) = bind_provider(io, format, call, move |_, _| steps(read));
     let opening = async move {
         let mut answer = opening.await?;
+        let (mut job, mut said) = (None, Vec::new());
         loop {
             if let Some(fault) = answer.refusal() {
                 return Ok(EventStream::refused(fault.clone()));
             }
             let step = answer.next().await;
             let step = step.ok_or_else(|| Fault::upstream("the provider answered nothing"))??;
-            let id = match step {
+            match step {
                 Step::Done(outputs) => {
-                    let outputs = futures::stream::iter(outputs.into_iter().map(Ok));
-                    return Ok(EventStream::stream(outputs));
+                    let outputs = outputs.into_iter().chain(said).map(Ok);
+                    return Ok(EventStream::stream(futures::stream::iter(outputs)));
                 }
-                Step::Wait(id) => id,
-            };
+                Step::Wait(id) => job = Some(id),
+                Step::Made(id, more) => {
+                    job = Some(id);
+                    said.extend(more);
+                }
+                Step::Pending => {}
+            }
+            let named = || Fault::upstream("the provider's answer names no job");
+            let id = job.clone().ok_or_else(named)?;
             tokio::time::sleep(POLL).await;
             let (polled, mut sink) =
                 bind_provider(more.another(), format, poll, move |_, _| steps(read));
