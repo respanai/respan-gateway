@@ -496,12 +496,13 @@ run to its end within the call, so its client waits as for any other image.
   so on. A `size` is the `width` and `height`, or the `aspect_ratio` it has
   for Kontext and FLUX1.1 Ultra, which take no sides; `auto` sends none. An
   `aspect_ratio`, `resolution`, `seed` and `output_format` go as they are.
-- It draws one image a call: a count above one, a mask, and a
-  `response_format` but `url` are refused, 400, before the call.
+  A mask, as a URL or a data URL, is FLUX.3.1's `mask` of the first image.
+- It draws one image a call: a count above one, a mask for another model,
+  and a `response_format` but `url` are refused, 400, before the call.
 - A task is `Pending`, `Reasoning` or `Generating` until `Ready`: its image
   is its `result`'s `sample`, at a URL signed for about ten minutes. A
-  moderated one (`Request Moderated`, `Content Moderated`) is a 400 naming
-  why, and any other end a 502.
+  moderated one (`Request Moderated`, `Content Moderated`) is a 400 coded
+  `content_filter` naming why, and any other end a 502.
 - What the task said of its charge when made, its `cost` in credits and the
   megapixels it read and drew (`input_mp`, `output_mp`), where the model
   reports them, is a native `{"usage": {..}}` after the image.

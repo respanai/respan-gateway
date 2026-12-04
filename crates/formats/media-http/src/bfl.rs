@@ -7,7 +7,7 @@ use crate::openai::OpenAiImages;
 use crate::options::{Setting, pass};
 use respan_gateway_conversation::{Media, MediaSource};
 use respan_gateway_conversation_http::fields::{invalid, media_url, merge_missing, set};
-use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
+use respan_gateway_core::{Connection, ErrorCode, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::request::Parts as RequestHead;
 use respan_gateway_http::http::{Method, Uri};
@@ -49,14 +49,16 @@ const USAGE: [&str; 3] = ["cost", "input_mp", "output_mp"];
 /// Kontext and FLUX1.1 Ultra, which take none, the `aspect_ratio` it has;
 /// `auto` sends none. Its `aspect_ratio`, `resolution`, `seed` and
 /// `output_format` go as they are, and its native fields of this format
-/// fill what those do not say. It draws one image a call: a count above one,
-/// a mask, and a `response_format` but `url` are refused, 400, before the
-/// call.
+/// fill what those do not say. A mask, as a URL or a data URL, is FLUX.3.1's
+/// `mask` of the first image. It draws one image a call: a count above one,
+/// a mask for another model, and a `response_format` but `url` are refused,
+/// 400, before the call.
 ///
 /// A task is `Pending`, `Reasoning` or `Generating` until it is `Ready`:
 /// its image is the `sample` of its `result`, at a URL Black Forest Labs
 /// signs for about ten minutes. One it moderated (`Request Moderated`,
-/// `Content Moderated`) is a 400 naming why; any other end is a 502. What
+/// `Content Moderated`) is a 400 coded `content_filter` naming why; any
+/// other end is a 502. What
 /// the task said of its charge when made, its `cost` in credits and the
 /// megapixels it read and drew (`input_mp`, `output_mp`), where the model
 /// reports them, is a native `{"usage": {..}}` after the image.
@@ -164,14 +166,19 @@ fn is_shaped(model: &str) -> bool {
     model.starts_with("flux-kontext") || model.starts_with("flux-pro-1.1-ultra")
 }
 
+/// Whether `model` takes a mask of the first image to edit.
+fn is_masked(model: &str) -> bool {
+    model.starts_with("flux-3.1")
+}
+
 /// The body of a call for `input`, of a client that named `vendor`.
 fn body(input: &Input, vendor: Option<&str>) -> Result<Map<String, Value>, Fault> {
     let model = input.model.as_deref().filter(|model| !model.is_empty());
     let model =
         model.ok_or_else(|| Fault::bad_request("an image needs a model, such as flux-2-pro"))?;
     let native = OpenAiImages::fields(&input.native);
-    if input.mask.is_some() {
-        return Err(invalid("mask", "is not taken by Black Forest Labs' models"));
+    if input.mask.is_some() && !is_masked(model) {
+        return Err(invalid("mask", "is not taken by this model"));
     }
     if input.count.is_some_and(|count| count > 1) {
         return Err(invalid(
@@ -207,6 +214,7 @@ fn body(input: &Input, vendor: Option<&str>) -> Result<Map<String, Value>, Fault
             }
         }
     }
+    set(&mut v, "mask", input.mask.as_ref().map(media_url));
     set(&mut v, "aspect_ratio", input.aspect_ratio.clone());
     if let Some(size) = input.size.as_deref().filter(|size| *size != "auto") {
         let (w, h) = dimensions(size).ok_or_else(|| invalid("size", "must be WIDTHxHEIGHT"))?;
@@ -279,9 +287,8 @@ fn read(raw: Bytes) -> Result<Step<Output>, Fault> {
                 true => moderated.to_owned(),
                 false => format!("{moderated} ({})", reasons.join(", ")),
             };
-            Err(Fault::bad_request(format!(
-                "Black Forest Labs refused the image: {why}"
-            )))
+            let fault = format!("Black Forest Labs refused the image: {why}");
+            Err(Fault::bad_request(fault).with(ErrorCode("content_filter".into())))
         }
         Some(other) => Err(Fault::upstream(format!(
             "Black Forest Labs' task ended as '{other}'"
@@ -389,6 +396,9 @@ mod tests {
             Some(FaultKind::Client)
         );
         assert_eq!(refused(|i| i.model = None), Some(FaultKind::Client));
+        let mut masked = input("flux-3.1-image", json!({}));
+        masked.mask = Some(image("https://a.example/m.png"));
+        assert_eq!(sent(&masked)["mask"], "https://a.example/m.png");
         let b64 = input("flux-2-pro", json!({ "response_format": "b64_json" }));
         assert!(body(&b64, None).is_err());
     }
@@ -442,6 +452,7 @@ mod tests {
             "details": { "Moderation Reasons": ["Violence"] } });
         let fault = step(moderated).err().expect("refused");
         assert_eq!(fault.kind(), FaultKind::Client);
+        assert_eq!(fault.code(), "content_filter");
         assert!(fault.message().ends_with("Request Moderated (Violence)"));
         for ended in [
             json!({ "status": "Error" }),
