@@ -33,9 +33,11 @@ pub enum KeyIn {
 #[derive(Debug, Clone, Copy)]
 pub enum Reach {
     /// Over HTTP, following the redirects `follow` allows, if any: a call
-    /// that follows one waits at most 10 s to connect.
+    /// that follows one waits at most 10 s to connect. A call that names
+    /// its own location ([`set_location`](crate::path::set_location)) goes
+    /// only where `follow` allows too.
     Http {
-        /// The redirects followed.
+        /// The redirects followed, and the locations a call may name.
         follow: Option<fn(&Uri) -> bool>,
     },
     /// As a WebSocket session, its base URL in `ws`/`wss`.

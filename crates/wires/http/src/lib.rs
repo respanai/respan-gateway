@@ -42,7 +42,8 @@
 //!   ([`Original`](crate::raw::Original), [`RawReply`](crate::raw::RawReply)), and the mark of a call relayed to a provider of the client's own format ([`Relayed`](crate::raw::Relayed)), which `respan-gateway-plugin-relay`'s `Relay` sets.
 //! - [`path`]: how a request's path is matched ([`clean_path`](crate::path::clean_path),
 //!   [`path_ends_with`](crate::path::path_ends_with)) and forwarded
-//!   ([`forwarded_path`](crate::path::forwarded_path), [`set_path`](crate::path::set_path)).
+//!   ([`forwarded_path`](crate::path::forwarded_path), [`set_path`](crate::path::set_path)),
+//!   and a call's own location ([`set_location`](crate::path::set_location)).
 //! - [`content`]: a body's content type, whether a response is a stream,
 //!   and the JSON of a body or event.
 //! - [`upstream`]: a provider format as its spec has it reached
