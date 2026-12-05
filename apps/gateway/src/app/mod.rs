@@ -193,7 +193,7 @@ impl App {
     /// not list is missing.
     pub async fn models(&self) -> (Vec<Value>, Vec<String>) {
         let built = self.shared.current();
-        let models = Models::new(&built.plan.upstreams, built.plan.routes.clone());
+        let models = Models::new(&built.plan);
         models.collect().await
     }
 
@@ -202,7 +202,7 @@ impl App {
     /// of them did.
     pub async fn probe(&self) -> (String, bool) {
         let built = self.shared.current();
-        let models = Models::new(&built.plan.upstreams, built.plan.routes.clone());
+        let models = Models::new(&built.plan);
         let (providers, servers) = tokio::join!(models.probe(), mcp::probe(&built.plan.mcp));
         let probes: Vec<Probe> = providers.into_iter().chain(servers).collect();
         // Listing contacts the servers, so only here, never in `report`.

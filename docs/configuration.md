@@ -168,6 +168,9 @@ kinds. A failed candidate falls back to the next (`tries`, `backoff`), and
 `hedge = "200ms"` races them instead. To see where a model would go and
 why, use `GET /ui/api/routes/explain?model=M`.
 
+When `gemini-embeddings` is served, `GET /v1beta/models` and its individual
+model endpoint describe embedding models with the `embedContent` method.
+
 ## Pricing
 
 Each call is priced at its model's price, from the provider's model list or
