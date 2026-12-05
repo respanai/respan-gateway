@@ -14,11 +14,11 @@ function seconds(stamp: string): number {
 /** The cues of an SRT or WebVTT document; blocks without a time range are skipped. */
 export function parseCues(document: string): Cue[] {
   const cues: Cue[] = [];
-  for (const block of document.replace(/\r/g, "").split(/\n{2,}/)) {
+  for (const block of document.replace(/\r\n?/g, "\n").split(/\n{2,}/)) {
     const lines = block.split("\n");
     const at = lines.findIndex((l) => l.includes("-->"));
     if (at === -1) continue;
-    const [start, end] = lines[at].split("-->").map((s) => seconds(s.trim().split(" ")[0]));
+    const [start, end] = lines[at].split("-->").map((s) => seconds(s.trim().split(/[ \t]/, 1)[0]));
     const text = lines.slice(at + 1).join("\n").trim();
     if (Number.isFinite(start) && Number.isFinite(end) && text) cues.push({ start, end, text });
   }
