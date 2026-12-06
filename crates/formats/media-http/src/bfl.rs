@@ -44,15 +44,15 @@ const USAGE: [&str; 3] = ["cost", "input_mp", "output_mp"];
 ///
 /// A request needs a model. Its prompt is the `prompt`; the images to edit,
 /// each a URL or a data URL of its bytes, are FLUX.3's `images`, FLUX1.1
-/// and FLUX.1 dev's one `image_prompt`, and any other model's `input_image`,
-/// `input_image_2` and so on. A `size` is the `width` and `height`, or, for
-/// Kontext and FLUX1.1 Ultra, which take none, the `aspect_ratio` it has;
-/// `auto` sends none. Its `aspect_ratio`, `resolution`, `seed` and
-/// `output_format` go as they are, and its native fields of this format
-/// fill what those do not say. A mask, as a URL or a data URL, is FLUX.3.1's
-/// `mask` of the first image. It draws one image a call: a count above one,
-/// a mask for another model, and a `response_format` but `url` are refused,
-/// 400, before the call.
+/// and FLUX.1 dev's one `image_prompt`, FLUX.1 Fill's one `image`, and any
+/// other model's `input_image`, `input_image_2` and so on. A `size` is the
+/// `width` and `height`, or, for Kontext and FLUX1.1 Ultra, which take none,
+/// the `aspect_ratio` it has; `auto` sends none. Its `aspect_ratio`,
+/// `resolution`, `seed` and `output_format` go as they are, and its native
+/// fields of this format fill what those do not say. A mask, as a URL or a
+/// data URL, is the `mask` of the first image, for FLUX.3.1 and FLUX.1 Fill.
+/// It draws one image a call: a count above one, a mask for another model,
+/// and a `response_format` but `url` are refused, 400, before the call.
 ///
 /// A task is `Pending`, `Reasoning` or `Generating` until it is `Ready`:
 /// its image is the `sample` of its `result`, at a URL Black Forest Labs
@@ -146,6 +146,8 @@ enum Sources {
     Listed,
     /// FLUX1.1 and FLUX.1 dev: one, `image_prompt`.
     Prompted,
+    /// FLUX.1 Fill: one, `image`.
+    Filled,
     /// Any other: `input_image`, `input_image_2` and so on.
     Numbered,
 }
@@ -154,6 +156,8 @@ enum Sources {
 fn sources(model: &str) -> Sources {
     if model.starts_with("flux-3") {
         Sources::Listed
+    } else if model.starts_with("flux-pro-1.0-fill") {
+        Sources::Filled
     } else if model.starts_with("flux-pro-1.1") || model.starts_with("flux-dev") {
         Sources::Prompted
     } else {
@@ -168,7 +172,7 @@ fn is_shaped(model: &str) -> bool {
 
 /// Whether `model` takes a mask of the first image to edit.
 fn is_masked(model: &str) -> bool {
-    model.starts_with("flux-3.1")
+    model.starts_with("flux-3.1") || model.starts_with("flux-pro-1.0-fill")
 }
 
 /// The body of a call for `input`, of a client that named `vendor`.
@@ -200,9 +204,10 @@ fn body(input: &Input, vendor: Option<&str>) -> Result<Map<String, Value>, Fault
         Sources::Listed => {
             v.insert("images".into(), images.collect::<Vec<_>>().into());
         }
-        Sources::Prompted if input.images.len() > 1 => {
+        Sources::Prompted | Sources::Filled if input.images.len() > 1 => {
             return Err(invalid("image", "must be one for this model"));
         }
+        Sources::Filled => set(&mut v, "image", images.next()),
         Sources::Prompted => set(&mut v, "image_prompt", images.next()),
         Sources::Numbered => {
             for (at, image) in images.enumerate() {
@@ -367,6 +372,14 @@ mod tests {
         assert!(body(&i, None).is_err(), "it takes one");
         i.images.truncate(1);
         assert_eq!(sent(&i)["image_prompt"], "https://a.example/1.png");
+        i.model = Some("flux-pro-1.0-fill".into());
+        i.mask = Some(image("https://a.example/m.png"));
+        let filled = sent(&i);
+        assert_eq!(filled["image"], "https://a.example/1.png");
+        assert_eq!(filled["mask"], "https://a.example/m.png");
+        assert!(filled.get("input_image").is_none());
+        i.images.push(image("https://a.example/2.png"));
+        assert!(body(&i, None).is_err(), "it takes one");
     }
 
     #[test]
