@@ -2,13 +2,13 @@
 //! /images/edits` (a form, or JSON naming its images by URL), answered
 //! whole in JSON or, if asked, as a stream of events.
 
-use super::multipart::{self, Writer};
 use super::{
     Fields, Form, as_usage_extras, b64, bind_client, bind_provider, bytes_of, event_json,
     file_name, invalid, is_true, json_bytes, merge_missing, mime_of, missing, post_to, read_usage,
-    rest_of, sends, set, sniff, sse_event, streams, take_count, take_string, unb64, unix_now,
-    unreadable, usage_extras, whole_json, write_field, write_usage,
+    rest_of, sends, sent_fields, set, sniff, sse_event, streams, take_count, take_integer,
+    take_string, unb64, unix_now, unreadable, usage_extras, whole_json, write_field, write_usage,
 };
+use crate::multipart::{self, Writer};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{data_url, media_url};
 use respan_gateway_core::Provider;
@@ -32,14 +32,17 @@ const EDITS: &str = "/images/edits";
 /// a path ending in `/images/generations` or `/images/edits`.
 ///
 /// An edit's images and mask are files of a form (`image`, or `image[]`
-/// for several, and `mask`), or, in JSON, URLs (`images: [{"image_url"}]`);
-/// an image a client names by file id cannot be relayed and is refused. Its
-/// mask is a native field, `mask: {"image_url"}`, a data URL of a file's
-/// bytes. A call writes an edit, a request with images, as a form, or as
-/// JSON if an image or the mask is a URL, which a form cannot hold.
+/// for several, and `mask`), or, in JSON, URLs (`images: [{"image_url"}]`,
+/// `mask: {"image_url"}`); an image a client names by file id cannot be
+/// relayed and is refused. A call writes an edit, a request with images, as
+/// a form, or as JSON if an image or the mask is a URL, which a form cannot
+/// hold.
 ///
-/// A request's fields but its model, prompt, `n`, `size` and images, such as
-/// its `quality`, `output_format` or `user`, are its native fields.
+/// A request's `model`, `prompt`, `n`, `size`, images and mask, and the
+/// extra keys compatible vendors take under the kind's names,
+/// `aspect_ratio`, `resolution`, `seed`, `negative_prompt` and
+/// `output_format`, are typed; its other fields, such as its `quality` or
+/// `user`, are its native fields.
 ///
 /// A whole response decodes into a [`Start`] of its fields, `created` among
 /// them, an [`Image`] per item of `data` (its `b64_json` decoded, or its
@@ -96,10 +99,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiImages {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let stream = streams(&io, &[GENERATIONS, EDITS], |f| is_true(f.get("stream")));
+        let owned = io.owns("provider");
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream),
+            move |head, input| post(head, input, stream, owned),
             read_response,
         ))
     }
@@ -114,13 +118,20 @@ fn decode_request(head: &RequestHead, form: &Form) -> Result<Input, Fault> {
     input.model = take_string(&mut map, "model")?;
     input.count = take_count(&mut map, "n")?;
     input.size = take_string(&mut map, "size")?;
+    input.aspect_ratio = take_string(&mut map, "aspect_ratio")?;
+    input.resolution = take_string(&mut map, "resolution")?;
+    input.seed = take_integer(&mut map, "seed")?;
+    input.negative_prompt = take_string(&mut map, "negative_prompt")?;
+    input.output_format = take_string(&mut map, "output_format")?;
+    input.mask = match map.remove("mask") {
+        None | Some(Value::Null) => None,
+        Some(mask) => Some(linked(&mask, "mask")?),
+    };
     map.remove("stream");
     for (name, media) in files {
         match name.as_str() {
             "image" if edit => input.images.push(media),
-            "mask" if edit && !map.contains_key("mask") => {
-                map.insert("mask".into(), json!({ "image_url": media_url(&media) }));
-            }
+            "mask" if edit && input.mask.is_none() => input.mask = Some(media),
             _ => return Err(invalid(&name, "is not a file this endpoint takes")),
         }
     }
@@ -160,12 +171,13 @@ fn linked(v: &Value, param: &str) -> Result<Media, Fault> {
 
 /// The call of `input`: a generation in JSON; an edit as a form, or in
 /// JSON if an image or the mask is not bytes.
-fn post(
+pub(crate) fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
-    let mut v = fields(input, stream);
+    let mut v = fields(input, stream, owned);
     let count = match v.get("n") {
         Some(Value::String(count)) => count.trim().parse::<u32>().ok(),
         Some(count) => count.as_u64().and_then(|n| u32::try_from(n).ok()),
@@ -177,10 +189,8 @@ fn post(
         post_to(head, GENERATIONS, "application/json")?;
         return Ok(sends(json_bytes(&v)?));
     }
-    let mask = v
-        .get("mask")
-        .map(|m| linked(m, "mask").ok().filter(|m| bytes_of(m).is_some()));
-    if mask.as_ref().is_some_and(Option::is_none)
+    let mask = input.mask.as_ref().filter(|m| bytes_of(m).is_some());
+    if (input.mask.is_some() && mask.is_none())
         || !input.images.iter().all(|media| bytes_of(media).is_some())
     {
         let link = |media: &Media| json!({ "image_url": media_url(media) });
@@ -199,7 +209,7 @@ fn post(
         _ => "image[]",
     };
     let files = input.images.iter().map(|media| (name, media));
-    for (name, media) in files.chain(mask.flatten().iter().map(|mask| ("mask", mask))) {
+    for (name, media) in files.chain(mask.into_iter().map(|mask| ("mask", mask))) {
         let bytes = bytes_of(media).cloned().unwrap_or_default();
         form.file(name, &file_name(media, "image"), &media.mime_type, &bytes);
     }
@@ -208,13 +218,21 @@ fn post(
 
 /// The fields of a call but its images: its typed fields, then its native
 /// ones.
-fn fields(input: &Input, stream: bool) -> Map<String, Value> {
+fn fields(input: &Input, stream: bool, owned: bool) -> Map<String, Value> {
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("prompt".into(), input.prompt.clone().into());
     set(&mut v, "n", input.count);
     set(&mut v, "size", input.size.clone());
-    merge_missing(&mut v, input.native.fields::<Key>());
+    set(&mut v, "aspect_ratio", input.aspect_ratio.clone());
+    set(&mut v, "resolution", input.resolution.clone());
+    set(&mut v, "seed", input.seed);
+    set(&mut v, "negative_prompt", input.negative_prompt.clone());
+    set(&mut v, "output_format", input.output_format.clone());
+    if let Some(mask) = &input.mask {
+        v.insert("mask".into(), json!({ "image_url": media_url(mask) }));
+    }
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     if stream {
         v.insert("stream".into(), true.into());
     }
@@ -262,7 +280,7 @@ impl Decoder<Output> for Streamed {
 }
 
 /// The events of a whole JSON response.
-fn decode_whole(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+pub(crate) fn decode_whole(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let v = whole_json(NAME, raw, |v| v["data"].is_array())?;
     let format = v["output_format"].as_str();
     let mut start = Start::default();
@@ -524,7 +542,15 @@ mod tests {
     use respan_gateway_http::{Body, connect};
 
     fn edit(body: Value) -> Result<Input, Fault> {
-        let head = http::Request::post(EDITS).body(()).unwrap_or_default();
+        request(EDITS, body)
+    }
+
+    fn generation(body: Value) -> Result<Input, Fault> {
+        request(GENERATIONS, body)
+    }
+
+    fn request(path: &str, body: Value) -> Result<Input, Fault> {
+        let head = http::Request::post(path).body(()).unwrap_or_default();
         let (head, raw) = (head.into_parts().0, Bytes::from(body.to_string()));
         let form = Form {
             headers: &head.headers,
@@ -551,6 +577,28 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_extra_keys_are_typed_and_written_back() {
+        let body = json!({
+            "prompt": "a fox", "size": "1024x1024", "aspect_ratio": "16:9",
+            "resolution": "2K", "seed": "7", "negative_prompt": "blur",
+            "output_format": "webp", "quality": "high",
+        });
+        let input = generation(body.clone()).expect("a generation");
+        assert_eq!(input.aspect_ratio.as_deref(), Some("16:9"));
+        assert_eq!(input.resolution.as_deref(), Some("2K"));
+        assert_eq!(input.seed, Some(7));
+        assert_eq!(input.negative_prompt.as_deref(), Some("blur"));
+        assert_eq!(input.output_format.as_deref(), Some("webp"));
+        let native = Value::Object(input.native.fields::<Key>().clone());
+        assert_eq!(native, json!({"quality": "high"}));
+        let written = Value::Object(fields(&input, false, false));
+        assert_eq!(written["aspect_ratio"], "16:9");
+        assert_eq!(written["seed"], 7);
+        assert_eq!(written["quality"], "high");
+        assert!(generation(json!({"prompt": "p", "seed": "x"})).is_err());
+    }
+
+    #[test]
     fn a_json_edit_names_its_images_by_url_and_is_written_so() {
         let body = json!({
             "prompt": "p",
@@ -566,12 +614,13 @@ mod tests {
         assert_eq!(input.images[0].source, first);
         assert_eq!(input.images[1].mime_type, "image/webp");
         let native = input.native.fields::<Key>().clone();
+        assert_eq!(Value::Object(native), json!({"quality": "high"}));
         assert_eq!(
-            Value::Object(native),
-            json!({"mask": body["mask"], "quality": "high"})
+            input.mask.as_ref().map(|m| m.source.clone()),
+            Some(MediaSource::Bytes(Bytes::from_static(b"mask")))
         );
         let mut head = http::Request::new(()).into_parts().0;
-        let encoder = post(&mut head, &input, false).expect("a call");
+        let encoder = post(&mut head, &input, false, false).expect("a call");
         assert_eq!(head.uri.path(), EDITS);
         assert_eq!(head.headers[http::header::CONTENT_TYPE], "application/json");
         let written = {
@@ -583,7 +632,7 @@ mod tests {
         assert_eq!(written, body);
         // Of bytes alone, it is a form, its mask a file.
         input.images.pop();
-        let mut encoder = post(&mut head, &input, false).expect("a call");
+        let mut encoder = post(&mut head, &input, false, false).expect("a call");
         let written = encoder.encode_all(&[input]).unwrap_or_default();
         let written = String::from_utf8_lossy(&written);
         assert!(

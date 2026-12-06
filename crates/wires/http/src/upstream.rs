@@ -14,6 +14,12 @@ use crate::ProviderIo;
 /// What makes a provider's calls, one I/O each.
 pub type Connect = Arc<dyn Fn(Extensions) -> ProviderIo + Send + Sync>;
 
+/// The id of the vendor a call goes to, as a config names it, in the call's
+/// extensions: what a format reads to know whose settings are its own
+/// ([`ProviderIo::vendor`]). A provider of no vendor has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorId(pub &'static str);
+
 /// Where a format takes a provider's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyIn {
@@ -27,9 +33,11 @@ pub enum KeyIn {
 #[derive(Debug, Clone, Copy)]
 pub enum Reach {
     /// Over HTTP, following the redirects `follow` allows, if any: a call
-    /// that follows one waits at most 10 s to connect.
+    /// that follows one waits at most 10 s to connect. A call that names
+    /// its own location ([`set_location`](crate::path::set_location)) goes
+    /// only where `follow` allows too.
     Http {
-        /// The redirects followed.
+        /// The redirects followed, and the locations a call may name.
         follow: Option<fn(&Uri) -> bool>,
     },
     /// As a WebSocket session, its base URL in `ws`/`wss`.

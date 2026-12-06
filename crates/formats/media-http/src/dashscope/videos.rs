@@ -3,7 +3,9 @@
 
 use super::says_error;
 use crate::edge::{bind_jobs, ended_as, gets, job_error, job_of, posts, unsupported, video_at};
-use respan_gateway_conversation_http::fields::{media_url, merge_missing, set};
+use crate::openai::OpenAiVideos;
+use crate::options::{Setting, pass};
+use respan_gateway_conversation_http::fields::{invalid, media_url, merge_missing, set};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::{HeaderName, HeaderValue};
@@ -16,6 +18,13 @@ use serde_json::{Map, Value, json};
 const NAME: &str = "dashscope-videos";
 
 type Key = crate::Own<DashScopeVideos>;
+
+/// What `provider.options.qwen` lets through, and where it goes.
+const OPTIONS: [Setting; 3] = [
+    ("prompt_extend", &["parameters"]),
+    ("watermark", &["parameters"]),
+    ("shot_type", &["parameters"]),
+];
 
 /// What starts the id of a job of DashScope's: its own ids are bare UUIDs.
 pub(crate) const PREFIX: &str = "dashscope_";
@@ -32,7 +41,8 @@ const SYNTHESIS: &str = "/services/aigc/video-generation/video-synthesis";
 /// A creation needs a model (`wan2.2-t2v-plus`). Its prompt and reference
 /// image, a URL or a data URL of its bytes, are the `input`'s `prompt` and
 /// `img_url`; its `seconds` and `size` (written `832*480`) the
-/// `parameters`' `duration` and `size`. Its native fields of this format
+/// `parameters`' `duration` and `size`, its `negative_prompt` the `input`'s
+/// and its `seed` a parameter. Its native fields of this format
 /// are the body's, an `input` or `parameters` object laid into those
 /// field by field, such as `negative_prompt` or `resolution`.
 ///
@@ -44,6 +54,10 @@ const SYNTHESIS: &str = "/services/aigc/video-generation/video-synthesis";
 /// the video only there, so content, like another format's operation, such
 /// as OpenAI's remix, delete, list or thumbnail, is refused, 400, before
 /// any call.
+///
+/// A client of OpenAI's endpoint may send the `provider.options.qwen`
+/// settings of this vendor (`prompt_extend`, `watermark` and `shot_type`, in `parameters`), which join the body; another key, or one
+/// a field the request already maps holds, is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DashScopeVideos;
 
@@ -69,15 +83,30 @@ impl Format<ProviderIo, Output, Input> for DashScopeVideos {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| call_as(head, input, vendor.as_deref());
         Ok(bind_jobs(io, NAME, call, read_job))
     }
 }
 
 /// The call of `input`: its method and path, and its body's encoder.
-fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+pub(super) fn call(
+    head: &mut RequestHead,
+    input: &Input,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
+    call_as(head, input, None)
+}
+
+/// The call of `input` to `vendor`.
+fn call_as(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     match input {
         Input::Create(create) => {
-            let call = posts(head, SYNTHESIS, &create_body(create)?)?;
+            let call = posts(head, SYNTHESIS, &create_body(create, vendor)?)?;
             let asynchronous = HeaderValue::from_static("enable");
             (head.headers).insert(HeaderName::from_static("x-dashscope-async"), asynchronous);
             Ok(call)
@@ -91,7 +120,7 @@ fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 }
 
 /// A creation's JSON body.
-fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
+fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Value>, Fault> {
     let model = create.model.as_deref();
     let model = model
         .ok_or_else(|| Fault::bad_request("a video needs a model, such as wan2.2-t2v-plus"))?;
@@ -102,8 +131,20 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
         "img_url",
         create.reference.as_ref().map(media_url),
     );
+    set(
+        &mut input,
+        "negative_prompt",
+        create.negative_prompt.clone(),
+    );
     let mut parameters = Map::new();
     set(&mut parameters, "duration", create.seconds);
+    if let Some(seed) = create.seed {
+        let seed = u32::try_from(seed)
+            .ok()
+            .filter(|seed| *seed <= i32::MAX as u32)
+            .ok_or_else(|| invalid("seed", "must be between 0 and 2147483647"))?;
+        parameters.insert("seed".into(), seed.into());
+    }
     let size = create.size.as_ref().map(|size| size.replace('x', "*"));
     set(&mut parameters, "size", size);
     let mut v = Map::new();
@@ -112,12 +153,13 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
     if !parameters.is_empty() {
         v.insert("parameters".into(), parameters.into());
     }
+    pass::<OpenAiVideos>(&create.native, vendor, "DashScope video", &OPTIONS, &mut v)?;
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
 }
 
 /// The job of an answer `raw`: a task made or polled.
-fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+pub(super) fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
     if says_error(&v) {
@@ -175,6 +217,19 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_prompt_and_a_seed_are_the_tasks() {
+        let mut create = Create::new("a wave");
+        create.model = Some("wan2.2-t2v-plus".into());
+        create.negative_prompt = Some("blur".into());
+        create.seed = Some(7);
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        assert_eq!(body["input"]["negative_prompt"], "blur");
+        assert_eq!(body["parameters"]["seed"], 7);
+        create.seed = Some(-1);
+        assert!(create_body(&create, None).is_err());
+    }
+
+    #[test]
     fn a_creation_is_an_async_task_of_an_input_and_its_parameters() {
         let mut create = Create::new("a wave");
         create.model = Some("wan2.2-t2v-plus".into());
@@ -189,7 +244,7 @@ mod tests {
         assert_eq!(head.method, Method::POST);
         assert_eq!(head.uri.path(), SYNTHESIS);
         assert_eq!(head.headers["x-dashscope-async"], "enable");
-        let body = create_body(&create).expect("written");
+        let body = create_body(&create, None).expect("written");
         assert_eq!(
             Value::Object(body),
             json!({ "model": "wan2.2-t2v-plus",
@@ -197,7 +252,7 @@ mod tests {
                 "parameters": { "duration": 5, "size": "832*480", "seed": 7 } })
         );
         create.model = None;
-        assert!(create_body(&create).is_err());
+        assert!(create_body(&create, None).is_err());
     }
 
     #[test]
@@ -260,5 +315,30 @@ mod tests {
                 "size is not in the correct format."
             ))
         );
+    }
+
+    #[test]
+    fn provider_options_of_this_vendor_join_the_parameters_and_a_mapped_one_is_refused() {
+        use crate::Natives;
+        use crate::openai::OpenAiVideos;
+        let options = |settings: Value| {
+            let provider = json!({ "options": { "qwen": settings } });
+            let mut create = Create::new("a cat");
+            create.model = Some("wan2.2-t2v-plus".into());
+            create.seconds = Some(5);
+            create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+                f.insert("provider".into(), provider);
+            });
+            create
+        };
+        let create = options(json!({ "prompt_extend": false, "watermark": true }));
+        let body = create_body(&create, Some("qwen")).expect("written");
+        assert_eq!(
+            body["parameters"],
+            json!({ "duration": 5, "prompt_extend": false, "watermark": true })
+        );
+        let create = options(json!({ "duration": 10 }));
+        let fault = create_body(&create, Some("qwen")).expect_err("refused");
+        assert!(fault.message().contains("provider.options.qwen.duration"));
     }
 }

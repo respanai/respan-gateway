@@ -11,7 +11,9 @@ A format implements core directly in two orientations:
 - `Format<ClientIo, Input, Output>` accepts a request and writes its response.
 - `Format<ProviderIo, Output, Input>` sends a request and reads its response.
 
-`ClientIo` owns one accepted exchange. `ProviderIo` owns one provider attempt.
+`ClientIo` owns one accepted exchange. `ProviderIo` owns one provider attempt;
+`ProviderIo::another` is the I/O of one more call of the same attempt, such
+as a poll of the job its call made.
 Their `bind`s mirror each other: a format gives each a reader and a writer,
 in the order they happen on its edge, and the binding drives them over the
 body.
@@ -230,6 +232,14 @@ Backends can share connection pools; each factory invocation owns a fresh
 attempt. A transport prepares a call with `prepare_call` against a base URL
 that `base_url` checked; the binding has already stripped what a proxy must not
 pass on, so a custom transport cannot forward it by omission.
+
+A call's path extends its transport's base URL. A provider that names a
+location of its own, such as a job's polling URL at another host, is called
+there with `path::set_location`, which marks the call `Located`: `HttpTransport`
+sends a `GET` or `HEAD` so marked only to a location its format's redirects
+may go (`Reach::Http`), with the key at the base's origin and without it at
+another, and fails any other `upstream`. A transport that does not know the
+mark sends the call's path to its base.
 
 `Some(completion)` reports outgoing writing independently of the response:
 response headers and response EOF do not shorten that wait. `None` means the

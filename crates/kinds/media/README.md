@@ -7,11 +7,17 @@ formats over HTTP are
 
 | Module | Kind | `Input` | `Output` events |
 | --- | --- | --- | --- |
-| `image` | Image generation and edits | `prompt`, source `images` (an edit has them), `count`, `size` | `Start`, `Image`, `Usage` |
+| `image` | Image generation and edits | `prompt`, source `images` (an edit has them), `count`, `size`, `aspect_ratio`, `resolution`, `seed`, `negative_prompt`, `mask`, `output_format` | `Start`, `Image`, `Usage` |
 | `transcription` | Speech to text, or to English (`Task`) | `audio`, `task`, `language`, `prompt`, `temperature` | `Delta`, `Transcript`, `Rendered`, `Usage`, `Seconds` |
-| `speech` | Text to speech | `text`, `voice`, `instructions`, `speed`, `audio_format` | `Audio` chunks, `Usage` |
-| `embedding` | Embeddings of texts, images and videos | `items` (`Text`, `Parts` of texts and media, or a format's own item), `dimensions` | `Start`, `Embedding` vectors, `Usage`, `InputTokens` by modality |
-| `video` | Video generation, a job | an operation: `Create` (`model`, `prompt`, `seconds`, `size`, a `reference` image), `Retrieve`, `Content`, or a format's own (`Native`, on a job `id`) | `Job`, `Content` chunks, a format's own answer (`Native`, the jobs' `ids` it names) |
+| `speech` | Text to speech | `text`, `voice`, `instructions`, `speed`, `audio_format`, `sample_rate` | `Audio` chunks, `Usage` |
+| `embedding` | Embeddings of texts, images and videos | `items` (`Text`, `Parts` of texts and media, or a format's own item), `dimensions`, `input_type` (`Query`, `Document`, `Classification`, `Clustering`) | `Start`, `Embedding` vectors, `Usage`, `InputTokens` by modality |
+| `video` | Video generation, a job | an operation: `Create` (`model`, `prompt`, `seconds`, `size`, `aspect_ratio`, `resolution`, a `reference` image, `generate_audio`, `negative_prompt`, `seed`), `Retrieve`, `Content`, or a format's own (`Native`, on a job `id`) | `Job`, `Content` chunks, a format's own answer (`Native`, the jobs' `ids` it names) |
+
+`size` is exact pixels, `resolution` the provider's named tier (`2K`, `720p`)
+and `aspect_ratio` the shape alone (`16:9`): three fields, not one value under
+three names. A format writes an explicit `aspect_ratio` or `resolution` as
+given, and rebuilds none of them into a `size`; a `size` alone is read as the
+shape and tier of a provider that takes only those.
 
 Every `Input` has an optional `model`, read by `model()` and rewritten by
 `set_model()`, as a router does; a video's is a `Create`'s alone. Media are the
@@ -42,7 +48,7 @@ reach the provider that made the job. Nothing in the request says which but
 the id's spelling: OpenAI Videos' ids start `video_` (OpenAI's own API was
 removed on 2026-09-24; a compatible provider's), Gemini Omni's `omni_` (and `veo_`, as it once spelled them), OpenRouter's
 `gen-vid-`, Together's `together_`, EmpirioLabs AI's `empiriolabs_`, DashScope's `dashscope_`,
-Z.ai's `zai_`, MiniMax's `minimax_`.
+Z.ai's `zai_`, MiniMax's `minimax_`, Black Forest Labs' `bfl_`.
 `video::VideoJobs`, registered after the router, sends each follow-up (and
 a page after one) to its job's provider by that spelling. Providers that
 spell ids alike, such as two deployments of one vendor, have their ids

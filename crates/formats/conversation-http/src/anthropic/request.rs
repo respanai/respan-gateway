@@ -4,19 +4,21 @@
 //! `native` of the request, the tool or the part.
 
 use crate::schema::{
-    EFFORT_BUDGETS, arguments_object, base64_field, decode_content, decode_tools, each_tool,
-    edit_native, effort_for, encode_content, merge_missing, only, read_search, remainder,
-    required_str, rest_of, set, take_native, untranslatable, write_search,
+    EFFORT_BUDGETS, GATEWAY_SERVER, arguments_object, base64_field, decode_content, decode_tools,
+    each_tool, edit_native, effort_for, encode_content, location_value, merge_missing,
+    no_such_tool, only, provided_fields, remainder, required_str, rest_of, search_of, set,
+    take_location, take_native, take_strict, take_strings, untranslatable,
 };
 use crate::schema::{Own, Schema};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use respan_gateway_conversation::{
     Content, Effort, Input, Media, MediaSource, Message, ProviderTool, Reasoning, ResponseFormat,
-    Tool, ToolChoice,
+    Role, Tool, ToolChoice,
 };
 use respan_gateway_core::Fault;
 use respan_gateway_core::Native;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 
 use crate::anthropic::AnthropicMessages;
 use crate::anthropic::output_schema::output_schema;
@@ -24,7 +26,7 @@ use crate::anthropic::output_schema::output_schema;
 /// Anthropic's custom tools and choice, with whether calls may be
 /// parallel, as the kind's.
 pub(crate) fn read_tools_of(v: &Value, chat: &mut Input) {
-    let tools = each_tool(&v["tools"], anthropic_tool, web_search);
+    let tools = each_tool(&v["tools"], anthropic_tool, provided);
     let choice = match &v["tool_choice"] {
         Value::Null => Some((None, None)),
         choice => anthropic_choice(choice),
@@ -46,14 +48,35 @@ fn anthropic_tool(tool: &Value) -> Option<Tool> {
     kind.description = description;
     let rest = rest_of(tool, &["type", "name", "description", "input_schema"]);
     kind.native = AnthropicMessages::native(rest);
+    take_strict::<AnthropicMessages>(&mut kind);
     Some(kind)
 }
 
-/// Anthropic's web search tool, of any dated `type`.
-fn web_search(tool: &Value) -> Option<ProviderTool> {
-    let dated = tool["type"].as_str()?.starts_with("web_search_");
-    let fields = rest_of(tool, &["name"]);
-    (dated && tool["name"] == "web_search").then(|| read_search::<AnthropicMessages>(fields))
+/// Anthropic's web search, code execution and web fetch tools, of any dated
+/// `type`.
+fn provided(tool: &Value) -> Option<ProviderTool> {
+    let kind = tool["type"].as_str()?;
+    let dated = |name: &str| {
+        let version = kind.strip_prefix(name).and_then(|v| v.strip_prefix('_'));
+        version.is_some() && tool["name"] == name
+    };
+    let native = || AnthropicMessages::native(rest_of(tool, &["name"]));
+    if dated("code_execution") {
+        return Some(ProviderTool::CodeExecution { native: native() });
+    }
+    if dated("web_fetch") {
+        return Some(ProviderTool::UrlFetch { native: native() });
+    }
+    if !dated("web_search") {
+        return None;
+    }
+    let mut fields = rest_of(tool, &["name"]);
+    let allowed = take_strings(&mut fields, "allowed_domains");
+    let blocked = take_strings(&mut fields, "blocked_domains");
+    let location = take_location(&mut fields, false);
+    Some(search_of::<AnthropicMessages>(
+        allowed, blocked, location, fields,
+    ))
 }
 
 /// Anthropic's `tool_choice`, and whether calls may be parallel if it says.
@@ -89,15 +112,37 @@ pub(crate) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
             false => json!({ "type": "object" }),
         };
         tool.insert("input_schema".into(), schema);
+        if t.strict == Some(true) {
+            tool.insert("strict".into(), true.into());
+        }
         tool.extend(AnthropicMessages::fields(&t.native).clone());
         Value::Object(tool)
     };
     let mut tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     for provided in &chat.provider_tools {
+        let (kind, name) = match provided {
+            ProviderTool::WebSearch { .. } => ("web_search_20250305", "web_search"),
+            ProviderTool::CodeExecution { .. } => ("code_execution_20250825", "code_execution"),
+            ProviderTool::UrlFetch { .. } => ("web_fetch_20250910", "web_fetch"),
+            _ => return Err(no_such_tool()),
+        };
         let mut search = Map::new();
-        search.insert("type".into(), "web_search_20250305".into());
-        search.insert("name".into(), "web_search".into());
-        search.extend(write_search::<AnthropicMessages>(provided)?);
+        search.insert("type".into(), kind.into());
+        search.insert("name".into(), name.into());
+        if let ProviderTool::WebSearch {
+            allowed_domains,
+            blocked_domains,
+            user_location,
+            ..
+        } = provided
+        {
+            let domains = |d: &Vec<String>| (!d.is_empty()).then(|| d.clone().into());
+            set(&mut search, "allowed_domains", domains(allowed_domains));
+            set(&mut search, "blocked_domains", domains(blocked_domains));
+            let location = user_location.as_ref().map(|l| location_value(l, false));
+            set(&mut search, "user_location", location);
+        }
+        search.extend(provided_fields::<AnthropicMessages>(provided)?);
         tools.push(search.into());
     }
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));
@@ -107,6 +152,10 @@ pub(crate) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         Some(ToolChoice::None) => Some(json!({ "type": "none" })),
         Some(ToolChoice::Required) => Some(json!({ "type": "any" })),
         Some(ToolChoice::Tool(name)) => Some(json!({ "type": "tool", "name": name })),
+        // WARN: Anthropic cannot narrow the tools; any is allowed.
+        Some(ToolChoice::Allowed { required, .. }) => {
+            Some(json!({ "type": if *required { "any" } else { "auto" } }))
+        }
         None => one_at_a_time.then(|| json!({ "type": "auto" })),
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
@@ -278,6 +327,84 @@ fn tool_part(block: &Value) -> Option<Result<Content, Fault>> {
     }
 }
 
+/// `m` with the steps the gateway ran, an `mcp_tool_use` of its server
+/// ([`GATEWAY_SERVER`]) and the `mcp_tool_result` that answers it in the same
+/// message, read as the kind's tool call and result: the results end the
+/// assistant's message as a user's after it, and what follows them is the
+/// assistant's next. Another server's blocks, and a call without its
+/// result, stay as they are.
+pub(crate) fn ran_steps(m: Message) -> Result<Vec<Message>, Fault> {
+    /// The block a part holds as this format kept it.
+    fn block(c: &Content) -> Option<&Value> {
+        match c {
+            Content::Native(native) => AnthropicMessages::value(native),
+            _ => None,
+        }
+    }
+    let ran: HashSet<String> = (m.content.iter())
+        .filter_map(block)
+        .filter(|b| b["type"] == "mcp_tool_use" && b["server_name"] == GATEWAY_SERVER)
+        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+        .collect();
+    if m.role != Role::Assistant || ran.is_empty() {
+        return Ok(vec![m]);
+    }
+    // Each part that is such a step, as the kind's call or result.
+    let mut read: Vec<Option<Content>> = Vec::with_capacity(m.content.len());
+    for part in &m.content {
+        let step = block(part).and_then(|b| match b["type"].as_str() {
+            Some("mcp_tool_use") if ran.contains(b["id"].as_str()?) => {
+                let mut call = b.clone();
+                call["type"] = "tool_use".into();
+                call.as_object_mut()?.shift_remove("server_name");
+                tool_part(&call)
+            }
+            Some("mcp_tool_result") if ran.contains(b["tool_use_id"].as_str()?) => {
+                let mut result = b.clone();
+                result["type"] = "tool_result".into();
+                tool_part(&result)
+            }
+            _ => None,
+        });
+        read.push(step.transpose()?);
+    }
+    // The calls read whose result was read after them.
+    let mut called: HashSet<&str> = HashSet::new();
+    let mut answered: HashSet<String> = HashSet::new();
+    for step in read.iter().flatten() {
+        match step {
+            Content::ToolCall { id, .. } => _ = called.insert(id),
+            Content::ToolResult { id, .. } if called.contains(id.as_str()) => {
+                answered.insert(id.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut turns = vec![Message::new(Role::Assistant, "")];
+    turns[0].content.clear();
+    turns[0].native = m.native;
+    for (part, step) in m.content.into_iter().zip(read) {
+        let part = match step {
+            Some(Content::ToolCall { id, .. } | Content::ToolResult { id, .. })
+                if !answered.contains(&id) =>
+            {
+                part
+            }
+            Some(step) => step,
+            None => part,
+        };
+        let role = match part {
+            Content::ToolResult { .. } => Role::User,
+            _ => Role::Assistant,
+        };
+        match turns.last_mut() {
+            Some(last) if last.role == role => last.content.push(part),
+            _ => turns.push(Message::new(role, part)),
+        }
+    }
+    Ok(turns)
+}
+
 /// Write the fields of a tool part's `native` into its Anthropic `block`:
 /// another format's are dropped.
 fn block_fields(block: &mut Value, native: &Native) {
@@ -338,6 +465,7 @@ pub(crate) fn read_output(v: &Value, input: &mut Input) {
         name: "response".into(),
         description: None,
         schema: spec["schema"].clone(),
+        strict: None,
     });
     edit_native::<AnthropicMessages, _>(&mut input.native, |native| {
         if let Some(Value::Object(config)) = native.get_mut("output_config") {
@@ -357,6 +485,7 @@ pub(crate) fn read_effort(input: &mut Input) {
         "medium" => Some(Effort::Medium),
         "high" => Some(Effort::High),
         "xhigh" => Some(Effort::XHigh),
+        "max" => Some(Effort::Max),
         _ => None,
     };
     let config = AnthropicMessages::fields(&input.native).get("output_config");
@@ -390,6 +519,7 @@ pub(crate) fn effort_name(effort: Effort) -> Result<Option<&'static str>, Fault>
         Effort::Medium => Some("medium"),
         Effort::High => Some("high"),
         Effort::XHigh => Some("xhigh"),
+        Effort::Max => Some("max"),
         _ => {
             return Err(untranslatable(
                 "a reasoning effort Anthropic has no level for",
@@ -428,6 +558,21 @@ pub(crate) fn write_output(input: &Input, out: &mut Map<String, Value>) -> Resul
 /// The kind's reasoning of `thinking`, if it is exactly an enabled budget or
 /// disabled: then it leaves the request's `native`.
 pub(crate) fn read_thinking(input: &mut Input) {
+    // Whether the thinking is shown is the kind's, whatever else `thinking` says.
+    let mut shown = None;
+    edit_native::<AnthropicMessages, _>(&mut input.native, |native| {
+        let Some(Value::Object(thinking)) = native.get_mut("thinking") else {
+            return;
+        };
+        shown = match thinking.get("display").and_then(Value::as_str) {
+            Some("summarized") => Some(true),
+            Some("omitted") => Some(false),
+            _ => None,
+        };
+        if shown.is_some() {
+            thinking.shift_remove("display");
+        }
+    });
     input.options.reasoning =
         take_native::<AnthropicMessages, _>(&mut input.native, "thinking", |t| {
             let only_keys = |keys: &[&str]| {
@@ -442,6 +587,13 @@ pub(crate) fn read_thinking(input: &mut Input) {
                 _ => None,
             }
         });
+    if let Some(shown) = shown {
+        let reasoning = input
+            .options
+            .reasoning
+            .get_or_insert_with(Reasoning::default);
+        reasoning.summary = Some(shown);
+    }
 }
 
 /// How a Claude model thinks.
@@ -503,6 +655,57 @@ fn forces_tools(model: &str) -> bool {
         ("mythos", (5, 1)),
     ];
     !refusing.iter().any(|f| at_least(model, f))
+}
+
+/// Whether Claude `model` takes a `top_k`, a `top_p` and a temperature but
+/// 1: Opus 4.7, Sonnet and Haiku 5, Fable and Mythos, and later refuse them.
+fn samples(model: &str) -> bool {
+    let refusing = [
+        ("opus", (4, 7)),
+        ("sonnet", (5, 0)),
+        ("haiku", (5, 0)),
+        ("fable", (5, 0)),
+        ("mythos", (5, 0)),
+    ];
+    !refusing.iter().any(|f| at_least(model, f))
+}
+
+/// The Claude call `v` of a client of another format without the sampling
+/// its model refuses; another model's call stays as written.
+pub(crate) fn fit_sampling(v: &mut Map<String, Value>) {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    let model = model.to_ascii_lowercase();
+    if !model.contains("claude") || samples(&model) {
+        return;
+    }
+    // WARN: sampling this Claude refuses is dropped.
+    v.remove("top_k");
+    v.remove("top_p");
+    if v.get("temperature").and_then(Value::as_f64) != Some(1.0) {
+        v.remove("temperature");
+    }
+}
+
+/// The Claude call `v` of a client of another format with an effort its
+/// model has: Claude 4.6 has no `xhigh`, which is its `high`.
+pub(crate) fn fit_effort(v: &mut Map<String, Value>) {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    let model = model.to_ascii_lowercase();
+    let later = [
+        ("opus", (4, 7)),
+        ("sonnet", (5, 0)),
+        ("haiku", (5, 0)),
+        ("fable", (5, 0)),
+        ("mythos", (5, 0)),
+    ];
+    if !model.contains("claude") || later.iter().any(|f| at_least(&model, f)) {
+        return;
+    }
+    let config = v.get_mut("output_config").and_then(Value::as_object_mut);
+    if let Some(config) = config.filter(|c| c.get("effort") == Some(&json!("xhigh"))) {
+        // WARN: an effort this Claude has no level for is its nearest below.
+        config.insert("effort".into(), "high".into());
+    }
 }
 
 /// Whether Claude `model` takes `thinking: {type: "disabled"}`: Opus and
@@ -639,7 +842,11 @@ pub(crate) fn fit_thinking(v: &mut Map<String, Value>) {
     // nearest effort on Claude 4.6 and later, thinking adaptively for a budget.
     let nearest = match (&thinks, thinking["type"].as_str()) {
         (Thinks::Adaptively, Some("enabled")) => {
-            v.insert("thinking".into(), json!({ "type": "adaptive" }));
+            let mut adaptive = json!({ "type": "adaptive" });
+            if let Some(display) = thinking.get("display") {
+                adaptive["display"] = display.clone();
+            }
+            v.insert("thinking".into(), adaptive);
             Some(effort_for(thinking["budget_tokens"].as_u64().unwrap_or(0)))
         }
         (Thinks::Adaptively, Some("disabled")) if !disables_thinking(&model) => {
@@ -665,9 +872,9 @@ pub(crate) fn fit_thinking(v: &mut Map<String, Value>) {
     }
 }
 
-/// The request's `thinking`: the kind's reasoning, else the request's own.
-/// Anthropic thinks to a token budget here, its effort is `output_config`'s
-/// ([`write_output`]), and it returns its thinking whenever it thinks; what
+/// The request's `thinking`: the kind's reasoning, else the request's own,
+/// its `display` whether the thinking is shown. Anthropic thinks to a token
+/// budget here, and its effort is `output_config`'s ([`write_output`]); what
 /// a model refuses of it [`fit_thinking`] fits.
 pub(crate) fn write_thinking(input: &Input) -> Option<Value> {
     let own = || {
@@ -675,14 +882,19 @@ pub(crate) fn write_thinking(input: &Input) -> Option<Value> {
             .get("thinking")
             .cloned()
     };
-    // WARN: an ask to withhold the thinking is dropped.
     let Some(r) = &input.options.reasoning else {
         return own();
     };
-    match (r.effort, r.budget_tokens) {
-        (Some(Effort::Off), _) => Some(json!({ "type": "disabled" })),
+    let mut thinking = match (r.effort, r.budget_tokens) {
+        (Some(Effort::Off), _) => return Some(json!({ "type": "disabled" })),
         // WARN: a budget under Anthropic's least, 1024, is raised to it.
-        (_, Some(budget)) => Some(json!({ "type": "enabled", "budget_tokens": budget.max(1024) })),
-        (_, None) => own(),
+        (_, Some(budget)) => json!({ "type": "enabled", "budget_tokens": budget.max(1024) }),
+        (_, None) => own()?,
+    };
+    // WARN: whether thinking that only an effort asks for is shown is dropped.
+    if let (Some(shown), Some(t)) = (r.summary, thinking.as_object_mut()) {
+        let display = if shown { "summarized" } else { "omitted" };
+        t.insert("display".into(), display.into());
     }
+    Some(thinking)
 }

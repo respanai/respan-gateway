@@ -18,11 +18,15 @@ use respan_gateway_decision_http::{Decisions, GeminiDecisions, OpenAiDecisions};
 use respan_gateway_http::{ClientIo, ProviderIo, raw::Original};
 use respan_gateway_media::{embedding, image, speech, transcription, video};
 use respan_gateway_media_http::bedrock::{BedrockEmbeddings, BedrockImages};
+use respan_gateway_media_http::bfl::{BflImages, BflVideos};
 use respan_gateway_media_http::dashscope::{
     DashScopeImages, DashScopeSpeech, DashScopeTranscriptions, DashScopeVideos,
 };
 use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
-use respan_gateway_media_http::gemini::{GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech};
+use respan_gateway_media_http::gemini::{
+    GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
+};
+use respan_gateway_media_http::meta::MetaTranscriptions;
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
@@ -34,8 +38,8 @@ use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_plugin_routing::{Model, Routes};
 use respan_gateway_realtime as realtime;
 use respan_gateway_realtime_ws::{
-    GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta, PhonicSts,
-    SessionModel, requested_model,
+    DashScopeLive, GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta,
+    PhonicSts, SessionModel, requested_model,
 };
 
 /// The kinds of traffic this binary carries, as the admin API and routing
@@ -246,6 +250,7 @@ pub fn formats() -> Vec<KnownFormat> {
         session(kind::REALTIME, OpenAiRealtime, OpenAiRealtime::PATH, false).model(realtime()),
         KnownFormat::provider_only(kind::REALTIME, &OpenAiRealtimeBeta::DEFAULT).websocket(),
         session(kind::REALTIME, OpenAiLive, OpenAiLive::PATH, false).model(realtime()),
+        KnownFormat::provider_only(kind::REALTIME, &DashScopeLive::DEFAULT).websocket(),
         KnownFormat::of(kind::IMAGE, endpoints::IMAGES, OpenAiImages)
             .model(Model::of(image::Input::model, image::Input::set_model)),
         KnownFormat::of(
@@ -273,9 +278,12 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::provider_only(kind::EMBEDDING, &BedrockEmbeddings),
         KnownFormat::provider_only(kind::IMAGE, &BedrockImages),
         KnownFormat::provider_only(kind::IMAGE, &DashScopeImages),
+        KnownFormat::provider_only(kind::IMAGE, &BflImages),
+        KnownFormat::provider_only(kind::VIDEO, &BflVideos),
         KnownFormat::provider_only(kind::SPEECH, &DashScopeSpeech),
         KnownFormat::provider_only(kind::SPEECH, &GeminiSpeech),
         KnownFormat::provider_only(kind::TRANSCRIPTION, &DashScopeTranscriptions),
+        KnownFormat::provider_only(kind::TRANSCRIPTION, &GeminiTranscriptions),
         KnownFormat::provider_only(kind::VIDEO, &DashScopeVideos),
         KnownFormat::of(kind::EMBEDDING, endpoints::EMBED_CONTENT, GeminiEmbeddings).model(
             Model::of(embedding::Input::model, embedding::Input::set_model),
@@ -284,6 +292,7 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::provider_only(kind::VIDEO, &TogetherVideos),
         KnownFormat::provider_only(kind::VIDEO, &EmpirioLabsVideos),
         KnownFormat::provider_only(kind::VIDEO, &ZaiVideos),
+        KnownFormat::provider_only(kind::TRANSCRIPTION, &MetaTranscriptions),
         KnownFormat::provider_only(kind::VIDEO, &MiniMaxVideos),
         KnownFormat::provider_only(kind::SPEECH, &MiniMaxSpeech),
         KnownFormat::claiming(
@@ -387,8 +396,15 @@ where
 
 /// How the model of a chat request is named, and whether it offers tools.
 fn chat() -> Model {
-    Model::of(conversation::Input::model, conversation::Input::set_model)
-        .tools(|input: &conversation::Input| !input.tools.is_empty())
+    Model::of(conversation::Input::model, conversation::Input::set_model).tools(
+        |input: &conversation::Input| {
+            // A search is Chat Completions' too; another provider tool is not.
+            let search = |t: &conversation::ProviderTool| {
+                matches!(t, conversation::ProviderTool::WebSearch { .. })
+            };
+            !input.tools.is_empty() || !input.provider_tools.iter().all(search)
+        },
+    )
 }
 
 /// How a realtime session names its model: at `?model=` on its handshake,

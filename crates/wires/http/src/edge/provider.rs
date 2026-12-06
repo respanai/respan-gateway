@@ -78,10 +78,51 @@ type RequestHook = Box<dyn FnOnce(&mut RequestHead) -> Result<Option<Rewrite>, F
 type ResponseHook =
     Box<dyn FnOnce(&http::Request<Bytes>, &mut ResponseHead) -> Option<Rewrite> + Send>;
 
+/// The request fields a call's vendor takes as its own, in its extensions.
+#[derive(Debug, Clone, Copy)]
+struct OwnFields(&'static [&'static str]);
+
 impl ProviderIo {
     /// Per-call transport state supplied by the gateway and its plugins.
     pub fn extensions(&self) -> &Extensions {
         &self.extensions
+    }
+
+    /// The id of the vendor this call goes to, if it has one.
+    pub fn vendor(&self) -> Option<&str> {
+        let id = self.extensions.get::<crate::VendorId>();
+        id.map(|id| id.0).filter(|id| !id.is_empty())
+    }
+
+    /// Whether the vendor this call goes to takes the request field `field`
+    /// as its own, as its dialect says ([`Dialect::own_fields`](crate::dialect::Dialect::own_fields)).
+    pub fn owns(&self, field: &str) -> bool {
+        let own = self.extensions.get::<OwnFields>();
+        own.is_some_and(|own| own.0.contains(&field))
+    }
+
+    /// This I/O, of a vendor that takes the request fields `fields` as its own.
+    pub(crate) fn owning(mut self, fields: &'static [&'static str]) -> Self {
+        if !fields.is_empty() {
+            self.extensions.insert(OwnFields(fields));
+        }
+        self
+    }
+
+    /// The I/O of one more call of the same attempt, such as a poll of the
+    /// job its call made: its sender, extensions and limit, and none of
+    /// what this one was told of its own call and answer.
+    pub fn another(&self) -> ProviderIo {
+        ProviderIo {
+            send: self.send.clone(),
+            extensions: self.extensions.clone(),
+            limit: self.limit,
+            success: Box::new(crate::rules::success),
+            refusal: Box::new(respan_gateway_http_faults::provider_fault),
+            codings: false,
+            request: None,
+            response: None,
+        }
     }
 
     /// Take an answer for a success if `success` says so, instead of HTTP's

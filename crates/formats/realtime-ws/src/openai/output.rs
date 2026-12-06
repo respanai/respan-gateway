@@ -299,7 +299,7 @@ impl Client {
                     Output::Opened(_) => "session.created",
                     _ => "session.updated",
                 };
-                let mut session = session::encode(s, refuse)?;
+                let mut session = session::encode(s).map_err(refuse)?;
                 if s.native.fields::<Key>().is_empty() && session.get("type").is_none() {
                     session["type"] = "realtime".into();
                 }
@@ -465,6 +465,9 @@ impl Client {
                         _ => "server_error",
                     }
                     .into();
+                }
+                if let Some(code) = native.get::<respan_gateway_core::ErrorCode>() {
+                    v["error"]["code"] = code.0.as_ref().into();
                 }
                 if *cause == Cause::NothingToCancel && native.fields::<Key>().is_empty() {
                     v["error"]["code"] = "response_cancel_not_active".into();

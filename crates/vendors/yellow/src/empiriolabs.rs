@@ -18,7 +18,9 @@ use respan_gateway_http::http::request::Parts as RequestHead;
 use respan_gateway_http::http::response::Parts as ResponseHead;
 use respan_gateway_http::raw::Original;
 use respan_gateway_media::{image, speech};
-use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
+use respan_gateway_media_http::empiriolabs::{
+    EmpirioLabsImages as WaitedImages, EmpirioLabsVideos,
+};
 use respan_gateway_media_http::{
     Natives,
     openai::{OpenAiEmbeddings, OpenAiImages, OpenAiSpeech},
@@ -57,7 +59,7 @@ pub const VENDOR: Vendor = Vendor {
         (&AnthropicMessages, Some(MESSAGES_URL)),
         (&GeminiGenerate, Some(GEMINI_URL)),
         (
-            &Dialected::new(OpenAiImages, EmpirioLabsImages),
+            &Dialected::new(WaitedImages, EmpirioLabsImages),
             Some(BASE_URL),
         ),
         (&OpenAiEmbeddings, Some(BASE_URL)),
@@ -82,7 +84,7 @@ pub const VENDOR: Vendor = Vendor {
 /// request says otherwise. An edit is a generation of its `image`s, each a
 /// URL or a data URL of its bytes; it takes no mask, which is dropped. One
 /// it did not finish within its wait, about four minutes, it answers as a
-/// job, which fails. It streams no
+/// job, which its format polls until it ends. It streams no
 /// images, so it is not asked to; a client that asked still gets a stream,
 /// framed at the client edge.
 #[derive(Debug, Clone, Copy)]
@@ -95,18 +97,14 @@ impl Dialect for EmpirioLabsImages {
     fn inputs(&self) -> Option<Box<dyn Filter<image::Input>>> {
         Some(Box::new(taken_image))
     }
-
-    fn request(&self, _: &mut RequestHead) -> Result<Option<Rewrite>, Fault> {
-        Ok(Some(Box::new(|body| crate::without(body, "stream"))))
-    }
 }
 
 /// `input` as it takes an image call: waited for, as bytes, its images
 /// named in its `image`, and no mask.
 fn taken_image(input: &mut image::Input) -> Result<(), Fault> {
+    // WARN: EmpirioLabs AI edits take no mask; it is dropped.
+    input.mask = None;
     input.native = OpenAiImages::with_fields(&input.native, |fields| {
-        // WARN: EmpirioLabs AI edits take no mask; it is dropped.
-        fields.shift_remove("mask");
         fields.entry("sync").or_insert(true.into());
         fields.entry("response_format").or_insert("b64_json".into());
         if !input.images.is_empty() {
@@ -508,11 +506,11 @@ mod tests {
         assert_eq!(fields["response_format"], "url", "a request's own is kept");
 
         let mut masked = edit.clone();
-        let mask = json!({ "image_url": "https://x.test/m.png" });
-        masked.native =
-            OpenAiImages::with_fields(&masked.native, |f| _ = f.insert("mask".into(), mask));
+        masked.mask = Some(Media::new(
+            "image/png",
+            MediaSource::Url("https://x.test/m.png".into()),
+        ));
         taken_image(&mut masked).expect("taken");
-        let fields = OpenAiImages::fields(&masked.native);
-        assert!(!fields.contains_key("mask"), "a mask is dropped");
+        assert!(masked.mask.is_none(), "a mask is dropped");
     }
 }

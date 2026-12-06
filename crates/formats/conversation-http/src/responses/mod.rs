@@ -10,7 +10,9 @@
 //! and `input_file` parts), an assistant's function calls and reasoning, and
 //! function call outputs as the results of a user message. Consecutive items
 //! of an assistant are one assistant message (`request` says how an item's own
-//! fields are kept). Function
+//! fields are kept). An `mcp_call` of the server `respan-gateway`, a call the
+//! gateway ran, is the assistant's tool call, and its output or error a user's
+//! message of its result after it. Function
 //! tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`,
 //! `temperature`, `top_p`, `user`, `text.format` and `reasoning` (its `effort`,
 //! and a `summary` of `auto`) are the kind's.
@@ -64,7 +66,14 @@
 //! part, delta, `done` events, and the terminal event with the response
 //! whole), one item at a time, with ids and indexes made when the events
 //! have none. A whole body is the response, its `output` the blocks in the
-//! order they opened.
+//! order they opened. A call the gateway ran ([`Block::GatewayCall`]) and its
+//! result ([`Block::ToolResult`]) are one `mcp_call` item of the server
+//! `respan-gateway`, named by the call's id: its arguments stream as
+//! `response.mcp_call_arguments.delta`, and it ends, `completed` or
+//! `failed`, with its result.
+//!
+//! [`Block::GatewayCall`]: respan_gateway_conversation::Block::GatewayCall
+//! [`Block::ToolResult`]: respan_gateway_conversation::Block::ToolResult
 //!
 //! Not carried: log probabilities, which are written empty.
 //!
@@ -86,7 +95,9 @@ use crate::schema::{
     unsupported_fields, unwritable_content, usage_extra,
 };
 
-use respan_gateway_conversation::{Assembled, Content, Finish, Input, Output, Start, Usage};
+use respan_gateway_conversation::{
+    Assembled, CacheMark, Content, Finish, Input, Output, Start, Usage,
+};
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
 use respan_gateway_http::{ClientIo, Encoder, ProviderIo};
@@ -189,9 +200,19 @@ impl Schema for OpenAiResponses {
     const OWN: &'static [&'static str] = &["text", "reasoning", request::INSTRUCTIONS];
     type Decoding = ResponsesDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        crate::schema::openai_cache_field(mark, true)
+    }
+
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        crate::schema::openai_cache_mark(fields, true)
+    }
+
     /// A client of another format can name no response: none is stored,
-    /// and its reasoning comes signed, for its client to send back.
+    /// and its reasoning comes signed, for its client to send back. It is
+    /// sent only the effort and sampling its model takes (`fit_gpt`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
+        crate::openai::fit_gpt(v, true);
         v.entry("store").or_insert(false.into());
         let include = v.entry("include").or_insert_with(|| json!([]));
         if let Some(include) = include.as_array_mut() {
@@ -215,11 +236,8 @@ impl Schema for OpenAiResponses {
         chat.options.max_output_tokens = v["max_output_tokens"].as_u64();
         chat.options.temperature = v["temperature"].as_f64();
         chat.options.top_p = v["top_p"].as_f64();
-        chat.user = v["user"].as_str().map(Into::into);
         chat.native = OpenAiResponses::native(unsupported_fields(v, KNOWN, DEFAULTS));
-        if chat.user.is_some() {
-            edit_native::<Self, _>(&mut chat.native, |f| f.shift_remove("user"));
-        }
+        crate::schema::read_openai_options::<Self>(&mut chat);
         // Its leading system message goes back as `instructions` alone.
         if crate::schema::says(&v["instructions"]) {
             let instructions = request::INSTRUCTIONS.into();
@@ -229,8 +247,8 @@ impl Schema for OpenAiResponses {
         request::read_tools(v, &mut chat);
         edit_native::<Self, _>(&mut chat.native, |_| {});
         request::read_format(v, &mut chat);
-        chat.options.service_tier = crate::schema::take_text::<Self>(&mut chat, "service_tier");
         request::read_reasoning(&mut chat);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 
@@ -239,11 +257,7 @@ impl Schema for OpenAiResponses {
         let mut v = Map::new();
         request::write_input(chat, &mut v)?;
         request::write_tools(chat, &mut v)?;
-        crate::schema::set(
-            &mut v,
-            "service_tier",
-            chat.options.service_tier.clone().map(Into::into),
-        );
+        crate::schema::write_openai_options(chat, &mut v);
         crate::schema::set(
             &mut v,
             "max_output_tokens",
@@ -255,7 +269,6 @@ impl Schema for OpenAiResponses {
             chat.options.temperature.map(Into::into),
         );
         crate::schema::set(&mut v, "top_p", chat.options.top_p.map(Into::into));
-        crate::schema::set(&mut v, "user", chat.user.clone().map(Into::into));
         request::write_format(chat, &mut v);
         request::write_reasoning(chat, &mut v)?;
         Ok(v)
@@ -303,6 +316,8 @@ pub(crate) fn usage_of(u: &Value) -> Result<Usage, Fault> {
     let mut usage = Usage::new(n("/input_tokens")?, n("/output_tokens")?);
     usage.cached_input_tokens = n("/input_tokens_details/cached_tokens")?;
     usage.cache_write_input_tokens = n("/input_tokens_details/cache_write_tokens")?;
+    let long = n("/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens")?;
+    usage.cache_write_long_input_tokens = long.min(usage.cache_write_input_tokens);
     usage.reasoning_tokens = n("/output_tokens_details/reasoning_tokens")?;
     Ok(usage)
 }
@@ -322,9 +337,21 @@ pub(crate) fn extra_usage(u: &Value) -> Map<String, Value> {
 
 /// Usage as this format reports it.
 fn usage_body(u: &Usage, more: &Map<String, Value>) -> Value {
-    let mut input = json!({ "cached_tokens": u.cached_input_tokens });
-    if u.cache_write_input_tokens > 0 {
-        input["cache_write_tokens"] = u.cache_write_input_tokens.into();
+    // Both are required, 0 included: a client that validates replies refuses
+    // a usage without either.
+    let long = u
+        .cache_write_long_input_tokens
+        .min(u.cache_write_input_tokens);
+    let mut input = json!({
+        "cached_tokens": u.cached_input_tokens,
+        "cache_write_tokens": u.cache_write_input_tokens,
+    });
+    // A usage read in this format says its own lifetimes, in `more`.
+    if long > 0 {
+        input["cache_write_tokens_details"] = json!({
+            "ttl_30m_tokens": u.cache_write_input_tokens - long,
+            "ttl_12h_tokens": long,
+        });
     }
     let mut body = json!({
         "input_tokens": u.input_tokens,

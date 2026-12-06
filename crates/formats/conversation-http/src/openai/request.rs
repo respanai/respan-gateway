@@ -7,20 +7,28 @@
 use crate::Schema;
 use crate::fields::media_url;
 use crate::schema::{
-    FAILED_RESULT_PREFIX, Names, Own, base64_field, data_media, decode_tools, each_tool,
-    edit_native, effort_for, effort_name, encode_content, encode_message, merge_fields,
-    merge_missing, only, read_search, remainder, required_str, rest_of, set, source_url,
-    take_strict, unless_file_id, unreadable_media, untranslatable, write_search,
+    FAILED_RESULT_PREFIX, Names, Own, allowed_choice, base64_field, data_media, decode_tools,
+    each_tool, edit_native, effort_for, effort_name, encode_content, encode_message,
+    location_value, merge_missing, no_such_tool, only, provided_fields, remainder, required_str,
+    rest_of, search_of, set, source_url, take_location, take_strict, unless_file_id,
+    unreadable_media, untranslatable,
 };
+use crate::schema::{openai_detail, openai_detail_name};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use respan_gateway_conversation::{
-    Content, Input, Media, MediaSource, Message, ProviderTool, ResponseFormat, Role, Tool,
+    Content, Effort, Input, Media, MediaSource, Message, ProviderTool, ResponseFormat, Role, Tool,
     ToolChoice,
 };
 use respan_gateway_core::Fault;
 use serde_json::{Map, Value, json};
 
 use crate::openai::{OpenAiChat, sign, take_signature};
+
+/// The name of a function an `allowed_tools` choice lists.
+fn allowed_function(t: &Value) -> Option<&str> {
+    let named = t["type"] == "function" && only(t, &["type", "function"]);
+    (named && only(&t["function"], &["name"])).then(|| t["function"]["name"].as_str())?
+}
 
 /// OpenAI's function tools, choice, `parallel_tool_calls` and
 /// `web_search_options`, as the kind's.
@@ -38,7 +46,9 @@ pub(crate) fn read_openai_tools(v: &Value, chat: &mut Input) {
     decode_tools::<OpenAiChat>(chat, tools, choice, parallel, keys);
     // Any object asks for a search, an empty one too.
     if let Some(Value::Object(options)) = v.get("web_search_options") {
-        let search = read_search::<OpenAiChat>(options.clone());
+        let mut options = options.clone();
+        let location = take_location(&mut options, true);
+        let search = search_of::<OpenAiChat>(Vec::new(), Vec::new(), location, options);
         chat.provider_tools.push(search);
         edit_native::<OpenAiChat, _>(&mut chat.native, |n| n.shift_remove("web_search_options"));
     }
@@ -74,6 +84,10 @@ fn openai_choice(choice: &Value) -> Option<ToolChoice> {
             }
             ToolChoice::Tool(choice["function"]["name"].as_str()?.into())
         }
+        choice if choice["type"] == "allowed_tools" && only(choice, &["type", "allowed_tools"]) => {
+            let allowed = &choice["allowed_tools"];
+            allowed_choice(allowed, allowed_function)?
+        }
         _ => return None,
     })
 }
@@ -97,12 +111,20 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
     };
     let tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));
+    let search = |t: &&ProviderTool| matches!(t, ProviderTool::WebSearch { .. });
+    if !chat.provider_tools.iter().all(|t| search(&t)) {
+        return Err(no_such_tool());
+    }
     // WARN: Chat has one search; the others are dropped.
-    if let Some(search @ ProviderTool::WebSearch { .. }) = chat.provider_tools.first() {
-        v.insert(
-            "web_search_options".into(),
-            write_search::<OpenAiChat>(search)?.into(),
-        );
+    // WARN: a search's domains have no field here; dropped.
+    if let Some(search @ ProviderTool::WebSearch { user_location, .. }) =
+        chat.provider_tools.first()
+    {
+        let mut options = Map::new();
+        let location = user_location.as_ref().map(|l| location_value(l, true));
+        set(&mut options, "user_location", location);
+        options.extend(provided_fields::<OpenAiChat>(search)?);
+        v.insert("web_search_options".into(), options.into());
     }
     let choice = match &chat.options.tool_choice {
         None => None,
@@ -111,6 +133,16 @@ pub(crate) fn write_openai_tools(chat: &Input, v: &mut Map<String, Value>) -> Re
         Some(ToolChoice::Required) => Some("required".into()),
         Some(ToolChoice::Tool(name)) => {
             Some(json!({ "type": "function", "function": { "name": name } }))
+        }
+        Some(ToolChoice::Allowed { names, required }) => {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({ "type": "function", "function": { "name": n } }))
+                .collect();
+            let mode = if *required { "required" } else { "auto" };
+            Some(
+                json!({ "type": "allowed_tools", "allowed_tools": { "mode": mode, "tools": tools } }),
+            )
         }
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
@@ -314,13 +346,18 @@ fn is_format_name(format: &str) -> bool {
 /// A part the kind has a form for: an image, audio, or a file of data, `None`
 /// for one it has no form for. One whose media cannot be read is refused.
 pub(crate) fn decode_part(v: &Value) -> Result<Option<Content>, Fault> {
+    let mut detail = None;
     let (kind, mime, source, mut fields, name) = match v["type"].as_str() {
         Some("image_url") => {
             let image = &v["image_url"];
             let field = "`image_url.url`";
             let (mime, src) = source_url(required_str(&image["url"], field)?, "image/*", field)?;
             let mut fields = remainder(v, &["type", "image_url"]);
-            let nested = remainder(image, &["url"]);
+            let mut nested = remainder(image, &["url"]);
+            detail = nested.get("detail").and_then(openai_detail);
+            if detail.is_some() || nested.get("detail") == Some(&json!("auto")) {
+                nested.shift_remove("detail");
+            }
             if !nested.is_empty() {
                 fields.insert("image_url".into(), nested.into());
             }
@@ -370,6 +407,7 @@ pub(crate) fn decode_part(v: &Value) -> Result<Option<Content>, Fault> {
     };
     let mut media = Media::new(mime, source);
     media.name = name;
+    media.detail = detail;
     media.native = OpenAiChat::native(std::mem::take(&mut fields));
     Ok(Some(match kind {
         0 => Content::Image(media),
@@ -391,7 +429,13 @@ pub(crate) fn encode_part(c: &Content) -> Result<Value, Fault> {
     let native = OpenAiChat::fields(&media.native).clone();
     let url = || media_url(media);
     let mut v = match kind {
-        "image" => json!({"type":"image_url","image_url":{"url":url()}}),
+        "image" => {
+            let mut v = json!({"type":"image_url","image_url":{"url":url()}});
+            if let Some(detail) = media.detail.and_then(openai_detail_name) {
+                v["image_url"]["detail"] = detail.into();
+            }
+            v
+        }
         "document" => {
             if matches!(media.source, MediaSource::Url(_)) {
                 return Ok(Value::Null);
@@ -450,23 +494,15 @@ pub(crate) fn read_response_format(v: &Value, input: &mut Input) {
                 name: spec["name"].as_str().unwrap_or("response").into(),
                 description: spec["description"].as_str().map(str::to_owned),
                 schema: spec["schema"].clone(),
+                strict: spec["strict"].as_bool(),
             })
         }
         _ => None,
     };
     if let Some(parsed) = parsed {
         input.options.response_format = Some(parsed);
-        // Its `strict` is Chat's own, which only Chat writes back.
         edit_native::<OpenAiChat, _>(&mut input.native, |native| {
-            match raw["json_schema"].get("strict") {
-                Some(strict) => {
-                    _ = native.insert(
-                        "response_format".into(),
-                        json!({"json_schema": {"strict": strict}}),
-                    )
-                }
-                None => _ = native.remove("response_format"),
-            }
+            native.remove("response_format");
         });
     }
 }
@@ -478,8 +514,7 @@ pub(crate) fn write_response_format(input: &Input) -> Option<Value> {
         .get("response_format")
         .cloned();
     let Some(requirement) = &input.options.response_format else {
-        // Not a `strict` alone, of a format no longer asked for.
-        return own.filter(|own| own["type"].is_string());
+        return own;
     };
     Some(match requirement {
         ResponseFormat::Text => json!({"type":"text"}),
@@ -488,18 +523,110 @@ pub(crate) fn write_response_format(input: &Input) -> Option<Value> {
             name,
             description,
             schema,
+            strict,
         } => {
             let mut spec = json!({"name":name,"schema":schema});
             if let Some(description) = description {
                 spec["description"] = description.clone().into();
             }
-            let mut format = json!({"type":"json_schema","json_schema":spec});
-            if let Some(Value::Object(own)) = own {
-                merge_fields(&mut format, &own);
+            if let Some(strict) = strict {
+                spec["strict"] = (*strict).into();
             }
-            format
+            json!({"type":"json_schema","json_schema":spec})
         }
     })
+}
+
+/// The version a GPT `model` names, as `gpt-5.4-mini` is 5.4.
+fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    fn number(s: &str) -> Option<(u32, &str)> {
+        let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        Some((s.get(..digits)?.parse().ok()?, s.get(digits..)?))
+    }
+    let (major, rest) = number(model.split_once("gpt-")?.1)?;
+    // `gpt-4o` is a GPT-4.
+    let rest = rest.strip_prefix('o').unwrap_or(rest);
+    // `gpt-35-turbo` is 3.5.
+    if major > 9 || !(rest.is_empty() || rest.starts_with(['.', '-'])) {
+        return None;
+    }
+    let minor = rest.strip_prefix('.').and_then(number);
+    Some((major, minor.map_or(0, |(minor, _)| minor)))
+}
+
+/// The effort a GPT of `version` has nearest `effort`: GPT-5 has no `none`,
+/// GPT-5.1 and later no `minimal`, GPT-6.2 neither; `xhigh` is GPT-5.2's
+/// and later, and `max`, where the endpoint has it (`max`), GPT-5.6's.
+fn gpt_effort(version: (u32, u32), effort: &str, max: bool) -> &str {
+    match effort {
+        "none" if version < (5, 1) => "minimal",
+        "none" | "minimal" if version >= (6, 2) => "low",
+        "minimal" if version >= (5, 1) => "low",
+        "xhigh" | "max" if version < (5, 2) => "high",
+        "max" if !max || version < (5, 6) => "xhigh",
+        effort => effort,
+    }
+}
+
+/// `v` without the `prompt_cache_breakpoint` of each part of its `items`,
+/// a message's content or a tool's output.
+fn drop_breakpoints(v: &mut Map<String, Value>, items: &str) {
+    let items = v.get_mut(items).and_then(Value::as_array_mut);
+    for item in items.into_iter().flatten() {
+        for parts in ["content", "output"] {
+            let parts = item.get_mut(parts).and_then(Value::as_array_mut);
+            for part in parts.into_iter().flatten() {
+                if let Some(part) = part.as_object_mut() {
+                    part.remove("prompt_cache_breakpoint");
+                }
+            }
+        }
+    }
+}
+
+/// The GPT call `v` of a client of another format, of Chat
+/// Completions or, `responses`, of Responses, with what its model takes:
+/// the nearest effort it has ([`gpt_effort`]), no `stop`, and, where it
+/// thinks, no `top_p`, penalty or temperature but 1: GPT-5 always does, and
+/// a later one unless its effort is `none`, which GPT-5.1 to 5.4 take an
+/// unnamed effort as. A GPT before 5.6 takes no cache breakpoint. Another
+/// model's call stays as written.
+pub(crate) fn fit_gpt(v: &mut Map<String, Value>, responses: bool) {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    let Some(version) = gpt_version(&model.to_ascii_lowercase()) else {
+        return;
+    };
+    if version < (5, 6) {
+        // WARN: a cache mark this GPT refuses is dropped.
+        drop_breakpoints(v, if responses { "input" } else { "messages" });
+    }
+    if version < (5, 0) {
+        return;
+    }
+    let mut thinks = version >= (5, 5);
+    let named = match responses {
+        true => v.get_mut("reasoning").and_then(|r| r.get_mut("effort")),
+        false => v.get_mut("reasoning_effort"),
+    };
+    if let Some(named) = named
+        && let Some(name) = named.as_str().map(str::to_owned)
+    {
+        // WARN: an effort this GPT has no level for is its nearest. Only
+        // Responses has a `max`.
+        let fitted = gpt_effort(version, &name, responses);
+        thinks = fitted != "none";
+        *named = fitted.into();
+    }
+    // WARN: stop sequences and sampling this GPT refuses are dropped.
+    v.remove("stop");
+    if version == (5, 0) || thinks {
+        for key in ["top_p", "presence_penalty", "frequency_penalty"] {
+            v.remove(key);
+        }
+        if v.get("temperature").and_then(Value::as_f64) != Some(1.0) {
+            v.remove("temperature");
+        }
+    }
 }
 
 /// The request's `reasoning_effort`: the kind's effort, or the one nearest
@@ -509,6 +636,8 @@ pub(crate) fn write_reasoning(input: &Input) -> Result<Option<Value>, Fault> {
     // WARN: Chat has no field for a reasoning summary; the ask is dropped silently.
     Ok(
         match r.and_then(|r| r.effort.or(r.budget_tokens.map(effort_for))) {
+            // WARN: Chat has no `max`; its nearest is `xhigh`.
+            Some(Effort::Max) => Some(effort_name(Effort::XHigh)?.into()),
             Some(effort) => Some(effort_name(effort)?.into()),
             None => OpenAiChat::fields(&input.native)
                 .get("reasoning_effort")

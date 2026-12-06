@@ -1134,11 +1134,11 @@ fn tool_results_and_calls_are_written_as_openai_messages() {
 fn what_a_conversation_cannot_hold_is_kept_or_dropped() {
     let body = json!({ "model": "m", "messages": [
         { "role": "user", "name": "alice", "content": "hi" },
-    ], "tools": [{ "type": "function", "function": { "name": "f" } }], "seed": 7 });
+    ], "tools": [{ "type": "function", "function": { "name": "f" } }], "logit_bias": { "50256": -100 } });
     let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(
-        OpenAiChat::fields(&chat.native).get("seed"),
-        Some(&json!(7))
+        OpenAiChat::fields(&chat.native).get("logit_bias"),
+        Some(&json!({ "50256": -100 }))
     );
     // A function tool is the kind's.
     assert_eq!(chat.tools, [Tool::new("f", Value::Null)]);
@@ -1147,9 +1147,9 @@ fn what_a_conversation_cannot_hold_is_kept_or_dropped() {
         OpenAiChat::fields(&chat.messages[0].native).get("name"),
         Some(&json!("alice"))
     );
-    // Another format drops its `seed`; OpenAI keeps it.
+    // Another format drops its `logit_bias`; OpenAI keeps it.
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
-    assert!(sent.expect("written").get("seed").is_none());
+    assert!(sent.expect("written").get("logit_bias").is_none());
     assert_eq!(written(body.clone(), |_| {}).ok(), Some(body));
 }
 
@@ -1168,12 +1168,11 @@ fn token_probabilities_are_dropped_by_another_format_and_kept_by_this_one() {
 }
 
 #[test]
-fn several_choices_are_refused_as_a_bad_request() {
+fn several_choices_are_sent_to_openai_chat() {
     let body = json!({ "model": "m", "messages": [], "n": 2 });
     let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(OpenAiChat::fields(&chat.native).get("n"), Some(&json!(2)));
-    let refused = OpenAiChat.encode_request(&chat).err();
-    assert!(refused.is_some_and(|f| f.is(respan_gateway_core::FaultKind::Client)));
+    assert_eq!(written(body, |_| {}).expect("written")["n"], 2);
     // One choice is the default, and says nothing.
     let one = OpenAiChat
         .decode_json(&json!({ "model": "m", "messages": [], "n": 1 }))
@@ -1920,15 +1919,12 @@ fn efforts_above_high_are_written_verbatim_or_as_the_nearest() {
         anthropic.ok().map(|v| v["output_config"].clone()),
         Some(json!({ "effort": name }))
     );
-    // Gemini has no thinking level above `high`, and gets that.
+    // Gemini's highest thinking level is `xhigh`.
     let gemini = GeminiGenerate.encode_request(&chat).map(Value::from);
     let level = gemini
         .ok()
         .map(|v| v["generationConfig"]["thinkingConfig"].clone());
-    assert_eq!(
-        level.map(|t| t["thinkingLevel"].clone()),
-        Some(json!("high"))
-    );
+    assert_eq!(level.map(|t| t["thinkingLevel"].clone()), Some(json!(name)));
     // A budget is the effort nearest it, and an effort beside it wins.
     chat.options.reasoning = Some(Reasoning::budget(1024));
     let sent = |chat: &Input| {
@@ -2207,4 +2203,55 @@ fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
             (read, _) => panic!("{said}: {read:?}"),
         }
     }
+}
+
+/// A reply, with or without a call the gateway ran and its result between
+/// its texts.
+fn reply_with_steps(ran: bool) -> Vec<Output> {
+    let mut events = vec![Output::start("c1", "gpt")];
+    events.extend(text_events(0, "Looking."));
+    if ran {
+        let call = Block::GatewayCall {
+            id: "call_1".into(),
+            name: "gh__search".into(),
+        };
+        let result = Block::ToolResult {
+            id: "call_1".into(),
+            is_error: false,
+        };
+        events.extend([
+            Output::block_start(1, call),
+            Output::arguments(1, "{}"),
+            Output::block_end(1),
+            Output::block_start(2, result),
+            Output::result(2, "found"),
+            Output::block_end(2),
+        ]);
+    }
+    events.extend(text_events(3, "Done."));
+    events.push(Output::usage(Usage::new(3, 2)));
+    events.push(Output::finished(Finish::Stop));
+    events
+}
+
+/// Chat has no place for a result in a response: a client of it gets what it
+/// got before the gateway's calls were shown.
+#[test]
+fn a_call_the_gateway_ran_and_its_result_are_left_out() {
+    let timeless = |mut v: Value| {
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("created");
+        }
+        v
+    };
+    let chunks = |ran| {
+        let stream = stream_of(&reply_with_steps(ran), true).expect("a stream");
+        chunks_of(&stream)
+            .into_iter()
+            .map(timeless)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(chunks(true), chunks(false));
+    let body = |ran| timeless(body_of(&reply_with_steps(ran)).expect("a body"));
+    assert_eq!(body(true), body(false));
 }

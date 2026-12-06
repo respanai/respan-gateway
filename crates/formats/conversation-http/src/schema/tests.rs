@@ -169,6 +169,39 @@ fn a_searchs_bounds_and_hints_go_only_to_its_own_format() {
 }
 
 #[test]
+fn a_searchs_domains_and_place_reach_each_format_that_has_them() {
+    let place = json!({ "type": "approximate", "city": "Paris", "country": "FR", "timezone": "Europe/Paris" });
+    let search = json!({ "type": "web_search_20250305", "name": "web_search",
+        "allowed_domains": ["example.com"], "user_location": place, "max_uses": 2 });
+    let v = json!({ "messages": [{ "role": "user", "content": "hi" }], "tools": [search] });
+    let input = AnthropicMessages.decode_json(&v).expect("read");
+    assert_eq!(
+        AnthropicMessages.encode_request(&input).expect("anthropic")["tools"],
+        json!([search])
+    );
+    let responses = OpenAiResponses.encode_request(&input).expect("responses");
+    assert_eq!(
+        responses["tools"],
+        json!([{ "type": "web_search", "filters": { "allowed_domains": ["example.com"] }, "user_location": place }])
+    );
+    let chat = OpenAiChat.encode_request(&input).expect("chat");
+    assert_eq!(
+        chat["web_search_options"],
+        json!({ "user_location": { "type": "approximate", "approximate": {
+            "city": "Paris", "country": "FR", "timezone": "Europe/Paris" } } })
+    );
+    let back = OpenAiResponses
+        .decode_json(&responses.into())
+        .expect("read");
+    let anthropic = AnthropicMessages.encode_request(&back).expect("anthropic");
+    assert_eq!(
+        anthropic["tools"][0]["allowed_domains"],
+        json!(["example.com"])
+    );
+    assert_eq!(anthropic["tools"][0]["user_location"], place);
+}
+
+#[test]
 fn a_google_search_beside_another_google_tool_stays_geminis_own() {
     let v = json!({
         "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
@@ -179,6 +212,235 @@ fn a_google_search_beside_another_google_tool_stays_geminis_own() {
     assert_eq!(
         GeminiGenerate.encode_request(&input).expect("gemini")["tools"],
         v["tools"]
+    );
+}
+
+#[test]
+fn sampling_beyond_temperature_reaches_each_format_that_has_it() {
+    let v = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "topK": 40, "seed": 7, "presencePenalty": 0.5 },
+    });
+    let input = GeminiGenerate.decode_json(&v).expect("read");
+    assert_eq!(
+        GeminiGenerate.encode_request(&input).expect("gemini")["generationConfig"],
+        v["generationConfig"]
+    );
+    let chat = OpenAiChat.encode_request(&input).expect("chat");
+    assert_eq!(chat["seed"], 7);
+    assert!(chat.get("presence_penalty").is_none());
+    assert!(chat.get("top_k").is_none());
+    let anthropic = AnthropicMessages.encode_request(&input).expect("anthropic");
+    assert_eq!(anthropic["top_k"], 40);
+    assert!(anthropic.get("seed").is_none());
+    let input = OpenAiChat
+        .decode_json(&json!({ "messages": [{ "role": "user", "content": "hi" }],
+            "seed": 3, "presence_penalty": 0, "frequency_penalty": 0.1 }))
+        .expect("read");
+    assert_eq!(input.options.frequency_penalty, Some(0.1));
+    let gemini = GeminiGenerate.encode_request(&input).expect("gemini");
+    assert_eq!(gemini["generationConfig"], json!({ "seed": 3 }));
+    let mut wide = input.clone();
+    wide.options.seed = Some(1 << 40);
+    let gemini = GeminiGenerate.encode_request(&wide).expect("gemini");
+    assert!(gemini.get("generationConfig").is_none());
+}
+
+#[test]
+fn a_newer_claude_is_sent_no_sampling_it_refuses_by_another_formats_client() {
+    let sampled = |model: &str, temperature: f64| {
+        let mut v =
+            json!({ "model": model, "temperature": temperature, "top_p": 0.9, "top_k": 40 });
+        let v = v.as_object_mut().expect("an object");
+        AnthropicMessages::translated(&respan_gateway_conversation::Input::default(), v);
+        let mut keys: Vec<_> = v.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(sampled("claude-opus-5-5", 0.5), ["model"]);
+    assert_eq!(sampled("claude-opus-4-7", 1.0), ["model", "temperature"]);
+    assert_eq!(
+        sampled("claude-opus-4-6", 0.5),
+        ["model", "temperature", "top_k", "top_p"]
+    );
+}
+
+#[test]
+fn an_allowed_tool_set_narrows_the_tools_where_a_format_can() {
+    let function = |n: &str| json!({ "type": "function", "function": { "name": n } });
+    let v = json!({ "messages": [{ "role": "user", "content": "x" }],
+        "tools": [function("a"), function("b"), function("c")],
+        "tool_choice": { "type": "allowed_tools", "allowed_tools": {
+            "mode": "required", "tools": [function("a"), function("b")] } } });
+    let input = OpenAiChat.decode_json(&v).expect("read");
+    assert!(input.native.is_empty());
+    assert_eq!(
+        OpenAiChat.encode_request(&input).expect("chat")["tool_choice"],
+        v["tool_choice"]
+    );
+    let responses = OpenAiResponses.encode_request(&input).expect("responses");
+    assert_eq!(
+        responses["tool_choice"],
+        json!({ "type": "allowed_tools", "mode": "required", "tools": [
+            { "type": "function", "name": "a" }, { "type": "function", "name": "b" }] })
+    );
+    let gemini = GeminiGenerate.encode_request(&input).expect("gemini");
+    assert_eq!(
+        gemini["toolConfig"]["functionCallingConfig"],
+        json!({ "mode": "ANY", "allowedFunctionNames": ["a", "b"] })
+    );
+    let anthropic = AnthropicMessages.encode_request(&input).expect("anthropic");
+    assert_eq!(anthropic["tool_choice"], json!({ "type": "any" }));
+    let back = GeminiGenerate.decode_json(&gemini.into()).expect("read");
+    assert_eq!(
+        OpenAiChat.encode_request(&back).expect("chat")["tool_choice"],
+        v["tool_choice"]
+    );
+}
+
+#[test]
+fn a_service_tier_reaches_gemini_by_its_own_name() {
+    let chat = |tier: &str| {
+        OpenAiChat
+            .decode_json(
+                &json!({ "messages": [{ "role": "user", "content": "x" }], "service_tier": tier }),
+            )
+            .expect("read")
+    };
+    let tier = |tier: &str| {
+        GeminiGenerate
+            .encode_request(&chat(tier))
+            .expect("gemini")
+            .get("serviceTier")
+            .cloned()
+    };
+    assert_eq!(tier("flex"), Some(json!("flex")));
+    assert_eq!(tier("default"), Some(json!("standard")));
+    assert_eq!(tier("auto"), None);
+    let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }], "serviceTier": "standard" });
+    let input = GeminiGenerate.decode_json(&v).expect("read");
+    assert!(input.native.is_empty());
+    assert_eq!(
+        GeminiGenerate.encode_request(&input).expect("gemini")["serviceTier"],
+        "standard"
+    );
+    assert_eq!(
+        OpenAiChat.encode_request(&input).expect("chat")["service_tier"],
+        "default"
+    );
+}
+
+#[test]
+fn an_images_detail_reaches_each_format_that_reads_it_finely() {
+    let image = |detail: &str| {
+        json!({ "messages": [{ "role": "user", "content": [
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=", "detail": detail } }] }] })
+    };
+    let input = OpenAiChat.decode_json(&image("high")).expect("read");
+    assert_eq!(
+        OpenAiChat.encode_request(&input).expect("chat")["messages"],
+        image("high")["messages"]
+    );
+    let gemini = GeminiGenerate.encode_request(&input).expect("gemini");
+    assert_eq!(
+        gemini["contents"][0]["parts"][0]["mediaResolution"],
+        json!({ "level": "MEDIA_RESOLUTION_HIGH" })
+    );
+    let responses = OpenAiResponses.encode_request(&input).expect("responses");
+    assert_eq!(responses["input"][0]["content"][0]["detail"], "high");
+    let mut finest = gemini.clone();
+    finest["contents"][0]["parts"][0]["mediaResolution"] =
+        json!({ "level": "MEDIA_RESOLUTION_ULTRA_HIGH" });
+    let back = GeminiGenerate.decode_json(&finest.into()).expect("read");
+    assert_eq!(
+        OpenAiChat.encode_request(&back).expect("chat")["messages"][0]["content"][0]["image_url"]["detail"],
+        "high"
+    );
+}
+
+#[test]
+fn whether_claude_shows_its_thinking_is_the_kinds() {
+    let v = json!({ "model": "claude-opus-5-5", "max_tokens": 64,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "messages": [{ "role": "user", "content": "hi" }] });
+    let input = AnthropicMessages.decode_json(&v).expect("read");
+    assert_eq!(
+        input.options.reasoning.as_ref().and_then(|r| r.summary),
+        Some(false)
+    );
+    assert_eq!(
+        AnthropicMessages.encode_request(&input).expect("anthropic")["thinking"],
+        v["thinking"]
+    );
+    let gemini = GeminiGenerate.encode_request(&input).expect("gemini");
+    assert_eq!(
+        gemini["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        false
+    );
+    let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "thinkingConfig": { "thinkingBudget": 2048, "includeThoughts": true } } });
+    let input = GeminiGenerate.decode_json(&v).expect("read");
+    assert_eq!(
+        AnthropicMessages.encode_request(&input).expect("anthropic")["thinking"],
+        json!({ "type": "enabled", "budget_tokens": 2048, "display": "summarized" })
+    );
+}
+
+#[test]
+fn a_safety_identifier_is_the_end_user_and_keeps_its_spelling() {
+    let v =
+        json!({ "messages": [{ "role": "user", "content": "hi" }], "safety_identifier": "u-1" });
+    let input = OpenAiChat.decode_json(&v).expect("read");
+    assert_eq!(input.options.safety_identifier.as_deref(), Some("u-1"));
+    assert!(input.native.is_empty());
+    let anthropic = AnthropicMessages.encode_request(&input).expect("anthropic");
+    assert_eq!(anthropic["metadata"], json!({ "user_id": "u-1" }));
+    let sent = OpenAiChat.encode_request(&input).expect("chat");
+    assert_eq!(sent.get("safety_identifier"), Some(&json!("u-1")));
+    assert!(sent.get("user").is_none());
+    let v = json!({ "input": "hi", "safety_identifier": "u-2" });
+    let input = OpenAiResponses.decode_json(&v).expect("read");
+    let sent = OpenAiResponses.encode_request(&input).expect("responses");
+    assert_eq!(sent.get("safety_identifier"), Some(&json!("u-2")));
+    assert_eq!(
+        OpenAiChat.encode_request(&input).expect("chat")["safety_identifier"],
+        "u-2"
+    );
+}
+
+#[test]
+fn a_gemini_function_beside_a_google_tool_still_reaches_another_format() {
+    let schema = json!({ "type": "object", "properties": { "city": { "type": "string" } } });
+    let weather = json!({ "name": "get_weather", "parametersJsonSchema": schema });
+    let both = json!({ "name": "both", "parameters": {}, "parametersJsonSchema": {} });
+    let v = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "tools": [{ "functionDeclarations": [weather, both] }, { "urlContext": {} }, { "googleSearch": {} }],
+    });
+    let input = GeminiGenerate.decode_json(&v).expect("read");
+    assert_eq!(
+        GeminiGenerate.encode_request(&input).expect("gemini")["tools"],
+        v["tools"]
+    );
+    let anthropic = AnthropicMessages.encode_request(&input).expect("anthropic");
+    assert_eq!(
+        anthropic["tools"],
+        json!([
+            { "name": "get_weather", "input_schema": schema },
+            { "type": "web_fetch_20250910", "name": "web_fetch" },
+            { "type": "web_search_20250305", "name": "web_search" },
+        ])
+    );
+    let mut added = input.clone();
+    added.tools.push(respan_gateway_conversation::Tool::new(
+        "lookup",
+        Value::Null,
+    ));
+    let sent = GeminiGenerate.encode_request(&added).expect("gemini");
+    assert_eq!(sent["tools"].as_array().map(Vec::len), Some(4));
+    assert_eq!(
+        sent["tools"][3],
+        json!({ "functionDeclarations": [{ "name": "lookup" }] })
     );
 }
 
@@ -233,6 +495,32 @@ fn a_strict_tool_is_only_strict_where_a_format_can_say_it() {
 }
 
 #[test]
+fn a_strict_tool_and_schema_keep_their_promise_across_formats() {
+    let chat = strict_tool_request(json!(true));
+    let anthropic = AnthropicMessages.encode_request(&chat).expect("anthropic");
+    assert_eq!(anthropic["tools"][0]["strict"], true);
+    let back = AnthropicMessages
+        .decode_json(&anthropic.into())
+        .expect("read");
+    assert_eq!(back.tools[0].strict, Some(true));
+    assert!(back.tools[0].native.is_empty());
+    let schema = json!({ "type": "object" });
+    let v = json!({ "messages": [{ "role": "user", "content": "x" }], "response_format": {
+        "type": "json_schema", "json_schema": { "name": "r", "schema": schema, "strict": true } } });
+    let chat = OpenAiChat.decode_json(&v).expect("read");
+    assert!(chat.native.is_empty());
+    let responses = OpenAiResponses.encode_request(&chat).expect("responses");
+    assert_eq!(
+        responses["text"]["format"],
+        json!({ "type": "json_schema", "name": "r", "schema": schema, "strict": true })
+    );
+    assert_eq!(
+        OpenAiChat.encode_request(&chat).expect("chat")["response_format"],
+        v["response_format"]
+    );
+}
+
+#[test]
 fn not_asking_for_a_strict_tool_says_nothing_to_another_format() {
     let chat = strict_tool_request(json!(false));
     let gemini = GeminiGenerate.encode_request(&chat).expect("a request");
@@ -280,4 +568,38 @@ fn a_tool_the_kind_cannot_say_costs_another_format_only_that_tool() {
         back["tools"], body["tools"],
         "its own format keeps the list"
     );
+}
+
+#[test]
+fn openai_request_options_survive_both_openai_formats() {
+    let fields = json!({
+        "prompt_cache_key": "shared-prefix",
+        "prompt_cache_retention": "24h",
+        "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+        "safety_identifier": "safety-id",
+        "service_tier": "default",
+        "user": "legacy-id",
+    });
+    let mut chat = fields.clone();
+    chat["messages"] = json!([{"role": "user", "content": "hi"}]);
+    let mut responses = fields.clone();
+    responses["input"] = json!("hi");
+
+    for input in [
+        OpenAiChat.decode_json(&chat).expect("read Chat"),
+        OpenAiResponses
+            .decode_json(&responses)
+            .expect("read Responses"),
+    ] {
+        for sent in [
+            OpenAiChat.encode_request(&input).expect("write Chat"),
+            OpenAiResponses
+                .encode_request(&input)
+                .expect("write Responses"),
+        ] {
+            for (key, expected) in fields.as_object().expect("request options object") {
+                assert_eq!(sent.get(key), Some(expected), "{key}");
+            }
+        }
+    }
 }

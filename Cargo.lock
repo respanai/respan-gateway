@@ -516,9 +516,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1618,6 +1618,7 @@ dependencies = [
  "sha2",
  "terminal_size",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "tower",
  "uuid",
@@ -1626,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-conversation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "respan-gateway-core",
@@ -1636,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-conversation-http"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",
@@ -1653,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1664,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-decision"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "respan-gateway-conversation",
  "respan-gateway-core",
@@ -1673,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-decision-http"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "respan-gateway-conversation-http",
  "respan-gateway-core",
@@ -1732,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-http"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures",
@@ -1752,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-http-faults"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "http",
@@ -1762,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-http-transport"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "http",
@@ -1777,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http",
  "respan-gateway-core",
@@ -1787,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-mcp-http"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1804,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-media"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "respan-gateway-conversation",
@@ -1813,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-media-http"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "form_urlencoded",
@@ -1828,12 +1829,13 @@ dependencies = [
  "respan-gateway-media",
  "respan-gateway-sse",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "respan-gateway-passthrough-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "percent-encoding",
@@ -1844,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-credentials"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "respan-gateway-core",
  "respan-gateway-http",
@@ -1852,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-fallback"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "futures",
  "respan-gateway-core",
@@ -1862,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-mcp-router"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "moka",
  "respan-gateway-core",
@@ -1878,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-pricing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "respan-gateway-conversation",
  "respan-gateway-core",
@@ -1890,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "respan-gateway-core",
  "respan-gateway-http",
@@ -1898,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-respan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "parking_lot",
  "respan-gateway-conversation",
@@ -1912,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-responses"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "moka",
  "parking_lot",
@@ -1928,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-routing"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "parking_lot",
@@ -1942,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-plugin-tool-loop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "parking_lot",
@@ -1959,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1976,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-realtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "respan-gateway-conversation",
@@ -1986,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-realtime-ws"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "form_urlencoded",
@@ -2002,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -2012,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-serve"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2033,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-sse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "respan-gateway-core",
@@ -2043,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-tool-vendor-kit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2060,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-tool-vendors"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "respan-gateway-tool-vendor-kit",
@@ -2072,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-tool-vendors-green"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "respan-gateway-tool-vendor-kit",
@@ -2082,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-tool-vendors-yellow"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "respan-gateway-tool-vendor-kit",
@@ -2091,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-vendor-kit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "respan-gateway-conversation",
@@ -2112,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-vendors"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "respan-gateway-vendor-kit",
  "respan-gateway-vendors-green",
@@ -2121,13 +2123,14 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-vendors-green"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "respan-gateway-conversation",
  "respan-gateway-conversation-http",
  "respan-gateway-core",
  "respan-gateway-decision-http",
  "respan-gateway-http",
+ "respan-gateway-media",
  "respan-gateway-media-http",
  "respan-gateway-realtime-ws",
  "respan-gateway-vendor-kit",
@@ -2136,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-vendors-yellow"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "form_urlencoded",
@@ -2157,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "respan-gateway-ws"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2907,9 +2910,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
