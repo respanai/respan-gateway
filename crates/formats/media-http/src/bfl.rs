@@ -5,6 +5,7 @@ use crate::Natives;
 use crate::edge::{Step, bind_waited, dimensions, posts, sends, unsupported};
 use crate::openai::OpenAiImages;
 use crate::options::{Setting, pass};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use respan_gateway_conversation::{Media, MediaSource};
 use respan_gateway_conversation_http::fields::{invalid, media_url, merge_missing, set};
 use respan_gateway_core::{Connection, ErrorCode, Fault, Format, Native, Provider};
@@ -44,14 +45,16 @@ const USAGE: [&str; 3] = ["cost", "input_mp", "output_mp"];
 ///
 /// A request needs a model. Its prompt is the `prompt`; the images to edit,
 /// each a URL or a data URL of its bytes, are FLUX.3's `images`, FLUX1.1
-/// and FLUX.1 dev's one `image_prompt`, and any other model's `input_image`,
-/// `input_image_2` and so on. A `size` is the `width` and `height`, or, for
-/// Kontext and FLUX1.1 Ultra, which take none, the `aspect_ratio` it has;
-/// `auto` sends none. Its `aspect_ratio`, `resolution`, `seed` and
-/// `output_format` go as they are, and its native fields of this format
-/// fill what those do not say. A mask, as a URL or a data URL, is FLUX.3.1's
-/// `mask` of the first image. It draws one image a call: a count above one,
-/// a mask for another model, and a `response_format` but `url` are refused,
+/// and FLUX.1 dev's one `image_prompt`, FLUX.1 Fill's one `image`, and any
+/// other model's `input_image`, `input_image_2` and so on. A `size` is the
+/// `width` and `height`, or, for Kontext and FLUX1.1 Ultra, which take none,
+/// the `aspect_ratio` it has; `auto` sends none. Its `aspect_ratio`,
+/// `resolution`, `seed` and `output_format` go as they are, and its native
+/// fields of this format fill what those do not say. A mask, as a URL or a
+/// data URL, is the `mask` of the first image, for FLUX.3.1 and FLUX.1 Fill,
+/// which takes its bytes as bare base64.
+/// It draws one image a call: a count above one, a mask for another model,
+/// FLUX.1 Fill's mask by URL, and a `response_format` but `url` are refused,
 /// 400, before the call.
 ///
 /// A task is `Pending`, `Reasoning` or `Generating` until it is `Ready`:
@@ -146,6 +149,8 @@ enum Sources {
     Listed,
     /// FLUX1.1 and FLUX.1 dev: one, `image_prompt`.
     Prompted,
+    /// FLUX.1 Fill: one, `image`.
+    Filled,
     /// Any other: `input_image`, `input_image_2` and so on.
     Numbered,
 }
@@ -154,6 +159,8 @@ enum Sources {
 fn sources(model: &str) -> Sources {
     if model.starts_with("flux-3") {
         Sources::Listed
+    } else if model.starts_with("flux-pro-1.0-fill") {
+        Sources::Filled
     } else if model.starts_with("flux-pro-1.1") || model.starts_with("flux-dev") {
         Sources::Prompted
     } else {
@@ -168,7 +175,7 @@ fn is_shaped(model: &str) -> bool {
 
 /// Whether `model` takes a mask of the first image to edit.
 fn is_masked(model: &str) -> bool {
-    model.starts_with("flux-3.1")
+    model.starts_with("flux-3.1") || model.starts_with("flux-pro-1.0-fill")
 }
 
 /// The body of a call for `input`, of a client that named `vendor`.
@@ -200,9 +207,10 @@ fn body(input: &Input, vendor: Option<&str>) -> Result<Map<String, Value>, Fault
         Sources::Listed => {
             v.insert("images".into(), images.collect::<Vec<_>>().into());
         }
-        Sources::Prompted if input.images.len() > 1 => {
+        Sources::Prompted | Sources::Filled if input.images.len() > 1 => {
             return Err(invalid("image", "must be one for this model"));
         }
+        Sources::Filled => set(&mut v, "image", images.next()),
         Sources::Prompted => set(&mut v, "image_prompt", images.next()),
         Sources::Numbered => {
             for (at, image) in images.enumerate() {
@@ -214,7 +222,11 @@ fn body(input: &Input, vendor: Option<&str>) -> Result<Map<String, Value>, Fault
             }
         }
     }
-    set(&mut v, "mask", input.mask.as_ref().map(media_url));
+    let mask = input.mask.as_ref().map(|mask| match sources(model) {
+        Sources::Filled => bare(mask),
+        _ => Ok(media_url(mask)),
+    });
+    set(&mut v, "mask", mask.transpose()?);
     set(&mut v, "aspect_ratio", input.aspect_ratio.clone());
     if let Some(size) = input.size.as_deref().filter(|size| *size != "auto") {
         let (w, h) = dimensions(size).ok_or_else(|| invalid("size", "must be WIDTHxHEIGHT"))?;
@@ -239,6 +251,21 @@ fn body(input: &Input, vendor: Option<&str>) -> Result<Map<String, Value>, Fault
     )?;
     merge_missing(&mut v, input.native.fields::<Key>());
     Ok(v)
+}
+
+/// A mask as FLUX.1 Fill takes it: the base64 of its bytes, without a data
+/// URL's head. It reads no other URL, which is refused.
+fn bare(mask: &Media) -> Result<String, Fault> {
+    match &mask.source {
+        MediaSource::Bytes(bytes) => Ok(STANDARD.encode(bytes)),
+        MediaSource::Url(url) => {
+            let data = url
+                .strip_prefix("data:")
+                .and_then(|d| d.split_once(";base64,"));
+            let data = data.map(|(_, data)| data.to_owned());
+            data.ok_or_else(|| invalid("mask", "must be bytes: this model reads no URL"))
+        }
+    }
 }
 
 /// The greatest divisor two sides, neither zero, share.
@@ -367,6 +394,19 @@ mod tests {
         assert!(body(&i, None).is_err(), "it takes one");
         i.images.truncate(1);
         assert_eq!(sent(&i)["image_prompt"], "https://a.example/1.png");
+        i.model = Some("flux-pro-1.0-fill".into());
+        i.mask = Some(image("data:image/png;base64,bWFzaw=="));
+        let filled = sent(&i);
+        assert_eq!(filled["image"], "https://a.example/1.png");
+        assert_eq!(filled["mask"], "bWFzaw==");
+        assert!(filled.get("input_image").is_none());
+        i.mask = Some(Media::new("image/png", MediaSource::Bytes("mask".into())));
+        assert_eq!(sent(&i)["mask"], "bWFzaw==");
+        i.images.push(image("https://a.example/2.png"));
+        assert!(body(&i, None).is_err(), "it takes one");
+        i.images.truncate(1);
+        i.mask = Some(image("https://a.example/m.png"));
+        assert!(body(&i, None).is_err(), "it reads no mask by URL");
     }
 
     #[test]

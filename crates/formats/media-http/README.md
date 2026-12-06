@@ -492,13 +492,16 @@ run to its end within the call, so its client waits as for any other image.
   another host carries no key, which it does not need.
 - The prompt is the `prompt`. The images to edit, each a URL or a data URL
   of its bytes, are FLUX.3's `images`, FLUX1.1 and FLUX.1 dev's one
-  `image_prompt`, and any other model's `input_image`, `input_image_2` and
-  so on. A `size` is the `width` and `height`, or the `aspect_ratio` it has
-  for Kontext and FLUX1.1 Ultra, which take no sides; `auto` sends none. An
-  `aspect_ratio`, `resolution`, `seed` and `output_format` go as they are.
-  A mask, as a URL or a data URL, is FLUX.3.1's `mask` of the first image.
+  `image_prompt`, FLUX.1 Fill's one `image`, and any other model's
+  `input_image`, `input_image_2` and so on. A `size` is the `width` and
+  `height`, or the `aspect_ratio` it has for Kontext and FLUX1.1 Ultra, which
+  take no sides; `auto` sends none. An `aspect_ratio`, `resolution`, `seed`
+  and `output_format` go as they are. A mask, as a URL or a data URL, is the
+  `mask` of the first image, for FLUX.3.1 and FLUX.1 Fill, which takes its
+  bytes as bare base64.
 - It draws one image a call: a count above one, a mask for another model,
-  and a `response_format` but `url` are refused, 400, before the call.
+  FLUX.1 Fill's mask by URL, and a `response_format` but `url` are refused,
+  400, before the call.
 - A task is `Pending`, `Reasoning` or `Generating` until `Ready`: its image
   is its `result`'s `sample`, at a URL signed for about ten minutes. A
   moderated one (`Request Moderated`, `Content Moderated`) is a 400 coded
