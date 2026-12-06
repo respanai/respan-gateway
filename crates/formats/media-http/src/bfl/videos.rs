@@ -57,15 +57,15 @@ const ASPECTS: [Aspect; 8] = [
 /// `v2v` where its native fields name a `start_video`. A `seed` and a
 /// `negative_prompt` are refused, 400, before any call.
 ///
-/// A job's id is `bfl_`, the region's host, the seconds asked for and Black
-/// Forest Labs' own id, which is all a poll needs. It is `Pending`,
-/// `Reasoning` or `Generating` until it is `Ready`, its video the `sample` of
-/// its `result`; one moderated is failed, coded `content_filter`, any other
-/// end failed as it says. The `cost` in credits and the megapixels a task
-/// reports are the job's native `cost`, `input_mp` and `output_mp`; its
-/// length is the seconds asked for, which the poll does not repeat. It
-/// serves the video only at its URL, so content, like another format's
-/// operation, is refused, 400, before any call.
+/// A job's id is `bfl_`, the region's host and Black Forest Labs' own id,
+/// which is all a poll needs. It is `Pending`, `Reasoning` or `Generating`
+/// until it is `Ready`, its video the `sample` of its `result`; one moderated
+/// is failed, coded `content_filter`, any other end failed as it says. The
+/// `cost` in credits and the megapixels a task reports are the job's native
+/// `cost`, `input_mp` and `output_mp`; a job made has the seconds asked for,
+/// and a poll's none, as its answer does not say its length. It serves the
+/// video only at its URL, so content, like another format's operation, is
+/// refused, 400, before any call.
 ///
 /// A client of OpenAI's endpoint may send the `provider.options` setting of
 /// this format's vendor, `safety_tolerance`, which joins the body; another
@@ -120,26 +120,19 @@ impl Format<ProviderIo, Output, Input> for BflVideos {
     }
 }
 
-/// A task as a job's id spells it after the prefix: `<host>_<seconds>_<id>`,
-/// the host of its region below `.bfl.ai` (`api.us7`), the seconds asked
-/// for, or `-`, and Black Forest Labs' own id.
+/// A task as a job's id spells it after the prefix: `<host>_<id>`, the host
+/// of its region below `.bfl.ai` (`api.us7`) and Black Forest Labs' own id.
 struct Task<'a> {
     host: &'a str,
-    seconds: Option<u32>,
     id: &'a str,
 }
 
 impl<'a> Task<'a> {
     fn parse(spelled: &'a str) -> Option<Self> {
-        let mut parts = spelled.splitn(3, '_');
-        let (host, seconds, id) = (parts.next()?, parts.next()?, parts.next()?);
+        let (host, id) = spelled.split_once('_')?;
         let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
         let spelled = !host.is_empty() && host.chars().all(named) && !id.is_empty();
-        spelled.then(|| Task {
-            host,
-            seconds: seconds.parse().ok(),
-            id,
-        })
+        spelled.then_some(Task { host, id })
     }
 
     /// Where it is polled, if that is a host of Black Forest Labs'.
@@ -152,11 +145,10 @@ impl<'a> Task<'a> {
 
 /// The id of the job whose task `id` is polled at `polling_url`, if that
 /// names a host of Black Forest Labs' that an id can spell.
-fn issued(polling_url: &str, id: &str, seconds: Option<u32>) -> Option<String> {
+fn issued(polling_url: &str, id: &str) -> Option<String> {
     let uri = polling_url.parse::<Uri>().ok().filter(regions)?;
     let host = uri.host()?.strip_suffix(".bfl.ai")?;
-    let seconds = seconds.map_or("-".to_owned(), |s| s.to_string());
-    let spelled = format!("{host}_{seconds}_{id}");
+    let spelled = format!("{host}_{id}");
     Task::parse(&spelled).map(|_| format!("{PREFIX}{spelled}"))
 }
 
@@ -170,7 +162,7 @@ fn call(
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     match input {
         Input::Create(create) => {
-            let model = create.model.as_deref();
+            let model = create.model.as_deref().filter(|model| !model.is_empty());
             let model = model
                 .ok_or_else(|| Fault::bad_request("a video needs a model, such as flux-3-video"))?;
             posts(head, &endpoint(model), &create_body(create, vendor)?)
@@ -228,8 +220,8 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
     Ok(v)
 }
 
-/// The job of an answer `raw`: a task made, whose id is spelled from its
-/// `polling_url` and the `seconds` asked for, or a poll's of the job `asked`.
+/// The job of an answer `raw`: a task made, of the `seconds` asked for, whose
+/// id is spelled from its `polling_url`, or a poll's of the job `asked`.
 fn read_job(
     raw: Bytes,
     asked: Option<&str>,
@@ -241,14 +233,10 @@ fn read_job(
     let made = v["polling_url"].as_str().zip(v["id"].as_str());
     let (id, seconds) = match (made, asked) {
         (Some((at, id)), _) => {
-            let id =
-                issued(at, id, seconds).ok_or_else(|| unreadable("is polled outside its hosts"))?;
+            let id = issued(at, id).ok_or_else(|| unreadable("is polled outside its hosts"))?;
             (id, seconds)
         }
-        (None, Some(id)) => {
-            let task = id.strip_prefix(PREFIX).and_then(Task::parse);
-            (id.to_owned(), task.and_then(|task| task.seconds))
-        }
+        (None, Some(id)) => (id.to_owned(), None),
         (None, None) => return Err(unreadable("names no task")),
     };
     let mut error = None;
@@ -368,7 +356,7 @@ mod tests {
         let made = json!({ "id": "76da", "polling_url": "https://api.us7.bfl.ai/v1/get_result?id=76da",
             "cost": 20.0, "input_mp": null, "output_mp": 0.9 });
         let job = read(made, None, Some(8));
-        assert_eq!(job.id, "bfl_api.us7_8_76da");
+        assert_eq!(job.id, "bfl_api.us7_76da");
         assert_eq!((job.status.clone(), job.seconds), (Status::Queued, Some(8)));
         let usage = json!({ "cost": 20.0, "output_mp": 0.9 });
         assert_eq!(
@@ -389,7 +377,7 @@ mod tests {
             json!({ "id": "1", "polling_url": "https://evil.example/v1/get_result?id=1" });
         let mut out = Vec::new();
         assert!(read_job(Bytes::from(outside.to_string()), None, None, &mut out).is_err());
-        for id in ["video_1", "bfl_api.us7_8", "bfl_evil.com/x#_-_1"] {
+        for id in ["video_1", "bfl_api.us7", "bfl_evil.com/x#_1"] {
             let retrieve = Input::Retrieve { id: id.into() };
             let failed = call(&mut head, &retrieve, None, &OnceLock::new()).is_err();
             assert!(failed, "{id}");
@@ -404,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_task_is_read_by_its_status() {
-        let asked = Some("bfl_api.us7_8_76da");
+        let asked = Some("bfl_api.us7_76da");
         let waits = |status: &str| read(json!({ "id": "76da", "status": status }), asked, None);
         assert_eq!(waits("Pending").status, Status::Queued);
         assert_eq!(waits("Generating").status, Status::InProgress);
@@ -413,7 +401,7 @@ mod tests {
             "result": { "sample": "https://delivery.us7.bfl.ai/a/sample.mp4?sig=x" } });
         let job = read(ready, asked, None);
         assert_eq!(job.status, Status::Completed);
-        assert_eq!(job.seconds, Some(8));
+        assert_eq!(job.seconds, None);
         let at = "https://delivery.us7.bfl.ai/a/sample.mp4?sig=x";
         assert_eq!(job.video_url(), Some(at));
         assert_eq!(

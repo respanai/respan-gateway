@@ -510,9 +510,8 @@ run to its end within the call, so its client waits as for any other image.
 
 `bfl::BflVideos`, named `bfl-videos`: Black Forest Labs' FLUX 3 video
 (`flux-3-video`), as a provider only, the key in `x-key`, its base URL that
-of `bfl-images`. Its job ids are `bfl_`, the region's host, the seconds asked
-for and Black Forest Labs' id, which `video::VideoJobs` routes a follow-up by
-and a poll needs.
+of `bfl-images`. Its job ids are `bfl_`, the region's host and Black Forest
+Labs' id, which `video::VideoJobs` routes a follow-up by and a poll needs.
 
 - `POST /flux-3-video` makes a task: the kind's `seconds` as `duration`,
   its `aspect_ratio` (or the nearest of its `size`), `resolution` and
@@ -526,8 +525,8 @@ and a poll needs.
   `result`'s `sample` as the video; a moderated task is `failed`, coded
   `content_filter`, and any other end `failed` as it says.
 - Its `cost` in credits and `input_mp`, `output_mp` are the job's native
-  fields. The poll does not repeat the length, so the job's seconds are the
-  `duration` asked for: none for `auto`.
+  fields. A job made has the seconds asked for, none for `auto`; a poll's has
+  none, as its answer does not say its length.
 - It serves the video only at that URL, so content is refused, 400
   `unsupported`, before any call, as is another format's operation.
 
