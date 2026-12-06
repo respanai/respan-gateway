@@ -11,7 +11,7 @@
 //!   own API.
 //! - [`openrouter`]: OpenRouter's video generation.
 //! - [`bfl`]: Black Forest Labs' FLUX image generation, each a task run to
-//!   its end.
+//!   its end, and its video generation as jobs.
 //! - [`dashscope`]: Alibaba Cloud Model Studio's speech synthesis,
 //!   recognition, image generation and video generation, on DashScope's own
 //!   API.
@@ -57,6 +57,7 @@ pub const JOB_IDS: &[(&str, &str)] = &[
     (empiriolabs::EmpirioLabsVideos::NAME, empiriolabs::PREFIX),
     (dashscope::DashScopeVideos::NAME, dashscope::videos::PREFIX),
     (zai::ZaiVideos::NAME, zai::PREFIX),
+    (bfl::BflVideos::NAME, bfl::videos::PREFIX),
     (minimax::MiniMaxVideos::NAME, minimax::videos::PREFIX),
 ];
 
@@ -103,6 +104,7 @@ impl Natives for gemini::GeminiOmni {}
 impl Natives for minimax::MiniMaxVideos {}
 impl Natives for openrouter::OpenRouterVideos {}
 impl Natives for bfl::BflImages {}
+impl Natives for bfl::BflVideos {}
 impl Natives for dashscope::DashScopeImages {}
 impl Natives for dashscope::DashScopeSpeech {}
 impl Natives for dashscope::DashScopeTranscriptions {}
