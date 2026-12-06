@@ -1,5 +1,6 @@
 //! Black Forest Labs' image generation, a task run to its end: a provider
-//! format of the [`image`](respan_gateway_media::image) kind, [`BflImages`].
+//! format of the [`image`](respan_gateway_media::image) kind, [`BflImages`],
+//! and its video generation, [`BflVideos`].
 
 use crate::Natives;
 use crate::edge::{Step, bind_waited, dimensions, posts, sends, unsupported};
@@ -17,6 +18,10 @@ use respan_gateway_media::image::{Image, Input, Output, Start};
 use respan_gateway_media::video;
 use serde_json::{Map, Value, json};
 
+pub(crate) mod videos;
+
+pub use videos::BflVideos;
+
 const NAME: &str = "bfl-images";
 
 type Key = crate::Own<BflImages>;
@@ -33,7 +38,7 @@ const OPTIONS: [Setting; 7] = [
 ];
 
 /// What a task reports of its charge when it is made.
-const USAGE: [&str; 3] = ["cost", "input_mp", "output_mp"];
+pub(crate) const USAGE: [&str; 3] = ["cost", "input_mp", "output_mp"];
 
 /// Black Forest Labs' FLUX models on its own API, as a provider only. Each
 /// model is an endpoint, `POST /{model}` of JSON (`/flux-2-pro`), which
@@ -78,9 +83,15 @@ impl BflImages {
 
 /// The locations its calls may name: Black Forest Labs' own hosts, over
 /// HTTPS alone, as a task is polled at its region's.
-fn regions(uri: &Uri) -> bool {
+pub(crate) fn regions(uri: &Uri) -> bool {
     let host = uri.host().unwrap_or_default();
     uri.scheme_str() == Some("https") && host.ends_with(".bfl.ai")
+}
+
+/// The path of a model's endpoint below the base URL: `/flux-2-pro`.
+pub(crate) fn endpoint(model: &str) -> String {
+    let path: Vec<String> = model.split('/').map(escape).collect();
+    format!("/{}", path.join("/"))
 }
 
 /// Its spec's: the key in `x-key`, over HTTP, a task's poll at the host
@@ -114,12 +125,7 @@ impl Format<ProviderIo, Output, Input> for BflImages {
         let vendor = io.vendor().map(str::to_owned);
         let post = move |head: &mut RequestHead, input: &Input| {
             let model = input.model.as_deref().unwrap_or_default();
-            let path: Vec<String> = model.split('/').map(escape).collect();
-            posts(
-                head,
-                &format!("/{}", path.join("/")),
-                &body(input, vendor.as_deref())?,
-            )
+            posts(head, &endpoint(model), &body(input, vendor.as_deref())?)
         };
         Ok(bind_waited(io, NAME, post, poll, read))
     }
@@ -279,15 +285,10 @@ fn read(raw: Bytes) -> Result<Step<Output>, Fault> {
             ]))
         }
         Some(moderated @ ("Request Moderated" | "Content Moderated")) => {
-            let reasons = v["details"]["Moderation Reasons"].as_array();
-            let reasons: Vec<&str> = (reasons.into_iter().flatten())
-                .filter_map(Value::as_str)
-                .collect();
-            let why = match reasons.is_empty() {
-                true => moderated.to_owned(),
-                false => format!("{moderated} ({})", reasons.join(", ")),
-            };
-            let fault = format!("Black Forest Labs refused the image: {why}");
+            let fault = format!(
+                "Black Forest Labs refused the image: {}",
+                why(&v, moderated)
+            );
             Err(Fault::bad_request(fault).with(ErrorCode("content_filter".into())))
         }
         Some(other) => Err(Fault::upstream(format!(
@@ -296,6 +297,18 @@ fn read(raw: Bytes) -> Result<Step<Output>, Fault> {
         None => Err(Fault::upstream(
             "Black Forest Labs' answer names no task and no status",
         )),
+    }
+}
+
+/// What a moderated task `v` says of why: its state, and the reasons it names.
+pub(crate) fn why(v: &Value, moderated: &str) -> String {
+    let reasons = v["details"]["Moderation Reasons"].as_array();
+    let reasons: Vec<&str> = (reasons.into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    match reasons.is_empty() {
+        true => moderated.to_owned(),
+        false => format!("{moderated} ({})", reasons.join(", ")),
     }
 }
 

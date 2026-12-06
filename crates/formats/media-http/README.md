@@ -86,7 +86,7 @@ vendor's own settings by the id the vendors' config names it with
 (`ProviderIo::vendor`); a form sends it as JSON text. A provider-only format
 (`minimax-speech`, `minimax-videos`, `dashscope-transcriptions`,
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
-`together-videos`, `empiriolabs-videos`, `bfl-images`) reads the settings of its call's vendor
+`together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`) reads the settings of its call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
 these three clients. A key it does not list, or one a field of the request
@@ -105,6 +105,7 @@ reads of a request. The keys:
 | `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
 | `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
+| `bfl-videos` | `bfl` | `safety_tolerance` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
@@ -506,6 +507,29 @@ run to its end within the call, so its client waits as for any other image.
 - What the task said of its charge when made, its `cost` in credits and the
   megapixels it read and drew (`input_mp`, `output_mp`), where the model
   reports them, is a native `{"usage": {..}}` after the image.
+
+`bfl::BflVideos`, named `bfl-videos`: Black Forest Labs' FLUX 3 video
+(`flux-3-video`), as a provider only, the key in `x-key`, its base URL that
+of `bfl-images`. Its job ids are `bfl_`, the region's host, the seconds asked
+for and Black Forest Labs' id, which `video::VideoJobs` routes a follow-up by
+and a poll needs.
+
+- `POST /flux-3-video` makes a task: the kind's `seconds` as `duration`,
+  its `aspect_ratio` (or the nearest of its `size`), `resolution` and
+  `generate_audio` as they are, its reference image as the `keyframes` of an
+  `i2v` `mode` (else `t2v`, or `v2v` where its native fields name a
+  `start_video`). A `seed` and a `negative_prompt` are refused, 400, before
+  any call.
+- The task's `polling_url`, at its region's host, is read with `GET` without
+  the key, on the hosts `bfl-images` allows. `Pending` is `queued`,
+  `Reasoning` and `Generating` `in_progress`, `Ready` `completed` with its
+  `result`'s `sample` as the video; a moderated task is `failed`, coded
+  `content_filter`, and any other end `failed` as it says.
+- Its `cost` in credits and `input_mp`, `output_mp` are the job's native
+  fields. The poll does not repeat the length, so the job's seconds are the
+  `duration` asked for: none for `auto`.
+- It serves the video only at that URL, so content is refused, 400
+  `unsupported`, before any call, as is another format's operation.
 
 `dashscope::DashScopeImages`, named `dashscope-images`: Alibaba Cloud Model
 Studio's image models, as a provider only, at the same base URL. Qwen-Image

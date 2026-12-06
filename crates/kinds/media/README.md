@@ -48,7 +48,7 @@ reach the provider that made the job. Nothing in the request says which but
 the id's spelling: OpenAI Videos' ids start `video_` (OpenAI's own API was
 removed on 2026-09-24; a compatible provider's), Gemini Omni's `omni_` (and `veo_`, as it once spelled them), OpenRouter's
 `gen-vid-`, Together's `together_`, EmpirioLabs AI's `empiriolabs_`, DashScope's `dashscope_`,
-Z.ai's `zai_`, MiniMax's `minimax_`.
+Z.ai's `zai_`, MiniMax's `minimax_`, Black Forest Labs' `bfl_`.
 `video::VideoJobs`, registered after the router, sends each follow-up (and
 a page after one) to its job's provider by that spelling. Providers that
 spell ids alike, such as two deployments of one vendor, have their ids
