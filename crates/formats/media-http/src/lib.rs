@@ -17,6 +17,8 @@
 //! - [`dashscope`]: Alibaba Cloud Model Studio's speech synthesis,
 //!   recognition, image generation and video generation, on DashScope's own
 //!   API.
+//! - [`elevenlabs`]: ElevenLabs' speech synthesis and recognition, on its
+//!   own API.
 //! - [`together`]: Together's video generation.
 //! - [`empiriolabs`]: EmpirioLabs AI's video generation, and its images'
 //!   jobs.
@@ -34,6 +36,7 @@ pub mod bedrock;
 pub mod bfl;
 pub mod dashscope;
 mod edge;
+pub mod elevenlabs;
 pub mod empiriolabs;
 pub mod gemini;
 pub mod meta;
@@ -116,6 +119,8 @@ impl Natives for dashscope::DashScopeSpeech {}
 impl Natives for dashscope::DashScopeTranscriptions {}
 impl Natives for dashscope::DashScopeVideos {}
 impl Natives for minimax::MiniMaxSpeech {}
+impl Natives for elevenlabs::ElevenLabsSpeech {}
+impl Natives for elevenlabs::ElevenLabsTranscriptions {}
 impl Natives for together::TogetherVideos {}
 impl Natives for zai::ZaiVideos {}
 impl Natives for meta::MetaTranscriptions {}
