@@ -209,7 +209,7 @@ pub(crate) fn sniff(content: &[u8]) -> Option<&'static str> {
 }
 
 /// A file name for media of type `mime` that has none, such as `image.png`.
-fn file_name(media: &Media, stem: &str) -> String {
+pub(crate) fn file_name(media: &Media, stem: &str) -> String {
     if let Some(name) = &media.name {
         return name.clone();
     }

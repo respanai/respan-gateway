@@ -15,6 +15,7 @@ pub mod deepseek;
 pub mod empiriolabs;
 pub mod fireworks;
 pub mod groq;
+pub mod ideogram;
 pub mod minimax;
 pub mod mistral;
 pub mod morph;
@@ -66,6 +67,7 @@ pub const ALL: &[&Vendor] = &[
     &zai::VENDOR,
     &deeprelay::VENDOR,
     &bfl::VENDOR,
+    &ideogram::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,

@@ -12,6 +12,8 @@
 //! - [`openrouter`]: OpenRouter's video generation.
 //! - [`bfl`]: Black Forest Labs' FLUX image generation, each a task run to
 //!   its end, and its video generation as jobs.
+//! - [`ideogram`]: Ideogram's image generation, each a generation run to
+//!   its end.
 //! - [`dashscope`]: Alibaba Cloud Model Studio's speech synthesis,
 //!   recognition, image generation and video generation, on DashScope's own
 //!   API.
@@ -34,6 +36,7 @@ pub mod dashscope;
 mod edge;
 pub mod empiriolabs;
 pub mod gemini;
+pub mod ideogram;
 pub mod meta;
 pub mod minimax;
 mod multipart;
@@ -105,6 +108,7 @@ impl Natives for minimax::MiniMaxVideos {}
 impl Natives for openrouter::OpenRouterVideos {}
 impl Natives for bfl::BflImages {}
 impl Natives for bfl::BflVideos {}
+impl Natives for ideogram::IdeogramImages {}
 impl Natives for dashscope::DashScopeImages {}
 impl Natives for dashscope::DashScopeSpeech {}
 impl Natives for dashscope::DashScopeTranscriptions {}
