@@ -13,6 +13,7 @@ use respan_gateway_media_http::bfl::{BflImages, BflVideos};
 use respan_gateway_media_http::dashscope::{
     DashScopeImages, DashScopeSpeech, DashScopeTranscriptions, DashScopeVideos,
 };
+use respan_gateway_media_http::elevenlabs::{ElevenLabsSpeech, ElevenLabsTranscriptions};
 use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
 use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
@@ -61,6 +62,8 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &MetaTranscriptions,
     &MiniMaxVideos,
     &MiniMaxSpeech,
+    &ElevenLabsSpeech,
+    &ElevenLabsTranscriptions,
     &GeminiImages,
     &BedrockEmbeddings,
     &BedrockImages,
