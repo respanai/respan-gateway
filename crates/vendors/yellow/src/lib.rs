@@ -26,6 +26,7 @@ pub mod primeintellect;
 pub mod qwen;
 pub mod runway;
 pub mod stepfun;
+pub mod subquadratic;
 pub mod together;
 pub mod vidu;
 pub mod vllm;
@@ -72,6 +73,7 @@ pub const ALL: &[&Vendor] = &[
     &elevenlabs::VENDOR,
     &vidu::VENDOR,
     &runway::VENDOR,
+    &subquadratic::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,
