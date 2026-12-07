@@ -25,6 +25,7 @@ use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
 };
 use respan_gateway_media_http::openrouter::OpenRouterVideos;
+use respan_gateway_media_http::runway::{RunwayImages, RunwayVideos};
 use respan_gateway_media_http::together::TogetherVideos;
 use respan_gateway_media_http::vidu::ViduVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
@@ -76,6 +77,8 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &BflImages,
     &BflVideos,
     &ViduVideos,
+    &RunwayImages,
+    &RunwayVideos,
     &IdeogramImages,
     &DashScopeSpeech,
     &DashScopeTranscriptions,

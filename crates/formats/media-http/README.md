@@ -88,7 +88,8 @@ vendor's own settings by the id the vendors' config names it with
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
 `together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`,
 `elevenlabs-speech`, `elevenlabs-transcriptions`, `vidu-videos`,
-`ideogram-images`) reads the settings of its call's vendor
+`runway-images`, `runway-videos`, `ideogram-images`) reads the settings of its
+call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
 these three clients. A key it does not list, or one a field of the request
@@ -111,6 +112,8 @@ reads of a request. The keys:
 | `elevenlabs-speech` | `elevenlabs` | `stability`, `similarity_boost`, `style`, `use_speaker_boost` (into `voice_settings`), `language_code`, `seed`, `previous_text`, `next_text`, `apply_text_normalization` |
 | `elevenlabs-transcriptions` | `elevenlabs` | `diarize`, `num_speakers`, `tag_audio_events`, `timestamps_granularity` |
 | `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
+| `runway-images` | `runway` | `contentModeration` |
+| `runway-videos` | `runway` | `contentModeration`, `videoUri` |
 | `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
@@ -600,6 +603,53 @@ after `vidu_`, which `video::VideoJobs` routes a follow-up by.
 - Left out: its videos between a first and a last frame
   (`/start-end2video`) and from reference subjects (`/reference2video`),
   which take more images than the kind's one reference.
+
+`runway::RunwayImages`, named `runway-images`: Runway's image models
+(`gen4_image`) on its own API, as a provider only, a bearer key. Every call
+names the API's version, `X-Runway-Version: 2024-11-06`.
+`POST /text_to_image` answers a task at once; the task is run to its end
+within the call, `GET /tasks/{id}` read until it ends, so its client waits
+as for any other image.
+
+- The prompt is the `promptText`. The images to draw from, each a URL or a
+  data URL of its bytes, are the `referenceImages`. A `size`, `WxH`, is the
+  `ratio` (`1920:1080`), which Runway takes as the pixels to draw; `auto`
+  sends none. A `seed` goes as it is.
+- It draws one image a call, at a URL: a count above one, a mask, a
+  `negative_prompt`, an `aspect_ratio`, a `resolution`, an `output_format`
+  and a `response_format` but `url` are refused, 400, before the call.
+- A task is `PENDING`, `THROTTLED` or `RUNNING` until it has `SUCCEEDED`:
+  its images are the URLs of its `output`, served for a day or two. One that
+  `FAILED` on moderation (a `failureCode` of `SAFETY`) is a 400 coded
+  `content_filter`, and any other end a 502.
+- The credits a task that ended was charged, its `cost`, are a native
+  `{"usage": {"credits": n}}` after the images.
+
+`runway::RunwayVideos`, named `runway-videos`: Runway's video generation
+and editing (`gen4.5`, `aleph2`), as a provider only, its key, base URL and
+version header those of `runway-images`. Its job ids are Runway's after
+`runway_`, which `video::VideoJobs` routes a follow-up by.
+
+- A creation is a `POST /video_to_video` where its native fields, or the
+  vendor's `provider.options`, name a `videoUri`, the video to edit, a
+  `POST /image_to_video` where it has a
+  reference image, its `promptImage`, and a `POST /text_to_video` otherwise:
+  the kind's `seconds` as `duration`, its `size`, `WxH`, as the `ratio`
+  (`1280:720`), its `seed` as it is. A `negative_prompt`, a
+  `generate_audio`, an `aspect_ratio` and a `resolution` are refused, 400,
+  before any call.
+- `GET /tasks/{id}` polls it. `PENDING` and `THROTTLED` are `queued`,
+  `RUNNING` `in_progress`, `SUCCEEDED` `completed` with the URLs of its
+  `output` as the videos; `FAILED` is `failed` with its `failure` and
+  `failureCode`, coded `content_filter` where moderation refused it, and
+  `CANCELLED` `failed` as that.
+- The credits a job that ended was charged, its `cost`, are the job's native
+  `credits`. A job made has the seconds asked for; a poll's has none, as its
+  answer does not say its length.
+- It serves a video only at its URL, so content is refused, 400
+  `unsupported`, before any call, as is another format's operation.
+- A call Runway refuses for its body keeps what it says of each field, its
+  `issues`, in the message, as one of `runway-images` does.
 
 `dashscope::DashScopeImages`, named `dashscope-images`: Alibaba Cloud Model
 Studio's image models, as a provider only, at the same base URL. Qwen-Image

@@ -163,8 +163,24 @@ where
     I: Clone + Send + Sync + 'static,
     O: Clone + Send + Sync + 'static,
 {
+    bind_waited_with(io, format, read_provider_error, call, poll, read)
+}
+
+/// [`bind_waited`], each call's failure read by `refusal`.
+pub(crate) fn bind_waited_with<I, O>(
+    io: ProviderIo,
+    format: &'static str,
+    refusal: fn(http::Response<Bytes>) -> Fault,
+    call: impl FnOnce(&mut RequestHead, &I) -> Result<Box<dyn Encoder<I>>, Fault> + Send + 'static,
+    poll: JobCall,
+    read: fn(Bytes) -> Result<Step<O>, Fault>,
+) -> Connection<O, I>
+where
+    I: Clone + Send + Sync + 'static,
+    O: Clone + Send + Sync + 'static,
+{
     let more = io.another();
-    let (opening, sink) = bind_provider(io, format, call, move |_, _| steps(read));
+    let (opening, sink) = bind_provider_with(io, format, refusal, call, move |_, _| steps(read));
     let opening = async move {
         let mut answer = opening.await?;
         let (mut job, mut said) = (None, Vec::new());
@@ -190,7 +206,9 @@ where
             let id = job.clone().ok_or_else(named)?;
             tokio::time::sleep(POLL).await;
             let (polled, mut sink) =
-                bind_provider(more.another(), format, poll, move |_, _| steps(read));
+                bind_provider_with(more.another(), format, refusal, poll, move |_, _| {
+                    steps(read)
+                });
             let mut retrieve = EventStream::single(video::Input::Retrieve { id });
             sink.prepare(&mut retrieve)?;
             let (polled, sent) = futures::join!(polled, sink.close());

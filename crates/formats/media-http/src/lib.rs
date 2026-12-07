@@ -12,6 +12,8 @@
 //! - [`openrouter`]: OpenRouter's video generation.
 //! - [`bfl`]: Black Forest Labs' FLUX image generation, each a task run to
 //!   its end, and its video generation as jobs.
+//! - [`runway`]: Runway's image generation, each a task run to its end, and
+//!   its video generation as jobs.
 //! - [`ideogram`]: Ideogram's image generation, each a generation run to
 //!   its end.
 //! - [`dashscope`]: Alibaba Cloud Model Studio's speech synthesis,
@@ -47,6 +49,7 @@ mod multipart;
 pub mod openai;
 pub mod openrouter;
 mod options;
+pub mod runway;
 pub mod together;
 pub mod vidu;
 pub mod zai;
@@ -66,6 +69,7 @@ pub const JOB_IDS: &[(&str, &str)] = &[
     (dashscope::DashScopeVideos::NAME, dashscope::videos::PREFIX),
     (zai::ZaiVideos::NAME, zai::PREFIX),
     (bfl::BflVideos::NAME, bfl::videos::PREFIX),
+    (runway::RunwayVideos::NAME, runway::videos::PREFIX),
     (minimax::MiniMaxVideos::NAME, minimax::videos::PREFIX),
     (vidu::ViduVideos::NAME, vidu::PREFIX),
 ];
@@ -114,6 +118,8 @@ impl Natives for minimax::MiniMaxVideos {}
 impl Natives for openrouter::OpenRouterVideos {}
 impl Natives for bfl::BflImages {}
 impl Natives for bfl::BflVideos {}
+impl Natives for runway::RunwayImages {}
+impl Natives for runway::RunwayVideos {}
 impl Natives for ideogram::IdeogramImages {}
 impl Natives for dashscope::DashScopeImages {}
 impl Natives for dashscope::DashScopeSpeech {}
