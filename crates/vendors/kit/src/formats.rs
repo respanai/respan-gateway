@@ -25,6 +25,7 @@ use respan_gateway_media_http::openai::{
 };
 use respan_gateway_media_http::openrouter::OpenRouterVideos;
 use respan_gateway_media_http::together::TogetherVideos;
+use respan_gateway_media_http::vidu::ViduVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
 use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_realtime_ws::{
@@ -73,6 +74,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &DashScopeImages,
     &BflImages,
     &BflVideos,
+    &ViduVideos,
     &DashScopeSpeech,
     &DashScopeTranscriptions,
     &DashScopeVideos,

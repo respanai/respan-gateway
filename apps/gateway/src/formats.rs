@@ -34,6 +34,7 @@ use respan_gateway_media_http::openai::{
 };
 use respan_gateway_media_http::openrouter::OpenRouterVideos;
 use respan_gateway_media_http::together::TogetherVideos;
+use respan_gateway_media_http::vidu::ViduVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
 use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_plugin_routing::{Model, Routes};
@@ -293,6 +294,7 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::provider_only(kind::VIDEO, &TogetherVideos),
         KnownFormat::provider_only(kind::VIDEO, &EmpirioLabsVideos),
         KnownFormat::provider_only(kind::VIDEO, &ZaiVideos),
+        KnownFormat::provider_only(kind::VIDEO, &ViduVideos),
         KnownFormat::provider_only(kind::TRANSCRIPTION, &MetaTranscriptions),
         KnownFormat::provider_only(kind::VIDEO, &MiniMaxVideos),
         KnownFormat::provider_only(kind::SPEECH, &MiniMaxSpeech),
