@@ -32,6 +32,7 @@ use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
 };
 use respan_gateway_media_http::openrouter::OpenRouterVideos;
+use respan_gateway_media_http::runway::{RunwayImages, RunwayVideos};
 use respan_gateway_media_http::together::TogetherVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
 use respan_gateway_passthrough_http::Passthrough;
@@ -280,6 +281,8 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::provider_only(kind::IMAGE, &DashScopeImages),
         KnownFormat::provider_only(kind::IMAGE, &BflImages),
         KnownFormat::provider_only(kind::VIDEO, &BflVideos),
+        KnownFormat::provider_only(kind::IMAGE, &RunwayImages),
+        KnownFormat::provider_only(kind::VIDEO, &RunwayVideos),
         KnownFormat::provider_only(kind::SPEECH, &DashScopeSpeech),
         KnownFormat::provider_only(kind::SPEECH, &GeminiSpeech),
         KnownFormat::provider_only(kind::TRANSCRIPTION, &DashScopeTranscriptions),
