@@ -534,7 +534,8 @@ so its client waits as for any other image.
   as it is. An OpenAI client's `quality` and `background`, but `auto`, go
   as they are.
 - An image by URL, which Ideogram does not read, a second image for a model
-  that takes one, a mask with no image, an `output_format`, and a
+  that takes one, a mask with no image, an `aspect_ratio` or a `resolution`
+  for Ideogram 4.5 and 4.6, which read neither, an `output_format`, and a
   `response_format` but `url` are refused, 400, before the call.
 - A generation is `pending` until `completed`: its images are the `url` of
   each of its `data`. An image that did not pass its safety check has none

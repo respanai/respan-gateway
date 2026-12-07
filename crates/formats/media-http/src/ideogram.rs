@@ -61,8 +61,10 @@ const OPTIONS: [Setting; 9] = [
 /// client's `quality` and `background`, but `auto`, go as they are, and the
 /// native fields of this format fill what those do not say.
 /// An image by URL, which Ideogram does not read, a second image for a
-/// model that takes one, a mask with no image, an `output_format`, and a
-/// `response_format` but `url` are refused, 400, before the call.
+/// model that takes one, a mask with no image, an `aspect_ratio` or a
+/// `resolution` for Ideogram 4.5 and 4.6, which read neither, an
+/// `output_format`, and a `response_format` but `url` are refused, 400,
+/// before the call.
 ///
 /// A generation is `pending` until it is `completed`: its images are the
 /// `url` of each of its `data`, which Ideogram keeps for a while. An image
@@ -93,7 +95,7 @@ impl Upstream for IdeogramImages {
     }
 
     fn key(&self) -> KeyIn {
-        KeyIn::Header("Api-Key")
+        KeyIn::Header("api-key")
     }
 
     fn reach(&self) -> Reach {
@@ -204,6 +206,19 @@ fn body(input: &Input, model: &str, vendor: Option<&str>) -> Result<Map<String, 
     }
     if input.images.len() > 1 && !is_listed(model) {
         return Err(invalid("image", "must be one for this model"));
+    }
+    if is_listed(model) && !is_vector(model) {
+        for (param, said) in [
+            ("aspect_ratio", &input.aspect_ratio),
+            ("resolution", &input.resolution),
+        ] {
+            if said.is_some() {
+                return Err(invalid(
+                    param,
+                    "is not taken by this model, which takes a size",
+                ));
+            }
+        }
     }
     if input.output_format.is_some() {
         return Err(invalid("output_format", "is not taken by Ideogram"));
@@ -464,6 +479,10 @@ mod tests {
     fn what_ideogram_cannot_do_is_refused_before_the_call() {
         let mut masked = input("ideogram-3", json!({}));
         masked.mask = Some(png(b"mask"));
+        let mut shaped = input("ideogram-4-6", json!({}));
+        shaped.aspect_ratio = Some("16:9".into());
+        let fault = body(&shaped, "ideogram-4-6", None).expect_err("a shape");
+        assert_eq!(fault.kind(), FaultKind::Client);
         let mut formatted = input("ideogram-3", json!({}));
         formatted.output_format = Some("webp".into());
         let encoded = input("ideogram-3", json!({ "response_format": "b64_json" }));
