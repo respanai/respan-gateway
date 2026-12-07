@@ -24,6 +24,7 @@ pub mod perplexity;
 pub mod phonic;
 pub mod primeintellect;
 pub mod qwen;
+pub mod runway;
 pub mod stepfun;
 pub mod together;
 pub mod vidu;
@@ -70,6 +71,7 @@ pub const ALL: &[&Vendor] = &[
     &bfl::VENDOR,
     &elevenlabs::VENDOR,
     &vidu::VENDOR,
+    &runway::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,
