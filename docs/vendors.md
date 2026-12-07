@@ -57,6 +57,7 @@ Each vendor is in one of two tiers:
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/morph-dark.svg"><img src="assets/vendors/morph.svg" width="20" height="20" alt=""></picture> | Morph | `morph` | `MORPH_API_KEY` | `openai-chat`, `openai-transcriptions`, `decisions` (at `/systemone`) |
 | <img src="assets/vendors/deeprelay.svg" width="20" height="20" alt=""> | DeepRelay | `deeprelay` | `DEEPRELAY_API_KEY` | `openai-chat`, `openai-embeddings`, `openai-images`, `openai-videos` (a creation's `seconds` a number) |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/bfl-dark.svg"><img src="assets/vendors/bfl.svg" width="20" height="20" alt=""></picture> | Black Forest Labs | `bfl` | `BFL_API_KEY` | `bfl-images`, `bfl-videos` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/vidu-dark.svg"><img src="assets/vendors/vidu.svg" width="20" height="20" alt=""></picture> | Vidu | `vidu` | `VIDU_API_KEY` | `vidu-videos` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/phonic-dark.svg"><img src="assets/vendors/phonic.svg" width="20" height="20" alt=""></picture> | Phonic | `phonic` | `PHONIC_API_KEY` | `phonic-sts` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/groq-dark.svg"><img src="assets/vendors/groq.svg" width="20" height="20" alt=""></picture> | Groq | `groq` | `GROQ_API_KEY` | `openai-chat`, `openai-transcriptions`, `openai-speech` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/cerebras-dark.svg"><img src="assets/vendors/cerebras.svg" width="20" height="20" alt=""></picture> | Cerebras | `cerebras` | `CEREBRAS_API_KEY` | `openai-chat` |
@@ -125,6 +126,7 @@ covers, such as a video's size, is set by that field only.
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
 | `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
 | `bfl-videos` | `bfl` | `safety_tolerance` |
+| `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
 | `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
 
 `provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,
@@ -223,6 +225,10 @@ and `bfl-videos` (FLUX 3 video), take its API with the
 version, `https://api.bfl.ai/v1`, the key in `x-key`. Each model is an
 endpoint below it, and a task is polled at the host of the region that runs
 it, which its answer names, without the key.
+
+Vidu's format, `vidu-videos` (its video generation from a prompt or from an
+image), takes its API with the version, `https://api.vidu.com/ent/v2`, the
+key after `Token` in `Authorization`.
 
 Z.ai's formats, its OpenAI-compatible ones and `zai-videos` (CogVideoX
 video generation), take its international site's API with the version,

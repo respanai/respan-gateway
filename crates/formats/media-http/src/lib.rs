@@ -19,6 +19,7 @@
 //! - [`empiriolabs`]: EmpirioLabs AI's video generation, and its images'
 //!   jobs.
 //! - [`zai`]: Z.ai's video generation.
+//! - [`vidu`]: Vidu's video generation.
 //! - [`meta`]: Meta's speech recognition.
 //!
 //! A vendor's departures from one of them are its dialect of it, laid over
@@ -41,6 +42,7 @@ pub mod openai;
 pub mod openrouter;
 mod options;
 pub mod together;
+pub mod vidu;
 pub mod zai;
 
 pub use edge::named_aspect;
@@ -59,6 +61,7 @@ pub const JOB_IDS: &[(&str, &str)] = &[
     (zai::ZaiVideos::NAME, zai::PREFIX),
     (bfl::BflVideos::NAME, bfl::videos::PREFIX),
     (minimax::MiniMaxVideos::NAME, minimax::videos::PREFIX),
+    (vidu::ViduVideos::NAME, vidu::PREFIX),
 ];
 
 /// What the video format named `format` starts its jobs' ids with, which
@@ -112,4 +115,5 @@ impl Natives for dashscope::DashScopeVideos {}
 impl Natives for minimax::MiniMaxSpeech {}
 impl Natives for together::TogetherVideos {}
 impl Natives for zai::ZaiVideos {}
+impl Natives for vidu::ViduVideos {}
 impl Natives for meta::MetaTranscriptions {}

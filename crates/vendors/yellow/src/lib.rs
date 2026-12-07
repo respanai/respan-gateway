@@ -25,6 +25,7 @@ pub mod primeintellect;
 pub mod qwen;
 pub mod stepfun;
 pub mod together;
+pub mod vidu;
 pub mod vllm;
 pub mod xai;
 pub mod zai;
@@ -66,6 +67,7 @@ pub const ALL: &[&Vendor] = &[
     &zai::VENDOR,
     &deeprelay::VENDOR,
     &bfl::VENDOR,
+    &vidu::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,
