@@ -3,7 +3,9 @@
 //! [`IdeogramImages`].
 
 use crate::Natives;
-use crate::edge::{Step, bind_waited, dimensions, gets, posts, sends, unsupported};
+use crate::edge::{
+    Aspect, Step, bind_waited, dimensions, gets, named_aspect, posts, sends, unsupported,
+};
 use crate::multipart::{self, Writer};
 use crate::openai::{OpenAiImages, file_name};
 use crate::options::{Setting, pass};
@@ -25,6 +27,27 @@ use std::borrow::Cow;
 const NAME: &str = "ideogram-images";
 
 type Key = crate::Own<IdeogramImages>;
+
+/// The shapes Ideogram draws, as it spells each.
+const SHAPES: [Aspect; 17] = [
+    ("1x3", 1, 3),
+    ("3x1", 3, 1),
+    ("1x2", 1, 2),
+    ("2x1", 2, 1),
+    ("9x16", 9, 16),
+    ("16x9", 16, 9),
+    ("10x16", 10, 16),
+    ("16x10", 16, 10),
+    ("2x3", 2, 3),
+    ("3x2", 3, 2),
+    ("3x4", 3, 4),
+    ("4x3", 4, 3),
+    ("4x5", 4, 5),
+    ("5x4", 5, 4),
+    ("1x1", 1, 1),
+    ("1x4", 1, 4),
+    ("4x1", 4, 1),
+];
 
 /// What `provider.options.<vendor>` lets through, and where it goes.
 const OPTIONS: [Setting; 9] = [
@@ -56,7 +79,9 @@ const OPTIONS: [Setting; 9] = [
 /// reads its black as what to redraw. A `size` goes as it is for Ideogram
 /// 4.5 and 4.6; it is the `resolution` of the others, or, for Ideogram 2,
 /// the transparent models and the vector ones, which take no sides, the
-/// `aspect_ratio` it has; `auto` sends none there. An `aspect_ratio` goes
+/// `aspect_ratio` nearest it of those the model draws, and is refused,
+/// 400, where none is near; `auto` sends none there. An `aspect_ratio`,
+/// which Ideogram takes with no `resolution`, is sent without the `size`,
 /// as Ideogram spells one, `16x9`, and a `resolution` as it is. An OpenAI
 /// client's `quality` and `background`, but `auto`, go as they are, and the
 /// native fields of this format fill what those do not say.
@@ -240,14 +265,16 @@ fn body(input: &Input, model: &str, vendor: Option<&str>) -> Result<Map<String, 
     match input.size.as_deref() {
         Some(size) if is_listed(model) && !is_vector(model) => set(&mut v, "size", Some(size)),
         Some(size) if size != "auto" => {
-            let (w, h) = dimensions(size).ok_or_else(|| invalid("size", "must be WIDTHxHEIGHT"))?;
-            if !is_shaped(model) {
-                v.entry("resolution").or_insert_with(|| size.into());
-            } else if input.aspect_ratio.is_none() {
-                let shared = common(w, h);
-                let ratio = format!("{}x{}", w / shared, h / shared);
-                v.insert("aspect_ratio".into(), ratio.into());
-            }
+            dimensions(size).ok_or_else(|| invalid("size", "must be WIDTHxHEIGHT"))?;
+            let shape = match (input.aspect_ratio.is_some(), is_shaped(model)) {
+                (true, _) => None,
+                (false, true) => named_aspect(size, shapes(model), "Ideogram")?,
+                (false, false) => {
+                    v.entry("resolution").or_insert_with(|| size.into());
+                    None
+                }
+            };
+            set(&mut v, "aspect_ratio", shape.map(|((name, ..), _)| name));
         }
         _ => {}
     }
@@ -290,11 +317,11 @@ fn bytes_of<'a>(name: &str, media: &'a Media) -> Result<Cow<'a, [u8]>, Fault> {
     }
 }
 
-/// The greatest divisor two sides, neither zero, share.
-fn common(a: u32, b: u32) -> u32 {
-    match b {
-        0 => a,
-        b => common(b, a % b),
+/// The shapes `model` draws: Ideogram 4 and Vector, the last two as well.
+fn shapes(model: &str) -> &'static [Aspect] {
+    match model.starts_with("ideogram-4") || is_vector(model) {
+        true => &SHAPES,
+        false => SHAPES.split_at(15).0,
     }
 }
 
@@ -420,14 +447,24 @@ mod tests {
         let mut i = input("ideogram-3", json!({}));
         i.size = Some("1536x640".into());
         i.aspect_ratio = Some("16:9".into());
-        let sized = sent(&i);
-        assert_eq!(sized["resolution"], "1536x640");
-        assert_eq!(sized["aspect_ratio"], "16x9");
-        i.aspect_ratio = None;
-        i.model = Some("ideogram-2a".into());
         let shaped = sent(&i);
-        assert_eq!(shaped["aspect_ratio"], "12x5");
+        assert_eq!(shaped["aspect_ratio"], "16x9");
         assert!(shaped.get("resolution").is_none());
+        i.aspect_ratio = None;
+        assert_eq!(sent(&i)["resolution"], "1536x640");
+        i.model = Some("ideogram-2a".into());
+        let fault = body(&i, "ideogram-2a", None).expect_err("no such shape");
+        assert_eq!(fault.kind(), FaultKind::Client);
+        i.size = Some("1280x720".into());
+        let shaped = sent(&i);
+        assert_eq!(shaped["aspect_ratio"], "16x9");
+        assert!(shaped.get("resolution").is_none());
+        i.size = Some("2048x512".into());
+        assert!(body(&i, "ideogram-2a", None).is_err());
+        assert_eq!(
+            body(&i, "ideogram-4-transparent", None).expect("a body")["aspect_ratio"],
+            "4x1"
+        );
         i.size = Some("auto".into());
         assert!(sent(&i).get("aspect_ratio").is_none());
         i.size = Some("wide".into());

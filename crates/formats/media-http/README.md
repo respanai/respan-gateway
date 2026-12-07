@@ -528,10 +528,12 @@ so its client waits as for any other image.
   `image` of `/image/remix/{model}`, or of `/image/inpaint/{model}` with a
   mask. A mask goes as it is: Ideogram reads its black as what to redraw.
 - A `size` goes as it is for Ideogram 4.5 and 4.6; it is the `resolution` of
-  the others, or the `aspect_ratio` it has for Ideogram 2, the transparent
-  models and the vector ones, which take no sides; `auto` sends none there.
-  An `aspect_ratio` goes as Ideogram spells one, `16x9`, and a `resolution`
-  as it is. An OpenAI client's `quality` and `background`, but `auto`, go
+  the others, or, for Ideogram 2, the transparent models and the vector
+  ones, which take no sides, the `aspect_ratio` nearest it of those the
+  model draws, and is refused, 400, where none is near; `auto` sends none
+  there. An `aspect_ratio`, which Ideogram takes with no `resolution`, is
+  sent without the `size`, as Ideogram spells one, `16x9`, and a
+  `resolution` as it is. An OpenAI client's `quality` and `background`, but `auto`, go
   as they are.
 - An image by URL, which Ideogram does not read, a second image for a model
   that takes one, a mask with no image, an `aspect_ratio` or a `resolution`
