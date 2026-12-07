@@ -107,7 +107,7 @@ reads of a request. The keys:
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
 | `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
 | `bfl-videos` | `bfl` | `safety_tolerance` |
-| `ideogram-images` | `ideogram` | `magic_prompt`, `rendering_speed`, `quality`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
+| `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
@@ -534,7 +534,10 @@ so its client waits as for any other image.
   there. An `aspect_ratio`, which Ideogram takes with no `resolution`, is
   sent without the `size`, as Ideogram spells one, `16x9`, and a
   `resolution` as it is. An OpenAI client's `quality` and `background`, but `auto`, go
-  as they are.
+  as they are; for a model but Ideogram 4.5, 4.6 and the vector ones, which
+  takes a `rendering_speed` and no `quality`, a `quality` of `low`, `medium`
+  or `high` is its `turbo`, `default` or `quality`, and another is refused,
+  400.
 - An image by URL, which Ideogram does not read, a second image for a model
   that takes one, a mask with no image, an `aspect_ratio` or a `resolution`
   for Ideogram 4.5 and 4.6, which read neither, an `output_format`, and a

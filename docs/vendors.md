@@ -126,7 +126,7 @@ covers, such as a video's size, is set by that field only.
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
 | `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
 | `bfl-videos` | `bfl` | `safety_tolerance` |
-| `ideogram-images` | `ideogram` | `magic_prompt`, `rendering_speed`, `quality`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
+| `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
 | `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
 
 `provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,

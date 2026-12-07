@@ -50,10 +50,8 @@ const SHAPES: [Aspect; 17] = [
 ];
 
 /// What `provider.options.<vendor>` lets through, and where it goes.
-const OPTIONS: [Setting; 9] = [
+const OPTIONS: [Setting; 7] = [
     ("magic_prompt", &[]),
-    ("rendering_speed", &[]),
-    ("quality", &[]),
     ("background", &[]),
     ("style_type", &[]),
     ("style_preset", &[]),
@@ -83,8 +81,11 @@ const OPTIONS: [Setting; 9] = [
 /// 400, where none is near; `auto` sends none there. An `aspect_ratio`,
 /// which Ideogram takes with no `resolution`, is sent without the `size`,
 /// as Ideogram spells one, `16x9`, and a `resolution` as it is. An OpenAI
-/// client's `quality` and `background`, but `auto`, go as they are, and the
-/// native fields of this format fill what those do not say.
+/// client's `quality` and `background`, but `auto`, go as they are; for a
+/// model but Ideogram 4.5, 4.6 and the vector ones, which takes a
+/// `rendering_speed` and no `quality`, a `quality` of `low`, `medium` or
+/// `high` is its `turbo`, `default` or `quality`, and another is refused,
+/// 400. The native fields of this format fill what those do not say.
 /// An image by URL, which Ideogram does not read, a second image for a
 /// model that takes one, a mask with no image, an `aspect_ratio` or a
 /// `resolution` for Ideogram 4.5 and 4.6, which read neither, an
@@ -100,9 +101,9 @@ const OPTIONS: [Setting; 9] = [
 /// Ideogram reports it, is a native `{"usage": {..}}` after the images.
 ///
 /// A client of OpenAI's endpoint may send the `provider.options` settings of
-/// this format's vendor (`magic_prompt`, `rendering_speed`, `quality`,
-/// `background`, `style_type`, `style_preset`, `style_codes`,
-/// `image_weight`, `enable_copyright_detection`), which join the body;
+/// this format's vendor (`magic_prompt`, `background`, `style_type`,
+/// `style_preset`, `style_codes`, `image_weight`,
+/// `enable_copyright_detection`), which join the body;
 /// another key, or one a field the request already maps holds, is refused,
 /// 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -278,10 +279,22 @@ fn body(input: &Input, model: &str, vendor: Option<&str>) -> Result<Map<String, 
         }
         _ => {}
     }
-    for key in ["quality", "background"] {
-        let said = native.get(key).filter(|said| *said != "auto");
-        set(&mut v, key, said.cloned());
+    let quality = native.get("quality").filter(|said| *said != "auto");
+    match quality.map(|said| (said, is_listed(model))) {
+        Some((said, true)) => set(&mut v, "quality", Some(said.clone())),
+        Some((said, false)) => {
+            let speed = match said.as_str() {
+                Some("low") => "turbo",
+                Some("medium") => "default",
+                Some("high") => "quality",
+                _ => return Err(invalid("quality", "must be low, medium or high")),
+            };
+            v.insert("rendering_speed".into(), speed.into());
+        }
+        None => {}
     }
+    let background = native.get("background").filter(|said| *said != "auto");
+    set(&mut v, "background", background.cloned());
     if !is_vector(model) {
         v.insert("async".into(), true.into());
     }
@@ -440,6 +453,20 @@ mod tests {
         let (head, _) = called(&i);
         assert_eq!(head.uri.path(), "/image/generate/ideogram-4-6");
         assert_eq!(head.headers[CONTENT_TYPE], "application/json");
+    }
+
+    #[test]
+    fn a_quality_is_the_rendering_speed_of_a_model_that_takes_one() {
+        let fast = sent(&input("ideogram-3", json!({ "quality": "low" })));
+        assert_eq!(fast["rendering_speed"], "turbo");
+        assert!(fast.get("quality").is_none());
+        let unsaid = sent(&input("ideogram-3", json!({ "quality": "auto" })));
+        assert!(unsaid.get("rendering_speed").is_none());
+        let odd = input("ideogram-3", json!({ "quality": "very_low" }));
+        let fault = body(&odd, "ideogram-3", None).expect_err("no such speed");
+        assert_eq!(fault.kind(), FaultKind::Client);
+        let own = sent(&input("ideogram-4-6", json!({ "quality": "very_low" })));
+        assert_eq!(own["quality"], "very_low");
     }
 
     #[test]
