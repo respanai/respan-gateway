@@ -16,6 +16,7 @@ pub mod elevenlabs;
 pub mod empiriolabs;
 pub mod fireworks;
 pub mod groq;
+pub mod ideogram;
 pub mod minimax;
 pub mod mistral;
 pub mod morph;
@@ -73,6 +74,7 @@ pub const ALL: &[&Vendor] = &[
     &elevenlabs::VENDOR,
     &vidu::VENDOR,
     &runway::VENDOR,
+    &ideogram::VENDOR,
     &subquadratic::VENDOR,
 ];
 

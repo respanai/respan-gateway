@@ -18,6 +18,7 @@ use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
 use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
+use respan_gateway_media_http::ideogram::IdeogramImages;
 use respan_gateway_media_http::meta::MetaTranscriptions;
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
@@ -78,6 +79,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &ViduVideos,
     &RunwayImages,
     &RunwayVideos,
+    &IdeogramImages,
     &DashScopeSpeech,
     &DashScopeTranscriptions,
     &DashScopeVideos,
