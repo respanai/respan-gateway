@@ -13,6 +13,7 @@ use respan_gateway_media_http::bfl::{BflImages, BflVideos};
 use respan_gateway_media_http::dashscope::{
     DashScopeImages, DashScopeSpeech, DashScopeTranscriptions, DashScopeVideos,
 };
+use respan_gateway_media_http::elevenlabs::{ElevenLabsSpeech, ElevenLabsTranscriptions};
 use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
 use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
@@ -25,6 +26,7 @@ use respan_gateway_media_http::openai::{
 };
 use respan_gateway_media_http::openrouter::OpenRouterVideos;
 use respan_gateway_media_http::together::TogetherVideos;
+use respan_gateway_media_http::vidu::ViduVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
 use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_realtime_ws::{
@@ -62,6 +64,8 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &MetaTranscriptions,
     &MiniMaxVideos,
     &MiniMaxSpeech,
+    &ElevenLabsSpeech,
+    &ElevenLabsTranscriptions,
     &GeminiImages,
     &BedrockEmbeddings,
     &BedrockImages,
@@ -71,6 +75,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &DashScopeImages,
     &BflImages,
     &BflVideos,
+    &ViduVideos,
     &IdeogramImages,
     &DashScopeSpeech,
     &DashScopeTranscriptions,

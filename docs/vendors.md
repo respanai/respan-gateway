@@ -57,6 +57,8 @@ Each vendor is in one of two tiers:
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/morph-dark.svg"><img src="assets/vendors/morph.svg" width="20" height="20" alt=""></picture> | Morph | `morph` | `MORPH_API_KEY` | `openai-chat`, `openai-transcriptions`, `decisions` (at `/systemone`) |
 | <img src="assets/vendors/deeprelay.svg" width="20" height="20" alt=""> | DeepRelay | `deeprelay` | `DEEPRELAY_API_KEY` | `openai-chat`, `openai-embeddings`, `openai-images`, `openai-videos` (a creation's `seconds` a number) |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/bfl-dark.svg"><img src="assets/vendors/bfl.svg" width="20" height="20" alt=""></picture> | Black Forest Labs | `bfl` | `BFL_API_KEY` | `bfl-images`, `bfl-videos` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/elevenlabs-dark.svg"><img src="assets/vendors/elevenlabs.svg" width="20" height="20" alt=""></picture> | ElevenLabs | `elevenlabs` | `ELEVENLABS_API_KEY` | `elevenlabs-speech`, `elevenlabs-transcriptions` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/vidu-dark.svg"><img src="assets/vendors/vidu.svg" width="20" height="20" alt=""></picture> | Vidu | `vidu` | `VIDU_API_KEY` | `vidu-videos` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/ideogram-dark.svg"><img src="assets/vendors/ideogram.svg" width="20" height="20" alt=""></picture> | Ideogram | `ideogram` | `IDEOGRAM_API_KEY` | `ideogram-images` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/phonic-dark.svg"><img src="assets/vendors/phonic.svg" width="20" height="20" alt=""></picture> | Phonic | `phonic` | `PHONIC_API_KEY` | `phonic-sts` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/groq-dark.svg"><img src="assets/vendors/groq.svg" width="20" height="20" alt=""></picture> | Groq | `groq` | `GROQ_API_KEY` | `openai-chat`, `openai-transcriptions`, `openai-speech` |
@@ -126,6 +128,9 @@ covers, such as a video's size, is set by that field only.
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
 | `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
 | `bfl-videos` | `bfl` | `safety_tolerance` |
+| `elevenlabs-speech` | `elevenlabs` | `stability`, `similarity_boost`, `style`, `use_speaker_boost` (in `voice_settings`), `language_code`, `seed`, `previous_text`, `next_text`, `apply_text_normalization` |
+| `elevenlabs-transcriptions` | `elevenlabs` | `diarize`, `num_speakers`, `tag_audio_events`, `timestamps_granularity` |
+| `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
 | `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
 | `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
 
@@ -225,6 +230,15 @@ and `bfl-videos` (FLUX 3 video), take its API with the
 version, `https://api.bfl.ai/v1`, the key in `x-key`. Each model is an
 endpoint below it, and a task is polled at the host of the region that runs
 it, which its answer names, without the key.
+
+ElevenLabs' formats, `elevenlabs-speech` (speech synthesis) and
+`elevenlabs-transcriptions` (Scribe speech recognition), take its API with
+the version, `https://api.elevenlabs.io/v1`, or a residency host's, the key
+in `xi-api-key`. A speech request's `voice` is an ElevenLabs voice id.
+
+Vidu's format, `vidu-videos` (its video generation from a prompt or from an
+image), takes its API with the version, `https://api.vidu.com/ent/v2`, the
+key after `Token` in `Authorization`.
 
 Ideogram's format, `ideogram-images` (image generation and editing), takes
 its API with the version, `https://api.ideogram.ai/v2`, the key in

@@ -87,6 +87,7 @@ vendor's own settings by the id the vendors' config names it with
 (`minimax-speech`, `minimax-videos`, `dashscope-transcriptions`,
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
 `together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`,
+`elevenlabs-speech`, `elevenlabs-transcriptions`, `vidu-videos`,
 `ideogram-images`) reads the settings of its call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
@@ -107,6 +108,9 @@ reads of a request. The keys:
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
 | `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
 | `bfl-videos` | `bfl` | `safety_tolerance` |
+| `elevenlabs-speech` | `elevenlabs` | `stability`, `similarity_boost`, `style`, `use_speaker_boost` (into `voice_settings`), `language_code`, `seed`, `previous_text`, `next_text`, `apply_text_normalization` |
+| `elevenlabs-transcriptions` | `elevenlabs` | `diarize`, `num_speakers`, `tag_audio_events`, `timestamps_granularity` |
+| `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
 | `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
@@ -572,6 +576,31 @@ Labs' id, which `video::VideoJobs` routes a follow-up by and a poll needs.
 - It serves the video only at that URL, so content is refused, 400
   `unsupported`, before any call, as is another format's operation.
 
+`vidu::ViduVideos`, named `vidu-videos`: Vidu's video generation, as a
+provider only, the key after `Token` in `Authorization`, its base URL the API
+with its version (`https://api.vidu.com/ent/v2`). Its job ids are Vidu's
+after `vidu_`, which `video::VideoJobs` routes a follow-up by.
+
+- `POST /text2video` makes a task from a prompt alone and `POST /img2video`
+  one from a reference image, a URL or a data URL of its bytes, the one of
+  `images`: the kind's `seconds` as `duration`, its `resolution` and `seed`
+  as they are, `generate_audio` as `audio`. A video from a prompt takes the
+  `aspect_ratio`, or the nearest of the `size`; one from an image has the
+  image's shape, so an `aspect_ratio` beside it is refused, 400, and so is a
+  `negative_prompt`, before any call.
+- `GET /tasks/{id}/creations` polls it: `created` and `queueing` are
+  `queued`, `processing` `in_progress`, `success` `completed` with the `url`
+  of each of its `creations` as its videos, which Vidu serves for a day;
+  `failed` is the kind's, its `err_code` the error's code, `content_filter`
+  where Vidu's moderation ended it, its `err_msg` the message.
+- The `credits` a task cost are the job's native `credits`. A job has the
+  model and the seconds its answer names.
+- It serves a video only at that URL, so content is refused, 400
+  `unsupported`, before any call, as is another format's operation.
+- Left out: its videos between a first and a last frame
+  (`/start-end2video`) and from reference subjects (`/reference2video`),
+  which take more images than the kind's one reference.
+
 `dashscope::DashScopeImages`, named `dashscope-images`: Alibaba Cloud Model
 Studio's image models, as a provider only, at the same base URL. Qwen-Image
 (`qwen-image-2.0`) and Wan from 2.6 (`wan2.6-t2i`) answer at once. Wan
@@ -652,3 +681,36 @@ on its international API, as a provider only. A provider's base URL is
   0: it is a 400 for a parameter or voice refused (2013, 1042, 2054), 401 for
   a key (1004, 2049), 402 for a balance (1008), 429 for a limit (1002, 1039),
   else a 502.
+
+`elevenlabs::{ElevenLabsSpeech, ElevenLabsTranscriptions}`, named
+`elevenlabs-speech` and `elevenlabs-transcriptions`: ElevenLabs' speech
+synthesis and recognition on its own API, as a provider only. A provider's
+base URL is `https://api.elevenlabs.io/v1`, or a residency host's, its key
+in `xi-api-key`.
+
+- Speech is a `POST` of JSON to `/text-to-speech/{voice_id}/stream`, the
+  voice, an ElevenLabs voice id, in the path, and the audio's format in the
+  query, `output_format`. The text and the model (`model_id`) are its body,
+  with the speed (`voice_settings.speed`); native `voice_settings` fields
+  (`stability`) join it, and other native fields (`seed`) sit at the top.
+- A speech format is `mp3` (unless asked; `mp3_44100_128`, or
+  `mp3_22050_32` or `mp3_24000_48` by the `sample_rate`), `pcm` and `wav`
+  (at 24 kHz unless a `sample_rate` is asked), `opus` (`opus_48000_128`),
+  or one in ElevenLabs' own spelling (`mp3_44100_192`, `ulaw_8000`), sent
+  as it is. A `wav` is asked whole, at `/text-to-speech/{voice_id}`, as
+  ElevenLabs streams none. A request without a voice, with `instructions`,
+  of another format or at a rate ElevenLabs has none at is refused, 400,
+  before the call. The answer is the audio's bytes, relayed as they come.
+- Recognition is a `POST` of a form to `/speech-to-text`: the model
+  (`model_id`), the audio, its bytes as the `file` or its URL as the
+  `source_url`, for ElevenLabs to fetch, the language (`language_code`),
+  the temperature and native fields (`diarize`). A translation and a prompt
+  are refused, 400, before the call.
+- A transcript is the answer's `text`, its language the `language_code`,
+  its length the `audio_duration_secs`, which is also the seconds billed.
+  Each of its `words` that is a word is a word of the transcript, with its
+  `speaker_id` and `logprob` native; where words name speakers, each run of
+  one speaker's is a segment. An answer of many transcripts
+  (`use_multi_channel`) is not read.
+- A refusal's `detail` is the error: its `message`, and its `status` as the
+  code.

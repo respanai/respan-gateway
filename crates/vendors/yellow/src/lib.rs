@@ -12,6 +12,7 @@ pub mod concentrate;
 pub mod deepinfra;
 pub mod deeprelay;
 pub mod deepseek;
+pub mod elevenlabs;
 pub mod empiriolabs;
 pub mod fireworks;
 pub mod groq;
@@ -26,6 +27,7 @@ pub mod primeintellect;
 pub mod qwen;
 pub mod stepfun;
 pub mod together;
+pub mod vidu;
 pub mod vllm;
 pub mod xai;
 pub mod zai;
@@ -67,6 +69,8 @@ pub const ALL: &[&Vendor] = &[
     &zai::VENDOR,
     &deeprelay::VENDOR,
     &bfl::VENDOR,
+    &elevenlabs::VENDOR,
+    &vidu::VENDOR,
     &ideogram::VENDOR,
 ];
 
