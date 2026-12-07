@@ -88,7 +88,8 @@ vendor's own settings by the id the vendors' config names it with
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
 `together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`,
 `elevenlabs-speech`, `elevenlabs-transcriptions`, `vidu-videos`,
-`runway-images`, `runway-videos`) reads the settings of its call's vendor
+`runway-images`, `runway-videos`, `ideogram-images`) reads the settings of its
+call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
 these three clients. A key it does not list, or one a field of the request
@@ -113,6 +114,7 @@ reads of a request. The keys:
 | `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
 | `runway-images` | `runway` | `contentModeration` |
 | `runway-videos` | `runway` | `contentModeration`, `videoUri` |
+| `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
@@ -517,6 +519,43 @@ run to its end within the call, so its client waits as for any other image.
 - What the task said of its charge when made, its `cost` in credits and the
   megapixels it read and drew (`input_mp`, `output_mp`), where the model
   reports them, is a native `{"usage": {..}}` after the image.
+
+`ideogram::IdeogramImages`, named `ideogram-images`: Ideogram's models on
+its own API, as a provider only, the key in `Api-Key`. Each model is an
+endpoint, `POST /image/generate/{model}` (`/image/generate/ideogram-4-6`),
+asked to answer at once (`async`) with a `generation_id`; the generation is
+run to its end within the call, read at `GET /generations/{generation_id}`,
+so its client waits as for any other image.
+
+- The prompt is the `prompt`, the count the `num_images`, and a `seed` and
+  `negative_prompt` go as they are. The images to edit go as files, in a
+  form: Ideogram 4.5 and 4.6 take them at the same endpoint, as `images`,
+  with a mask as `mask`; an Ideogram Vector model, at
+  `/svg/generate/{model}`, as `images`; any other model takes one, the
+  `image` of `/image/remix/{model}`, or of `/image/inpaint/{model}` with a
+  mask. A mask goes as it is: Ideogram reads its black as what to redraw.
+- A `size` goes as it is for Ideogram 4.5 and 4.6; it is the `resolution` of
+  the others, or, for Ideogram 2, the transparent models and the vector
+  ones, which take no sides, the `aspect_ratio` nearest it of those the
+  model draws, and is refused, 400, where none is near; `auto` sends none
+  there. An `aspect_ratio`, which Ideogram takes with no `resolution`, is
+  sent without the `size`, as Ideogram spells one, `16x9`, and a
+  `resolution` as it is. An OpenAI client's `quality` and `background`, but `auto`, go
+  as they are; for a model but Ideogram 4.5, 4.6 and the vector ones, which
+  takes a `rendering_speed` and no `quality`, a `quality` of `low`, `medium`
+  or `high` is its `turbo`, `default` or `quality`, and another is refused,
+  400.
+- An image by URL, which Ideogram does not read, a second image for a model
+  that takes one, a mask with no image, an `aspect_ratio` or a `resolution`
+  for Ideogram 4.5 and 4.6, which read neither, an `output_format`, and a
+  `response_format` but `url` are refused, 400, before the call.
+- A generation is `pending` until `completed`: its images are the `url` of
+  each of its `data`. An image that did not pass its safety check has none
+  and is left out; where none did, and for a generation that `failed` as
+  `content_policy_violation`, the answer is a 400 coded `content_filter`,
+  and any other failure a 502.
+- What the generation was charged, its `usage_cost_usd_micros`, where
+  Ideogram reports it, is a native `{"usage": {..}}` after the images.
 
 `bfl::BflVideos`, named `bfl-videos`: Black Forest Labs' FLUX 3 video
 (`flux-3-video`), as a provider only, the key in `x-key`, its base URL that

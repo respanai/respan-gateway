@@ -27,6 +27,7 @@ use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
 use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
+use respan_gateway_media_http::ideogram::IdeogramImages;
 use respan_gateway_media_http::meta::MetaTranscriptions;
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
@@ -285,6 +286,7 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::provider_only(kind::VIDEO, &BflVideos),
         KnownFormat::provider_only(kind::IMAGE, &RunwayImages),
         KnownFormat::provider_only(kind::VIDEO, &RunwayVideos),
+        KnownFormat::provider_only(kind::IMAGE, &IdeogramImages),
         KnownFormat::provider_only(kind::SPEECH, &DashScopeSpeech),
         KnownFormat::provider_only(kind::SPEECH, &GeminiSpeech),
         KnownFormat::provider_only(kind::TRANSCRIPTION, &DashScopeTranscriptions),

@@ -14,6 +14,8 @@
 //!   its end, and its video generation as jobs.
 //! - [`runway`]: Runway's image generation, each a task run to its end, and
 //!   its video generation as jobs.
+//! - [`ideogram`]: Ideogram's image generation, each a generation run to
+//!   its end.
 //! - [`dashscope`]: Alibaba Cloud Model Studio's speech synthesis,
 //!   recognition, image generation and video generation, on DashScope's own
 //!   API.
@@ -40,6 +42,7 @@ mod edge;
 pub mod elevenlabs;
 pub mod empiriolabs;
 pub mod gemini;
+pub mod ideogram;
 pub mod meta;
 pub mod minimax;
 mod multipart;
@@ -117,6 +120,7 @@ impl Natives for bfl::BflImages {}
 impl Natives for bfl::BflVideos {}
 impl Natives for runway::RunwayImages {}
 impl Natives for runway::RunwayVideos {}
+impl Natives for ideogram::IdeogramImages {}
 impl Natives for dashscope::DashScopeImages {}
 impl Natives for dashscope::DashScopeSpeech {}
 impl Natives for dashscope::DashScopeTranscriptions {}
