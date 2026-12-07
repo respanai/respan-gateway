@@ -87,7 +87,8 @@ vendor's own settings by the id the vendors' config names it with
 (`minimax-speech`, `minimax-videos`, `dashscope-transcriptions`,
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
 `together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`,
-`elevenlabs-speech`, `elevenlabs-transcriptions`, `runway-images`, `runway-videos`) reads the settings of its call's vendor
+`elevenlabs-speech`, `elevenlabs-transcriptions`, `vidu-videos`,
+`runway-images`, `runway-videos`) reads the settings of its call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
 these three clients. A key it does not list, or one a field of the request
@@ -109,6 +110,7 @@ reads of a request. The keys:
 | `bfl-videos` | `bfl` | `safety_tolerance` |
 | `elevenlabs-speech` | `elevenlabs` | `stability`, `similarity_boost`, `style`, `use_speaker_boost` (into `voice_settings`), `language_code`, `seed`, `previous_text`, `next_text`, `apply_text_normalization` |
 | `elevenlabs-transcriptions` | `elevenlabs` | `diarize`, `num_speakers`, `tag_audio_events`, `timestamps_granularity` |
+| `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
 | `runway-images` | `runway` | `contentModeration` |
 | `runway-videos` | `runway` | `contentModeration`, `videoUri` |
 
@@ -537,6 +539,31 @@ Labs' id, which `video::VideoJobs` routes a follow-up by and a poll needs.
   none, as its answer does not say its length.
 - It serves the video only at that URL, so content is refused, 400
   `unsupported`, before any call, as is another format's operation.
+
+`vidu::ViduVideos`, named `vidu-videos`: Vidu's video generation, as a
+provider only, the key after `Token` in `Authorization`, its base URL the API
+with its version (`https://api.vidu.com/ent/v2`). Its job ids are Vidu's
+after `vidu_`, which `video::VideoJobs` routes a follow-up by.
+
+- `POST /text2video` makes a task from a prompt alone and `POST /img2video`
+  one from a reference image, a URL or a data URL of its bytes, the one of
+  `images`: the kind's `seconds` as `duration`, its `resolution` and `seed`
+  as they are, `generate_audio` as `audio`. A video from a prompt takes the
+  `aspect_ratio`, or the nearest of the `size`; one from an image has the
+  image's shape, so an `aspect_ratio` beside it is refused, 400, and so is a
+  `negative_prompt`, before any call.
+- `GET /tasks/{id}/creations` polls it: `created` and `queueing` are
+  `queued`, `processing` `in_progress`, `success` `completed` with the `url`
+  of each of its `creations` as its videos, which Vidu serves for a day;
+  `failed` is the kind's, its `err_code` the error's code, `content_filter`
+  where Vidu's moderation ended it, its `err_msg` the message.
+- The `credits` a task cost are the job's native `credits`. A job has the
+  model and the seconds its answer names.
+- It serves a video only at that URL, so content is refused, 400
+  `unsupported`, before any call, as is another format's operation.
+- Left out: its videos between a first and a last frame
+  (`/start-end2video`) and from reference subjects (`/reference2video`),
+  which take more images than the kind's one reference.
 
 `runway::RunwayImages`, named `runway-images`: Runway's image models
 (`gen4_image`) on its own API, as a provider only, a bearer key. Every call
