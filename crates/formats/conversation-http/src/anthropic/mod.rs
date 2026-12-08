@@ -11,7 +11,10 @@
 //!   `thinking` block opens a [`Block::Text`], [`Block::ToolCall`] or
 //!   [`Block::Reasoning`]; `text_delta`, `input_json_delta` and
 //!   `thinking_delta` are its deltas, and `content_block_stop` its end. A
-//!   whole body's blocks are the same events, one delta each.
+//!   whole body's blocks are the same events, one delta each. A
+//!   `thinking_delta` that says more than its text (`estimated_tokens`, the
+//!   progress of thinking that is not shown) is also an
+//!   [`Output::BlockNative`] of the event without the text.
 //! - `message_delta`'s `stop_reason` is the [`Output::Finish`]; `usage` of
 //!   `message_start` and `message_delta` are [`Output::Usage`] increments.
 //! - A block's fields the kind has no place for are its
