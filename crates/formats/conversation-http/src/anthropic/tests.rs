@@ -257,6 +257,19 @@ fn stream_usage_is_counted_once_and_thinking_is_reasoning() {
 }
 
 #[test]
+fn a_thinking_delta_of_progress_alone_is_written_as_it_was_read() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
+    let open = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
+    let progress = json!({ "type": "thinking_delta", "thinking": "", "estimated_tokens": 50 });
+    let event = json!({ "type": "content_block_delta", "index": 0, "delta": progress });
+    let said = format!("event: content_block_delta\ndata: {event}\n\n");
+    let out = decode(&[start, open, &said]);
+    assert!(!out.contains(&Output::reasoning(0, "")));
+    let stream = stream_of(&out).expect("writable");
+    assert!(stream_events(&stream).contains(&event));
+}
+
+#[test]
 fn an_event_it_cannot_read_is_content_filters_see() {
     let out = decode(&[
         "event: future\ndata: {\"type\":\"future\",\"text\":\"secret\"}\n\n",
