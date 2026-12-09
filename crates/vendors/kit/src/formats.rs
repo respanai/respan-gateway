@@ -19,7 +19,7 @@ use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::ideogram::IdeogramImages;
-use respan_gateway_media_http::meta::MetaTranscriptions;
+use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
@@ -86,6 +86,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &Decisions,
     &OpenAiDecisions::DEFAULT,
     &GeminiDecisions,
+    &MetaSegmentations,
     &Passthrough,
 ];
 

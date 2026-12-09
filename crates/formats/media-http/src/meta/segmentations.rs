@@ -28,7 +28,9 @@ const DELTA: &str = "response.output_text.delta";
 const COMPLETED: &str = "response.completed";
 
 /// Meta's Segment Anything models (`sam-3.1`), as its Responses API serves
-/// them: a `POST` of JSON to a path ending in `/responses`, its `input` one
+/// them: a client's `POST` of JSON to a path ending in `/meta/v1/responses`,
+/// as OpenAI Responses has `/v1/responses`, and a provider called at
+/// `/responses`. Its `input` is one
 /// user message of an `input_text`, the prompt, and an `input_image` or an
 /// `input_video`, at a URL, as a `data:` URL or by a file's id.
 ///
@@ -51,6 +53,8 @@ pub struct MetaSegmentations;
 impl MetaSegmentations {
     /// The format's name, `meta-segmentations`.
     pub const NAME: &'static str = NAME;
+    /// What the path its clients send to ends in.
+    pub const PATH: &'static str = "/meta/v1/responses";
 }
 
 impl Format<ClientIo, Input, Output> for MetaSegmentations {
@@ -60,7 +64,7 @@ impl Format<ClientIo, Input, Output> for MetaSegmentations {
 
     fn matches(&self, io: &ClientIo) -> bool {
         let request = io.request();
-        request.method() == Method::POST && path_ends_with(request.uri(), RESPONSES)
+        request.method() == Method::POST && path_ends_with(request.uri(), Self::PATH)
     }
 
     fn bind(&self, io: ClientIo) -> Result<Connection<Input, Output>, Fault> {
@@ -85,7 +89,7 @@ impl Format<ProviderIo, Output, Input> for MetaSegmentations {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        let stream = streams(&io, &[RESPONSES], |f| is_true(f.get("stream")));
+        let stream = streams(&io, &[Self::PATH], |f| is_true(f.get("stream")));
         let owned = io.owns("provider");
         Ok(bind_provider(
             io,
@@ -351,5 +355,100 @@ impl Encoder<Output> for StreamEncoder {
         end?;
         frames.push(Bytes::from_static(b"data: [DONE]\n\n"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn completed(usage: Value) -> Value {
+        let content = json!([{ "type": "output_text", "text": "<0f>0<|box;x1=1|>\n" }]);
+        json!({
+            "type": COMPLETED,
+            "sequence_number": 9,
+            "response": {
+                "object": "response",
+                "status": "completed",
+                "output": [{ "type": "message", "content": content }],
+                "usage": usage,
+            },
+        })
+    }
+
+    fn event(v: &Value) -> Vec<u8> {
+        sse_event(v).into_bytes()
+    }
+
+    #[test]
+    fn a_stream_is_its_deltas_then_its_segmentation_and_what_it_bills() {
+        let (mut done, mut out) = (false, Vec::new());
+        let created = json!({ "type": "response.created", "response": {} });
+        let delta = json!({ "type": DELTA, "delta": "<0f>0<|box;x1=1|>\n", "content_index": 0 });
+        let last = completed(json!({ "video_frames_processed": 171 }));
+        for v in [&created, &delta, &last] {
+            stream_event(&mut done, &event(v), &mut out).expect("an event");
+        }
+        assert!(done);
+        let [
+            Output::Native(_),
+            Output::Delta(first),
+            Output::Segmentation(whole),
+            Output::Frames(171),
+        ] = out.as_slice()
+        else {
+            panic!("events: {out:?}");
+        };
+        assert_eq!(first.text, "<0f>0<|box;x1=1|>\n");
+        assert_eq!(whole.text, first.text);
+        // A client is written each event as it came.
+        let mut frames = Vec::new();
+        for event in &out {
+            StreamEncoder.encode(event, &mut frames).expect("a frame");
+        }
+        StreamEncoder.end(Ok(()), &mut frames).expect("an end");
+        let written: Vec<Value> = (frames.iter())
+            .filter_map(|frame| respan_gateway_sse::event_json(frame))
+            .collect();
+        assert_eq!(written, [created, delta, last]);
+        assert_eq!(
+            frames.last().map(|f| &f[..]),
+            Some(&b"data: [DONE]\n\n"[..])
+        );
+    }
+
+    #[test]
+    fn a_whole_response_bills_its_images_and_is_written_as_it_came() {
+        let response = completed(json!({ "images_processed": 1 }))["response"].take();
+        let mut out = Vec::new();
+        let fields = Map::from_iter([("response".to_owned(), response.clone())]);
+        read_whole(fields, &mut out).expect("a response");
+        assert!(matches!(
+            out.as_slice(),
+            [Output::Segmentation(_), Output::Images(1)]
+        ));
+        let body = encode_whole(&out).expect("a body");
+        let written: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(written, response);
+    }
+
+    #[test]
+    fn a_response_that_failed_is_the_providers_fault() {
+        let response = json!({ "status": "failed", "error": { "message": "no frames" } });
+        let fields = Map::from_iter([("response".to_owned(), response)]);
+        let fault = read_whole(fields, &mut Vec::new()).expect_err("a fault");
+        assert_eq!(fault.message(), "no frames");
+    }
+
+    #[test]
+    fn a_call_names_a_video_as_one() {
+        let mut input = Input::new("car");
+        let url = MediaSource::Url("https://a.example/v.mp4".into());
+        input.media = Some(Media::new("video/*", url));
+        let sent = write_input(&input);
+        let part = &sent[0]["content"][1];
+        assert_eq!(part["type"], "input_video");
+        assert_eq!(part["video_url"], "https://a.example/v.mp4");
+        assert_eq!(sent[0]["content"][0]["text"], "car");
     }
 }
