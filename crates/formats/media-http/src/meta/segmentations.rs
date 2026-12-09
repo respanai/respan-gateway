@@ -250,7 +250,9 @@ fn failed(response: &Value) -> Fault {
 /// The events of a whole response, the `response` of `fields`: its
 /// segmentation, the fields its native, then what its usage bills.
 fn read_whole(fields: Map<String, Value>, out: &mut Vec<Output>) -> Result<(), Fault> {
-    let response = &fields["response"];
+    let Some(response) = fields.get("response") else {
+        return Err(Fault::upstream("the provider's answer holds no response"));
+    };
     if response["status"] == "failed" || response["status"] == "incomplete" {
         return Err(failed(response));
     }
