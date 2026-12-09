@@ -640,7 +640,7 @@ mod tests {
         for number in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let raw = json!({"data": [{"index": 0,
                 "embedding": b64(&number.to_le_bytes())}]});
-            let result = decode_whole(Bytes::from(raw.to_string()), &mut Vec::new());
+            let result = decode_whole(Bytes::from(raw.to_string()), None, &mut Vec::new());
             assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
         }
     }
@@ -649,7 +649,7 @@ mod tests {
     fn json_vectors_outside_f32_range_are_refused() {
         for number in [1e100, -1e100] {
             let raw = json!({"data": [{"index": 0, "embedding": [number]}]});
-            let result = decode_whole(Bytes::from(raw.to_string()), &mut Vec::new());
+            let result = decode_whole(Bytes::from(raw.to_string()), None, &mut Vec::new());
             assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
         }
     }
@@ -667,7 +667,7 @@ mod tests {
             let raw = json!({"data": [{"index": 0,
                 "embedding": vector_json(&vector, base64)}]});
             let mut events = Vec::new();
-            decode_whole(Bytes::from(raw.to_string()), &mut events).expect("finite vector");
+            decode_whole(Bytes::from(raw.to_string()), None, &mut events).expect("finite vector");
             let encoded = encode_whole(&events, base64).expect("JSON response");
             let response: Value = serde_json::from_slice(&encoded).expect("JSON");
             assert_eq!(
