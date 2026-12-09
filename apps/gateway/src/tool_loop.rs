@@ -15,7 +15,7 @@
 //! server's, or a stdio server's child) through the same providers.
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -362,25 +362,19 @@ impl Toolbox for Servers {
     async fn list(&self) -> Vec<Tool> {
         let each = self.shared.servers.iter().map(|s| self.listing(s));
         let all = respan_gateway_core::futures::future::join_all(each).await;
-        let mut names = self.names.lock();
-        let mut offered = Vec::new();
-        for listed in all.into_iter().flatten() {
-            if !self.shared.switches.offers(&listed.server, &listed.tool) {
-                continue;
-            }
-            if !self
-                .scope
-                .as_ref()
-                .is_none_or(|s| s.offers(&listed.offered.name))
-            {
-                continue;
-            }
-            if !names.contains_key(&listed.offered.name) {
-                let (server, tool) = (listed.server, listed.tool);
-                names.insert(listed.offered.name.clone(), (server, tool));
-                offered.push(listed.offered);
-            }
-        }
+        let filtered: Vec<Listed> = all
+            .into_iter()
+            .flatten()
+            .filter(|listed| {
+                self.shared.switches.offers(&listed.server, &listed.tool)
+                    && self
+                        .scope
+                        .as_ref()
+                        .is_none_or(|s| s.offers(&listed.offered.name))
+            })
+            .collect();
+        let (offered, resolved) = resolve_names(filtered);
+        *self.names.lock() = resolved;
         offered
     }
 
@@ -628,15 +622,87 @@ pub(crate) fn message(json: Value) -> Result<Message, Fault> {
     Message::try_from(json).map_err(Fault::internal)
 }
 
-/// The name a tool has for the model: the server and the tool, fit for every
-/// chat API (letters, digits, `_` and `-`, at most 64).
+/// The base name a tool has for the model: the server and the tool, fit for
+/// every chat API (letters, digits, `_` and `-`, at most 64).
 fn model_name(server: &str, tool: &str) -> String {
     let fit = |c: char| match c.is_ascii_alphanumeric() || c == '-' {
         true => c,
         false => '_',
     };
-    let name: String = format!("{server}__{tool}").chars().map(fit).collect();
-    name[..name.len().min(NAME)].to_owned()
+    format!("{server}__{tool}")
+        .chars()
+        .map(fit)
+        .take(NAME)
+        .collect()
+}
+
+/// Assigns distinct model-facing names to every surviving `(server, tool)` entry
+/// while keeping unique normalized names unchanged.
+fn resolve_names(listed: Vec<Listed>) -> (Vec<Tool>, HashMap<String, (String, String)>) {
+    let mut unique_tools = Vec::with_capacity(listed.len());
+    let mut seen_tools = HashSet::with_capacity(listed.len());
+    for item in listed {
+        if seen_tools.insert((item.server.clone(), item.tool.clone())) {
+            unique_tools.push(item);
+        }
+    }
+
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(unique_tools.len());
+    for item in &unique_tools {
+        *counts.entry(item.offered.name.clone()).or_insert(0) += 1;
+    }
+
+    // Reserve non-colliding names first so disambiguated names cannot collide with them.
+    let mut used: HashSet<String> = unique_tools
+        .iter()
+        .filter(|item| counts.get(&item.offered.name).copied().unwrap_or(0) == 1)
+        .map(|item| item.offered.name.clone())
+        .collect();
+
+    let mut names = HashMap::with_capacity(unique_tools.len());
+    let mut offered = Vec::with_capacity(unique_tools.len());
+    for mut item in unique_tools {
+        let public_name = if counts.get(&item.offered.name).copied().unwrap_or(0) == 1 {
+            item.offered.name.clone()
+        } else {
+            let name = unique_model_name(&item.offered.name, &item.server, &item.tool, &used);
+            used.insert(name.clone());
+            name
+        };
+        item.offered.name = public_name.clone();
+        names.insert(public_name, (item.server, item.tool));
+        offered.push(item.offered);
+    }
+    (offered, names)
+}
+
+fn unique_model_name(base: &str, server: &str, tool: &str, used: &HashSet<String>) -> String {
+    for attempt in 0u64.. {
+        let suffix = name_hash(server, tool, attempt);
+        let prefix_len = NAME.saturating_sub(suffix.len() + 1);
+        let prefix: String = base.chars().take(prefix_len).collect();
+        let candidate = format!("{prefix}_{suffix}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded integer range always yields an unused hash suffix")
+}
+
+fn name_hash(server: &str, tool: &str, attempt: u64) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update((server.len() as u64).to_le_bytes());
+    hasher.update(server.as_bytes());
+    hasher.update((tool.len() as u64).to_le_bytes());
+    hasher.update(tool.as_bytes());
+    if attempt > 0 {
+        hasher.update(attempt.to_le_bytes());
+    }
+    let bytes: [u8; 32] = hasher.finalize().into();
+    let [b0, b1, b2, b3, ..] = bytes;
+    format!("{b0:02x}{b1:02x}{b2:02x}{b3:02x}")
 }
 
 /// What a tool answered, as text for the model.
@@ -723,5 +789,327 @@ mod tests {
         let listed: ToolLoopConfig =
             toml::from_str("servers = [\"c\"]").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(servers(&listed, &mcp), ["c"]);
+    }
+
+    fn entry(server: &str, tool: &str) -> Listed {
+        Listed {
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+            offered: Tool::new(
+                model_name(server, tool),
+                json!({ "type": "object", "properties": {} }),
+            ),
+        }
+    }
+
+    fn is_valid_model_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= NAME
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    }
+
+    #[test]
+    fn colliding_names_stay_distinct_and_unique_names_stay_stable() {
+        let items = vec![
+            entry("github", "search"),
+            entry("server", "files.read"),
+            entry("server", "files/read"),
+        ];
+        let (offered, names) = resolve_names(items);
+        assert_eq!(offered.len(), 3);
+        assert_eq!(offered[0].name, "github__search");
+        assert_ne!(offered[1].name, offered[2].name);
+        for tool in &offered {
+            assert!(
+                is_valid_model_name(&tool.name),
+                "invalid name: {}",
+                tool.name
+            );
+        }
+        assert_eq!(
+            names.get("github__search"),
+            Some(&("github".to_owned(), "search".to_owned()))
+        );
+        assert_eq!(
+            names.get(&offered[1].name),
+            Some(&("server".to_owned(), "files.read".to_owned()))
+        );
+        assert_eq!(
+            names.get(&offered[2].name),
+            Some(&("server".to_owned(), "files/read".to_owned()))
+        );
+
+        // Reordering colliding inputs keeps each tool's public name identical.
+        let reordered = vec![
+            entry("server", "files/read"),
+            entry("server", "files.read"),
+            entry("github", "search"),
+        ];
+        let (offered_reordered, _) = resolve_names(reordered);
+        assert_eq!(offered_reordered[0].name, offered[2].name);
+        assert_eq!(offered_reordered[1].name, offered[1].name);
+        assert_eq!(offered_reordered[2].name, "github__search");
+    }
+
+    #[test]
+    fn long_names_and_cross_server_collisions_stay_within_64_chars() {
+        let prefix = "x".repeat(70);
+        let long_a = format!("{prefix}_one");
+        let long_b = format!("{prefix}_two");
+        let items = vec![
+            entry("srv", &long_a),
+            entry("srv", &long_b),
+            entry("a.b", "run"),
+            entry("a/b", "run"),
+            entry("srv", "files.read"),
+            entry("srv", "files/read"),
+            entry(
+                "srv",
+                &format!("files_read_{}", name_hash("srv", "files.read", 0)),
+            ),
+        ];
+        let (offered, names) = resolve_names(items.clone());
+        assert_eq!(offered.len(), items.len());
+        let unique: HashSet<&str> = offered.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(unique.len(), items.len());
+        for (item, tool) in items.iter().zip(offered.iter()) {
+            assert!(
+                is_valid_model_name(&tool.name),
+                "invalid name: {}",
+                tool.name
+            );
+            assert_eq!(
+                names.get(&tool.name),
+                Some(&(item.server.clone(), item.tool.clone()))
+            );
+        }
+        // The non-colliding tool keeps its literal base name even when it equals a hash suffix.
+        let literal = &items[6].offered.name;
+        assert_eq!(offered[6].name, *literal);
+        assert_ne!(offered[4].name, *literal);
+    }
+
+    #[test]
+    fn exact_duplicate_tool_entries_deduplicate_without_renaming() {
+        let items = vec![entry("github", "search"), entry("github", "search")];
+        let (offered, names) = resolve_names(items);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "github__search");
+        assert_eq!(names.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn colliding_mcp_tools_are_both_offered_and_routed_to_original_names() {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::{IntoResponse, Response},
+            routing::post as route_post,
+        };
+        use respan_gateway_http::Body;
+        use respan_gateway_http::http_body_util::BodyExt;
+
+        #[derive(Clone, Default)]
+        struct McpSeen {
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        async fn mcp_handler(
+            State(seen): State<McpSeen>,
+            body: respan_gateway_http::bytes::Bytes,
+        ) -> Response {
+            let msg: Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("bad mcp json {e}: {}", String::from_utf8_lossy(&body)));
+            let method = msg["method"].as_str().unwrap_or_default();
+            let id = msg.get("id").cloned();
+            match method {
+                "initialize" => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("mcp-session-id", "sess-1".parse().expect("header"));
+                    (
+                        StatusCode::OK,
+                        headers,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": PROTOCOL,
+                                "capabilities": {},
+                                "serverInfo": { "name": "mock-mcp", "version": "1.0" }
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [
+                            { "name": "files.read", "description": "dot", "inputSchema": { "type": "object", "properties": {} } },
+                            { "name": "files/read", "description": "slash", "inputSchema": { "type": "object", "properties": {} } }
+                        ]
+                    }
+                }))
+                .into_response(),
+                "tools/call" => {
+                    let name = msg["params"]["name"].as_str().unwrap_or_default().to_owned();
+                    seen.calls.lock().push(name.clone());
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("ok:{name}") }]
+                        }
+                    }))
+                    .into_response()
+                }
+                _ => StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct LlmSeen {
+            turns: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn llm_handler(
+            State(seen): State<LlmSeen>,
+            body: respan_gateway_http::bytes::Bytes,
+        ) -> Json<Value> {
+            let req: Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("bad llm json {e}: {}", String::from_utf8_lossy(&body)));
+            let mut turns = seen.turns.lock();
+            let turn = turns.len();
+            turns.push(req.clone());
+            if turn == 0 {
+                let tools = req["tools"].as_array().expect("tools offered");
+                assert_eq!(
+                    tools.len(),
+                    2,
+                    "expected both colliding tools, got {tools:?}"
+                );
+                let name0 = tools[0]["function"]["name"].as_str().expect("tool 0 name");
+                let name1 = tools[1]["function"]["name"].as_str().expect("tool 1 name");
+                assert_ne!(name0, name1);
+                return Json(json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "m",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                { "id": "call_0", "type": "function", "function": { "name": name0, "arguments": "{}" } },
+                                { "id": "call_1", "type": "function", "function": { "name": name1, "arguments": "{}" } }
+                            ]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+                }));
+            }
+            Json(json!({
+                "id": "chatcmpl-2",
+                "object": "chat.completion",
+                "model": "m",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "done" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+            }))
+        }
+
+        let mcp_seen = McpSeen::default();
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mcp listener");
+        let mcp_addr = mcp_listener.local_addr().expect("mcp addr");
+        let mcp_task = tokio::spawn(
+            axum::serve(
+                mcp_listener,
+                Router::new()
+                    .route("/mcp", route_post(mcp_handler))
+                    .with_state(mcp_seen.clone()),
+            )
+            .into_future(),
+        );
+
+        let llm_seen = LlmSeen::default();
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("llm listener");
+        let llm_addr = llm_listener.local_addr().expect("llm addr");
+        let llm_task = tokio::spawn(
+            axum::serve(
+                llm_listener,
+                Router::new()
+                    .route("/v1/chat/completions", route_post(llm_handler))
+                    .with_state(llm_seen.clone()),
+            )
+            .into_future(),
+        );
+
+        let cfg = format!(
+            "formats = [\"openai-chat\", \"mcp\"]\n\
+             [providers.p]\n\
+             formats = \"openai-chat\"\n\
+             base_url = \"http://{llm_addr}/v1\"\n\
+             auth = {{ type = \"bearer\", key = \"sk-test\" }}\n\
+             [routes.\"m\"]\n\
+             to = \"p\"\n\
+             [tools.server]\n\
+             url = \"http://{mcp_addr}/mcp\"\n\
+             [plugins.tool_loop]\n\
+             servers = [\"server\"]\n"
+        );
+        let config = crate::Config::parse(&cfg).expect("parse config");
+        let app = crate::App::new(config).expect("app");
+        let mut req = http::Request::new(Body::full(
+            json!({
+                "model": "m",
+                "messages": [{ "role": "user", "content": "run both tools" }]
+            })
+            .to_string(),
+        ));
+        *req.method_mut() = Method::POST;
+        *req.uri_mut() = "/v1/chat/completions".parse().expect("uri");
+
+        let (resp, done) = respan_gateway_http::handle(&app.gateway(), req, 32 << 20).await;
+        let status = resp.status();
+        let body = BodyExt::collect(resp.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        done.await.expect("done");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+        let called = mcp_seen.calls.lock().clone();
+        assert_eq!(called.len(), 2);
+        assert!(called.contains(&"files.read".to_owned()));
+        assert!(called.contains(&"files/read".to_owned()));
+
+        let turns = llm_seen.turns.lock().clone();
+        assert_eq!(turns.len(), 2);
+        let messages = turns[1]["messages"].as_array().expect("messages");
+        let tool_outputs: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(tool_outputs.len(), 2);
+        assert!(tool_outputs.contains(&"ok:files.read"));
+        assert!(tool_outputs.contains(&"ok:files/read"));
+
+        app.gateway().idle().await;
+        mcp_task.abort();
+        llm_task.abort();
     }
 }
