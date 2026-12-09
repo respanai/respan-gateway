@@ -264,7 +264,8 @@ DeepRelay's formats take its API with the version, `https://api.deeprelay.ai/v1`
 the key a bearer token. Its videos take a creation's `seconds` as a number,
 not OpenAI's string, and end `cancelled` or `expired`, read as `failed`.
 
-Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`) takes
+Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`) and
+`meta-segmentations` (its Segment Anything models at `/responses`) take
 its API with the version, `https://api.meta.ai/v1`, the key a bearer token.
 
 Respan's formats sit under one API, `https://api.respan.ai/api`:

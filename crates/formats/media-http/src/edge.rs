@@ -423,3 +423,74 @@ pub(crate) fn frame(
     }
     Ok(())
 }
+
+/// `v` as JSON bytes.
+pub(crate) fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
+    serde_json::to_vec(v)
+        .map(Bytes::from)
+        .map_err(|e| Fault::internal("a body could not be written").with_source(e))
+}
+
+/// The JSON of a provider's stream event `raw` of `format`: `None` for one
+/// with no data or `[DONE]`; data that is no JSON as a string; an error
+/// event as its fault.
+pub(crate) fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
+    let Some(data) = respan_gateway_sse::event_data(raw) else {
+        return Ok(None);
+    };
+    if data.trim() == "[DONE]" {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&data) else {
+        return Ok(Some(Value::String(data)));
+    };
+    match says_error(&v) {
+        true => Err(said_error(Bytes::from(data))),
+        false => Ok(Some(v)),
+    }
+}
+
+/// Whether a provider's JSON says an error: an `error` type, or an `error`
+/// that says something.
+fn says_error(v: &Value) -> bool {
+    v["type"] == "error"
+        || match &v["error"] {
+            Value::Object(o) => !o.is_empty(),
+            Value::String(s) => !s.is_empty(),
+            _ => false,
+        }
+}
+
+/// The fault of an error a provider said in a success: read
+/// as its error answers are, a 502 unless it says another status.
+fn said_error(raw: Bytes) -> Fault {
+    let mut answer = http::Response::new(raw);
+    let json = HeaderValue::from_static("application/json");
+    answer.headers_mut().insert(CONTENT_TYPE, json);
+    read_provider_error(answer)
+}
+
+/// A provider's whole JSON body `raw` of `format`, if `is_response` says it
+/// is one; else the error it says, or an `upstream` fault.
+pub(crate) fn whole_json(
+    format: &str,
+    raw: Bytes,
+    is_response: fn(&Value) -> bool,
+) -> Result<Value, Fault> {
+    let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
+    if is_response(&v) {
+        return Ok(v);
+    }
+    Err(match says_error(&v) {
+        true => said_error(raw),
+        false => Fault::upstream(format!(
+            "the provider's success is not a response of {format}"
+        )),
+    })
+}
+
+/// Set a response's content type.
+pub(crate) fn content_type(head: &mut ResponseHead, value: &'static str) {
+    head.headers
+        .insert(CONTENT_TYPE, HeaderValue::from_static(value));
+}

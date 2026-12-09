@@ -339,6 +339,29 @@ are Z.ai's after `zai_`, which `video::VideoJobs` routes a follow-up by.
   `unsupported`, before any call, as is another format's operation, such as
   OpenAI's remix, delete, list or thumbnail.
 
+`meta::MetaSegmentations`, named `meta-segmentations`: Meta's Segment
+Anything models (`sam-3.1`) on its Responses API, of the segmentation kind,
+its key a bearer token, its base URL the API with its version
+(`https://api.meta.ai/v1`).
+
+- A client sends `POST /meta/v1/responses`, as OpenAI Responses has
+  `/v1/responses`: an SDK whose base URL is the gateway's `/meta/v1` calls
+  it as it calls Meta. A provider is called at `/responses`.
+- A request's `input` is one user message of an `input_text`, the prompt (a
+  phrase, or marks on the objects in Meta's own tokens), and an
+  `input_image` or an `input_video`, at a URL, as a `data:` URL or by a
+  file's id. Its other fields, such as the `metadata` that says how masks
+  are encoded, are the format's native fields. An `input` whose media is a
+  file's id is sent as it came.
+- An answer's text is the objects found, a line a frame, each a `box` and a
+  `mask` in Meta's own tokens, kept as text. A stream's
+  `response.output_text.delta`s are the kind's deltas and its
+  `response.completed` the segmentation; its other events go to a client as
+  they came, and it ends with `[DONE]`. A stream that ends without a
+  `response.completed` fails `truncated`.
+- The usage's `images_processed` is the images billed and its
+  `video_frames_processed` the frames.
+
 `meta::MetaTranscriptions`, named `meta-transcriptions`: Meta's speech
 recognition (`muse-voice-transcribe-1.0`) on `POST /asr/transcribe`, as a
 provider only, its key a bearer token, its base URL the API with its version

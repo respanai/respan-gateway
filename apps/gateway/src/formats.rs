@@ -16,7 +16,7 @@ use respan_gateway_core::{Fault, Format, Gateway};
 use respan_gateway_decision as decision;
 use respan_gateway_decision_http::{Decisions, GeminiDecisions, OpenAiDecisions};
 use respan_gateway_http::{ClientIo, ProviderIo, raw::Original};
-use respan_gateway_media::{embedding, image, speech, transcription, video};
+use respan_gateway_media::{embedding, image, segmentation, speech, transcription, video};
 use respan_gateway_media_http::bedrock::{BedrockEmbeddings, BedrockImages};
 use respan_gateway_media_http::bfl::{BflImages, BflVideos};
 use respan_gateway_media_http::dashscope::{
@@ -28,7 +28,7 @@ use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::ideogram::IdeogramImages;
-use respan_gateway_media_http::meta::MetaTranscriptions;
+use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
@@ -58,12 +58,21 @@ pub mod kind {
     pub const VIDEO: &str = "video";
     pub const EMBEDDING: &str = "embedding";
     pub const DECISION: &str = "decision";
+    pub const SEGMENTATION: &str = "segmentation";
     /// MCP: tools and resources over streamable HTTP, served by the `mcp`
     /// section.
     pub const MCP: &str = "mcp";
     /// The kinds of one request and its answer, whose client formats are
     /// served by default once a provider speaks the kind.
-    pub const ONE_SHOT: [&str; 6] = [IMAGE, TRANSCRIPTION, SPEECH, VIDEO, EMBEDDING, DECISION];
+    pub const ONE_SHOT: [&str; 7] = [
+        IMAGE,
+        TRANSCRIPTION,
+        SPEECH,
+        VIDEO,
+        EMBEDDING,
+        DECISION,
+        SEGMENTATION,
+    ];
 }
 
 /// The first of `items` of each kind, in order.
@@ -229,6 +238,7 @@ mod endpoints {
     pub const OPENAI_DECISIONS_PATH: &str = "/openai/v1/decisions";
     pub const OPENAI_DECISIONS: &[&str] = &["POST /openai/v1/decisions"];
     pub const GEMINI_DECISIONS: &[&str] = &["POST /v1beta/decisions"];
+    pub const SEGMENTATIONS: &[&str] = &["POST /meta/v1/responses"];
     pub const DECISIONS: &[&str] = &["POST /v1/decisions", "POST /v1/systemone"];
     pub const VIDEOS: &[&str] = &[
         "POST /v1/videos",
@@ -345,6 +355,17 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::of(kind::DECISION, endpoints::GEMINI_DECISIONS, GeminiDecisions).model(
             Model::of(decision::Input::model, decision::Input::set_model),
         ),
+        // Before Responses, whose path its own ends in.
+        KnownFormat::claiming(
+            kind::SEGMENTATION,
+            endpoints::SEGMENTATIONS,
+            MetaSegmentations,
+            |_, _| true,
+        )
+        .model(Model::of(
+            segmentation::Input::model,
+            segmentation::Input::set_model,
+        )),
         KnownFormat::of(kind::PASSTHROUGH, endpoints::PASSTHROUGH, Passthrough),
     ]
 }
