@@ -57,14 +57,14 @@ use crate::multipart::{self, Writer};
 /// as strings, those named `name[]` as an array under `name`, and its files
 /// apart, by name, `[]` dropped.
 #[derive(Debug, Default, Clone)]
-struct Fields {
-    map: Map<String, Value>,
+pub(crate) struct Fields {
+    pub(crate) map: Map<String, Value>,
     files: Vec<(String, Media)>,
 }
 
 /// A client's request as its decoder reads it: the head's headers and the
 /// body, whose fields are parsed once for every reader of the original.
-struct Form<'a> {
+pub(crate) struct Form<'a> {
     headers: &'a HeaderMap,
     raw: &'a Bytes,
     original: Option<&'a Original>,
@@ -74,7 +74,7 @@ impl Form<'_> {
     /// The fields of the body, a form if the content type says so, else a
     /// JSON object. The first reader parses them; the response's framing
     /// reads the same ([`asked`]).
-    fn fields(&self) -> Result<Fields, Fault> {
+    pub(crate) fn fields(&self) -> Result<Fields, Fault> {
         let parsed = self
             .original
             .and_then(|w| w.memo(|r| parse_fields(r.headers(), r.body())));
@@ -236,7 +236,10 @@ pub(crate) fn missing(param: &str) -> Fault {
 }
 
 /// The string field `key`, taken from `map`.
-fn take_string(map: &mut Map<String, Value>, key: &str) -> Result<Option<String>, Fault> {
+pub(crate) fn take_string(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, Fault> {
     match map.remove(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
@@ -296,7 +299,7 @@ fn take_flag(map: &mut Map<String, Value>, key: &str) -> Result<Option<bool>, Fa
 }
 
 /// Whether a field says true: JSON's `true`, or a form's `true`.
-fn is_true(v: Option<&Value>) -> bool {
+pub(crate) fn is_true(v: Option<&Value>) -> bool {
     v.and_then(boolean).unwrap_or(false)
 }
 
@@ -357,7 +360,7 @@ fn unb64(text: &str) -> Option<Bytes> {
 }
 
 /// `v` as JSON bytes.
-fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
+pub(crate) fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
     serde_json::to_vec(v)
         .map(Bytes::from)
         .map_err(|e| Fault::internal("a body could not be written").with_source(e))
@@ -372,7 +375,7 @@ fn sse_event(v: &Value) -> String {
 /// The JSON of a provider's stream event `raw` of `format`: `None` for one
 /// with no data or `[DONE]`; data that is no JSON as a string; an error
 /// event as its fault.
-fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
+pub(crate) fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
     let Some(data) = respan_gateway_sse::event_data(raw) else {
         return Ok(None);
     };
@@ -410,7 +413,11 @@ fn said_error(raw: Bytes) -> Fault {
 
 /// A provider's whole JSON body `raw` of `format`, if `is_response` says it
 /// is one; else the error it says, or an `upstream` fault.
-fn whole_json(format: &str, raw: Bytes, is_response: fn(&Value) -> bool) -> Result<Value, Fault> {
+pub(crate) fn whole_json(
+    format: &str,
+    raw: Bytes,
+    is_response: fn(&Value) -> bool,
+) -> Result<Value, Fault> {
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
     if is_response(&v) {
         return Ok(v);
@@ -437,13 +444,13 @@ fn refusal(fault: &Fault, request: &http::Request<Bytes>, head: &mut ResponseHea
 /// Chooses the encoder of a response from the client's request, the text
 /// fields it asked ([`asked`]) and the response's head, whose content type
 /// it sets.
-type ChooseEncoder<O> =
+pub(crate) type ChooseEncoder<O> =
     fn(&http::Request<Bytes>, &Map<String, Value>, &mut ResponseHead) -> Box<dyn Encoder<O>>;
 
 /// The client edge of a format: a request decoded by `decode`, and its
 /// response written by the encoder `encoder` chooses for the client's
 /// request, with the head's content type it sets.
-fn bind_client<I, O>(
+pub(crate) fn bind_client<I, O>(
     io: ClientIo,
     decode: fn(&RequestHead, &Form) -> Result<I, Fault>,
     encoder: ChooseEncoder<O>,
@@ -502,7 +509,11 @@ fn post_to(head: &mut RequestHead, path: &str, content_type: &str) -> Result<(),
 /// Whether a provider is asked to stream: as the call's [`StreamResponse`]
 /// says, else as the client's request did, if to one of `paths`, by
 /// `wants`, else not.
-fn streams(io: &ProviderIo, paths: &[&str], wants: fn(&Map<String, Value>) -> bool) -> bool {
+pub(crate) fn streams(
+    io: &ProviderIo,
+    paths: &[&str],
+    wants: fn(&Map<String, Value>) -> bool,
+) -> bool {
     if let Some(StreamResponse(stream)) = io.extensions().get::<StreamResponse>() {
         return *stream;
     }
@@ -542,7 +553,7 @@ fn write_field(form: &mut Writer, name: &str, value: &Value) {
 }
 
 /// Set a response's content type.
-fn content_type(head: &mut ResponseHead, value: &'static str) {
+pub(crate) fn content_type(head: &mut ResponseHead, value: &'static str) {
     head.headers
         .insert(CONTENT_TYPE, HeaderValue::from_static(value));
 }

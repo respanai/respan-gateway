@@ -4,6 +4,8 @@
 //!
 //! - [`embedding`]: vectors for texts and media.
 //! - [`image`]: images generated from a prompt, or edits of source images.
+//! - [`segmentation`]: the objects of an image or a video, each a box and a
+//!   mask.
 //! - [`transcription`]: speech to text, or a translation of it to English.
 //! - [`speech`]: text to speech.
 //! - [`video`]: video generation, a job created, polled and downloaded.
@@ -22,6 +24,7 @@
 
 pub mod embedding;
 pub mod image;
+pub mod segmentation;
 pub mod speech;
 pub mod transcription;
 pub mod video;
