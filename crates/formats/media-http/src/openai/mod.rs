@@ -31,15 +31,17 @@ pub use speech::OpenAiSpeech;
 pub use transcriptions::OpenAiTranscriptions;
 pub use videos::OpenAiVideos;
 
-use crate::edge::{bind_provider, boolean, sends, whole_number};
+use crate::edge::{
+    bind_provider, boolean, content_type, event_json, json_bytes, sends, whole_json, whole_number,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use respan_gateway_conversation::{Media, MediaSource, Usage};
+use respan_gateway_conversation_http::Schema;
 use respan_gateway_conversation_http::fields::{
     self, base64_bytes, merge_missing, rest_of, set, unix_now,
 };
 use respan_gateway_conversation_http::openai::OpenAiChat;
-use respan_gateway_conversation_http::{Schema, read_provider_error};
 use respan_gateway_core::{Connection, ErrorCode, EventSink, Fault, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::CONTENT_TYPE;
@@ -57,14 +59,14 @@ use crate::multipart::{self, Writer};
 /// as strings, those named `name[]` as an array under `name`, and its files
 /// apart, by name, `[]` dropped.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Fields {
-    pub(crate) map: Map<String, Value>,
+struct Fields {
+    map: Map<String, Value>,
     files: Vec<(String, Media)>,
 }
 
 /// A client's request as its decoder reads it: the head's headers and the
 /// body, whose fields are parsed once for every reader of the original.
-pub(crate) struct Form<'a> {
+struct Form<'a> {
     headers: &'a HeaderMap,
     raw: &'a Bytes,
     original: Option<&'a Original>,
@@ -74,7 +76,7 @@ impl Form<'_> {
     /// The fields of the body, a form if the content type says so, else a
     /// JSON object. The first reader parses them; the response's framing
     /// reads the same ([`asked`]).
-    pub(crate) fn fields(&self) -> Result<Fields, Fault> {
+    fn fields(&self) -> Result<Fields, Fault> {
         let parsed = self
             .original
             .and_then(|w| w.memo(|r| parse_fields(r.headers(), r.body())));
@@ -236,10 +238,7 @@ pub(crate) fn missing(param: &str) -> Fault {
 }
 
 /// The string field `key`, taken from `map`.
-pub(crate) fn take_string(
-    map: &mut Map<String, Value>,
-    key: &str,
-) -> Result<Option<String>, Fault> {
+fn take_string(map: &mut Map<String, Value>, key: &str) -> Result<Option<String>, Fault> {
     match map.remove(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
@@ -299,7 +298,7 @@ fn take_flag(map: &mut Map<String, Value>, key: &str) -> Result<Option<bool>, Fa
 }
 
 /// Whether a field says true: JSON's `true`, or a form's `true`.
-pub(crate) fn is_true(v: Option<&Value>) -> bool {
+fn is_true(v: Option<&Value>) -> bool {
     v.and_then(boolean).unwrap_or(false)
 }
 
@@ -359,75 +358,10 @@ fn unb64(text: &str) -> Option<Bytes> {
     base64_bytes(text).map(Bytes::from)
 }
 
-/// `v` as JSON bytes.
-pub(crate) fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
-    serde_json::to_vec(v)
-        .map(Bytes::from)
-        .map_err(|e| Fault::internal("a body could not be written").with_source(e))
-}
-
 /// One server-sent event of `v`, without a name, as OpenAI's SDKs read it
 /// by its `type`.
 fn sse_event(v: &Value) -> String {
     respan_gateway_sse::event(None, v)
-}
-
-/// The JSON of a provider's stream event `raw` of `format`: `None` for one
-/// with no data or `[DONE]`; data that is no JSON as a string; an error
-/// event as its fault.
-pub(crate) fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
-    let Some(data) = respan_gateway_sse::event_data(raw) else {
-        return Ok(None);
-    };
-    if data.trim() == "[DONE]" {
-        return Ok(None);
-    }
-    let Ok(v) = serde_json::from_str::<Value>(&data) else {
-        return Ok(Some(Value::String(data)));
-    };
-    match says_error(&v) {
-        true => Err(said_error(Bytes::from(data))),
-        false => Ok(Some(v)),
-    }
-}
-
-/// Whether a provider's JSON says an error: an `error` type, or an `error`
-/// that says something.
-fn says_error(v: &Value) -> bool {
-    v["type"] == "error"
-        || match &v["error"] {
-            Value::Object(o) => !o.is_empty(),
-            Value::String(s) => !s.is_empty(),
-            _ => false,
-        }
-}
-
-/// The fault of an error a provider said in a success: read
-/// as its error answers are, a 502 unless it says another status.
-fn said_error(raw: Bytes) -> Fault {
-    let mut answer = http::Response::new(raw);
-    let json = HeaderValue::from_static("application/json");
-    answer.headers_mut().insert(CONTENT_TYPE, json);
-    read_provider_error(answer)
-}
-
-/// A provider's whole JSON body `raw` of `format`, if `is_response` says it
-/// is one; else the error it says, or an `upstream` fault.
-pub(crate) fn whole_json(
-    format: &str,
-    raw: Bytes,
-    is_response: fn(&Value) -> bool,
-) -> Result<Value, Fault> {
-    let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    if is_response(&v) {
-        return Ok(v);
-    }
-    Err(match says_error(&v) {
-        true => said_error(raw),
-        false => Fault::upstream(format!(
-            "the provider's success is not a response of {format}"
-        )),
-    })
 }
 
 /// A provider's answer of `format` that cannot be read, such as a
@@ -444,13 +378,13 @@ fn refusal(fault: &Fault, request: &http::Request<Bytes>, head: &mut ResponseHea
 /// Chooses the encoder of a response from the client's request, the text
 /// fields it asked ([`asked`]) and the response's head, whose content type
 /// it sets.
-pub(crate) type ChooseEncoder<O> =
+type ChooseEncoder<O> =
     fn(&http::Request<Bytes>, &Map<String, Value>, &mut ResponseHead) -> Box<dyn Encoder<O>>;
 
 /// The client edge of a format: a request decoded by `decode`, and its
 /// response written by the encoder `encoder` chooses for the client's
 /// request, with the head's content type it sets.
-pub(crate) fn bind_client<I, O>(
+fn bind_client<I, O>(
     io: ClientIo,
     decode: fn(&RequestHead, &Form) -> Result<I, Fault>,
     encoder: ChooseEncoder<O>,
@@ -509,11 +443,7 @@ fn post_to(head: &mut RequestHead, path: &str, content_type: &str) -> Result<(),
 /// Whether a provider is asked to stream: as the call's [`StreamResponse`]
 /// says, else as the client's request did, if to one of `paths`, by
 /// `wants`, else not.
-pub(crate) fn streams(
-    io: &ProviderIo,
-    paths: &[&str],
-    wants: fn(&Map<String, Value>) -> bool,
-) -> bool {
+fn streams(io: &ProviderIo, paths: &[&str], wants: fn(&Map<String, Value>) -> bool) -> bool {
     if let Some(StreamResponse(stream)) = io.extensions().get::<StreamResponse>() {
         return *stream;
     }
@@ -550,12 +480,6 @@ fn write_field(form: &mut Writer, name: &str, value: &Value) {
         }
         v => form.text(name, &v.to_string()),
     }
-}
-
-/// Set a response's content type.
-pub(crate) fn content_type(head: &mut ResponseHead, value: &'static str) {
-    head.headers
-        .insert(CONTENT_TYPE, HeaderValue::from_static(value));
 }
 
 #[cfg(test)]

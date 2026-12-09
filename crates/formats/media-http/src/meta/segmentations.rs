@@ -2,21 +2,25 @@
 //! [`segmentation`](respan_gateway_media::segmentation) kind,
 //! [`MetaSegmentations`].
 
-use crate::edge::{bind_provider, ended_events, frame, posts};
-use crate::openai::{
-    Form, bind_client, content_type, event_json, is_true, json_bytes, sent_fields, streams,
-    take_string, whole_json,
+use crate::edge::{
+    bind_provider, boolean, content_type, ended_events, event_json, frame, json_bytes, posts,
+    whole_json,
 };
+use crate::openai::{StreamResponse, sent_fields};
 use respan_gateway_conversation::{Media, MediaSource};
+use respan_gateway_conversation_http::Schema;
 use respan_gateway_conversation_http::fields::{
     data_url, invalid, media_url, merge_missing, rest_of, set,
 };
+use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
-use respan_gateway_http::http::{self, Method, request::Parts as RequestHead};
+use respan_gateway_http::http::{
+    self, Method, request::Parts as RequestHead, response::Parts as ResponseHead,
+};
 use respan_gateway_http::path::path_ends_with;
 use respan_gateway_http::{All, ClientIo, Connect, Decoder, Encoder, ProviderIo, Upstream, Whole};
-use respan_gateway_http::{content, native::Json};
+use respan_gateway_http::{content, native::Json, raw::Original};
 use respan_gateway_media::segmentation::{Delta, Input, Output, Segmentation};
 use serde_json::{Map, Value, json};
 
@@ -68,7 +72,21 @@ impl Format<ClientIo, Input, Output> for MetaSegmentations {
     }
 
     fn bind(&self, io: ClientIo) -> Result<Connection<Input, Output>, Fault> {
-        Ok(bind_client(io, decode_request, response_encoder))
+        let original = io.extensions().get::<Original>().cloned();
+        let read = original.clone();
+        Ok(io.with_error(refusal).bind(
+            move |_| {
+                Box::new(move |raw: Bytes, out: &mut Vec<Input>| {
+                    out.push(decode_request(fields(read.as_ref(), &raw)?)?);
+                    Ok(())
+                })
+            },
+            move |reply| {
+                let mut head = reply.head();
+                let encoder = response_encoder(asks_stream(original.as_ref()), &mut head);
+                Ok(reply.write(head, encoder))
+            },
+        ))
     }
 }
 
@@ -89,7 +107,10 @@ impl Format<ProviderIo, Output, Input> for MetaSegmentations {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        let stream = streams(&io, &[Self::PATH], |f| is_true(f.get("stream")));
+        let stream = match io.extensions().get::<StreamResponse>() {
+            Some(StreamResponse(stream)) => *stream,
+            None => asks_stream(io.extensions().get::<Original>()),
+        };
         let owned = io.owns("provider");
         Ok(bind_provider(
             io,
@@ -113,10 +134,47 @@ fn parts(input: &Value) -> Vec<&Value> {
     found
 }
 
-/// A client's request.
-fn decode_request(_: &RequestHead, form: &Form) -> Result<Input, Fault> {
-    let mut map = form.fields()?.map;
-    let model = take_string(&mut map, "model")?;
+/// A request's body `raw` as a JSON object.
+fn parse(raw: &Bytes) -> Result<Map<String, Value>, Fault> {
+    match serde_json::from_slice::<Value>(raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(Fault::bad_request("the request body is not a JSON object")),
+    }
+}
+
+/// The fields of a client's request of body `raw`, parsed once for every
+/// reader of the original.
+fn fields(original: Option<&Original>, raw: &Bytes) -> Result<Map<String, Value>, Fault> {
+    match original.and_then(|w| w.memo(|r| parse(r.body()))) {
+        Some(parsed) => parsed.clone(),
+        None => parse(raw),
+    }
+}
+
+/// Whether the client's request to this format asked for a stream.
+fn asks_stream(original: Option<&Original>) -> bool {
+    let to_this = original
+        .and_then(Original::get)
+        .is_some_and(|r| path_ends_with(r.uri(), MetaSegmentations::PATH));
+    let parsed = original.and_then(|w| w.memo(|r| parse(r.body())));
+    let stream = parsed
+        .and_then(|p| p.as_ref().ok())
+        .and_then(|f| f.get("stream"));
+    to_this && stream.and_then(boolean).unwrap_or(false)
+}
+
+/// A failure as the client reads it.
+fn refusal(fault: &Fault, request: &http::Request<Bytes>, head: &mut ResponseHead) -> Bytes {
+    OpenAiChat.refusal(fault, request, head)
+}
+
+/// A client's request of the fields `map`.
+fn decode_request(mut map: Map<String, Value>) -> Result<Input, Fault> {
+    let model = match map.remove("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(model)) => Some(model),
+        Some(_) => return Err(invalid("model", "must be a string")),
+    };
     map.remove("stream");
     let asked = map.get("input").cloned().unwrap_or_default();
     let (mut prompt, mut media, mut kept) = (None, None, false);
@@ -274,12 +332,8 @@ fn read_whole(fields: Map<String, Value>, out: &mut Vec<Output>) -> Result<(), F
 
 /// The encoder of a response to a client's request, in the framing it
 /// asked for.
-fn response_encoder(
-    _request: &http::Request<Bytes>,
-    asked: &Map<String, Value>,
-    head: &mut http::response::Parts,
-) -> Box<dyn Encoder<Output>> {
-    match is_true(asked.get("stream")) {
+fn response_encoder(stream: bool, head: &mut ResponseHead) -> Box<dyn Encoder<Output>> {
+    match stream {
         true => {
             content_type(head, "text/event-stream");
             Box::new(StreamEncoder)
