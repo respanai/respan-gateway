@@ -15,7 +15,7 @@
 //! server's, or a stdio server's child) through the same providers.
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -479,6 +479,7 @@ impl Servers {
 
     async fn fetch(&self, server: &str) -> Result<Vec<Listed>, Fault> {
         let (mut tools, mut cursor) = (Vec::new(), None::<String>);
+        let mut seen = HashSet::new();
         for _ in 0..PAGES {
             let params = match &cursor {
                 Some(cursor) => json!({ "cursor": cursor }),
@@ -507,12 +508,21 @@ impl Servers {
                     offered,
                 });
             }
-            cursor = page["nextCursor"].as_str().map(str::to_owned);
-            if cursor.is_none() {
-                break;
+            match page["nextCursor"].as_str().map(str::to_owned) {
+                None => return Ok(tools),
+                Some(next) => {
+                    if !seen.insert(next.clone()) {
+                        return Err(Fault::new(format!(
+                            "mcp server '{server}' repeated tools/list cursor"
+                        )));
+                    }
+                    cursor = Some(next);
+                }
             }
         }
-        Ok(tools)
+        Err(Fault::new(format!(
+            "mcp server '{server}' tool listing exceeded {PAGES} pages with nextCursor remaining"
+        )))
     }
 
     /// The server's session: kept, else started.
@@ -723,5 +733,231 @@ mod tests {
         let listed: ToolLoopConfig =
             toml::from_str("servers = [\"c\"]").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(servers(&listed, &mcp), ["c"]);
+    }
+
+    type OpOutcome = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
+
+    #[derive(Clone, Default)]
+    struct TestOp {
+        op: &'static str,
+        result: OpOutcome,
+    }
+
+    struct TestDriver(Arc<Shared>);
+
+    #[async_trait]
+    impl Plugin for TestDriver {
+        async fn on_client(&self, cx: &mut ClientContext) -> Result<Option<Response>, Fault> {
+            let Some(action) = cx.extensions().get::<TestOp>().cloned() else {
+                return Ok(None);
+            };
+            let servers = Servers::new(self.0.clone(), cx);
+            let out = match action.op {
+                "fetch" => servers
+                    .fetch("mock")
+                    .await
+                    .map(|items| items.into_iter().map(|i| i.tool).collect())
+                    .map_err(|e| e.message().to_owned()),
+                "listing" => Ok(servers
+                    .listing(&self.0.servers[0])
+                    .await
+                    .into_iter()
+                    .map(|i| i.tool)
+                    .collect()),
+                _ => Ok(Vec::new()),
+            };
+            *action.result.lock() = Some(out);
+            Ok(Some(Response::stream(
+                stream::empty::<Result<Output, Fault>>(),
+            )))
+        }
+    }
+
+    async fn run_op(gateway: &Gateway, op: &'static str) -> Result<Vec<String>, String> {
+        let action = TestOp {
+            op,
+            result: Arc::new(Mutex::new(None)),
+        };
+        let mut request = http::Request::new(Body::full(Vec::<u8>::new()));
+        *request.method_mut() = Method::DELETE;
+        *request.uri_mut() = "/mcp/mock".parse().expect("valid uri");
+        request
+            .headers_mut()
+            .insert("mcp-session-id", http::HeaderValue::from_static("closing"));
+        let mut marks = Extensions::new();
+        marks.insert(action.clone());
+        request.extensions_mut().insert(marks);
+        let (response, done) = respan_gateway_http::handle(gateway, request, 1 << 20).await;
+        let _ = tokio::join!(
+            respan_gateway_http::http_body_util::BodyExt::collect(response.into_body()),
+            done
+        );
+        action
+            .result
+            .lock()
+            .take()
+            .expect("TestDriver recorded operation outcome")
+    }
+
+    fn mock_mcp_gateway<F>(
+        ttl: Duration,
+        page_fn: F,
+    ) -> (Gateway, Arc<Shared>, Arc<std::sync::atomic::AtomicUsize>)
+    where
+        F: FnMut(Option<&str>) -> Value + Send + 'static,
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(Mutex::new(page_fn));
+        let tools = McpTools::new(
+            vec!["mock".to_owned()],
+            ttl,
+            ToolFilter::default(),
+            Arc::new(ToolSwitches::default()),
+        );
+        let shared = tools.shared.clone();
+        let list_calls_cb = list_calls.clone();
+        let send = respan_gateway_http::connect(
+            move |request: http::Request<Body>| {
+                let handler = handler.clone();
+                let list_calls = list_calls_cb.clone();
+                async move {
+                    let body =
+                        respan_gateway_http::http_body_util::BodyExt::collect(request.into_body())
+                            .await
+                            .expect("request body")
+                            .to_bytes();
+                    let asked: Value = serde_json::from_slice(&body).expect("jsonrpc request");
+                    let result = match asked["method"].as_str().expect("method") {
+                        "initialize" => json!({
+                            "protocolVersion": PROTOCOL,
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock", "version": "1" }
+                        }),
+                        "notifications/initialized" => {
+                            return Ok((
+                                http::Response::builder()
+                                    .status(http::StatusCode::ACCEPTED)
+                                    .body(Body::default())
+                                    .expect("notification response"),
+                                None,
+                            ));
+                        }
+                        "tools/list" => {
+                            list_calls.fetch_add(1, Ordering::Relaxed);
+                            let cursor = asked["params"].get("cursor").and_then(Value::as_str);
+                            handler.lock()(cursor)
+                        }
+                        other => panic!("unexpected rpc method: {other}"),
+                    };
+                    let reply = json!({ "jsonrpc": "2.0", "id": asked["id"], "result": result });
+                    Ok((
+                        http::Response::builder()
+                            .header("content-type", "application/json")
+                            .body(Body::full(reply.to_string()))
+                            .expect("json response"),
+                        None,
+                    ))
+                }
+            },
+            1 << 20,
+        );
+        let gateway = Gateway::new()
+            .plugin(TestDriver(shared.clone()))
+            .client::<Input, Output, respan_gateway_http::ClientIo>(
+                respan_gateway_mcp_http::StreamableHttp::new("/mcp").serving(["mock"]),
+            )
+            .expect("client")
+            .provider(respan_gateway_core::Provider::new(
+                "mock",
+                respan_gateway_mcp_http::StreamableHttp::new("/"),
+                send,
+            ))
+            .expect("provider");
+        (gateway, shared, list_calls)
+    }
+
+    fn paged_response(total_pages: usize, cursor: Option<&str>) -> Value {
+        let idx = cursor
+            .and_then(|c| c.strip_prefix("c"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut page = json!({
+            "tools": [{ "name": format!("tool_{idx}"), "inputSchema": { "type": "object" } }]
+        });
+        if idx + 1 < total_pages {
+            page["nextCursor"] = json!(format!("c{}", idx + 1));
+        }
+        page
+    }
+
+    #[tokio::test]
+    async fn fetch_succeeds_for_one_and_eight_page_listings() {
+        let (gw_one, _, calls_one) = mock_mcp_gateway(DEFAULT_CACHE, |c| paged_response(1, c));
+        assert_eq!(run_op(&gw_one, "fetch").await, Ok(vec!["tool_0".into()]));
+        assert_eq!(calls_one.load(Ordering::Relaxed), 1);
+
+        let (gw_eight, _, calls_eight) = mock_mcp_gateway(DEFAULT_CACHE, |c| paged_response(8, c));
+        let expected: Vec<String> = (0..8).map(|i| format!("tool_{i}")).collect();
+        assert_eq!(run_op(&gw_eight, "fetch").await, Ok(expected));
+        assert_eq!(calls_eight.load(Ordering::Relaxed), 8);
+    }
+
+    #[tokio::test]
+    async fn fetch_fails_and_does_not_cache_when_cursor_remains_after_limit() {
+        let (gw, shared, calls) = mock_mcp_gateway(DEFAULT_CACHE, |c| paged_response(9, c));
+        let listed = run_op(&gw, "listing").await.expect("listing returns vec");
+        assert!(listed.is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 8);
+        assert!(shared.servers[0].state.lock().await.listed.is_none());
+
+        let err = run_op(&gw, "fetch")
+            .await
+            .expect_err("9th page triggers error");
+        assert!(err.contains("8 pages"), "unexpected error: {err}");
+        assert!(err.contains("nextCursor"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn listing_preserves_prior_complete_cache_when_refresh_hits_page_limit() {
+        let mode = Arc::new(Mutex::new(0usize));
+        let mode_cb = mode.clone();
+        let (gw, shared, _) = mock_mcp_gateway(Duration::ZERO, move |c| match *mode_cb.lock() {
+            0 => json!({
+                "tools": [
+                    { "name": "cached_a", "inputSchema": { "type": "object" } },
+                    { "name": "cached_b", "inputSchema": { "type": "object" } }
+                ]
+            }),
+            _ => paged_response(9, c),
+        });
+
+        let first = run_op(&gw, "listing").await.expect("initial listing");
+        assert_eq!(first, vec!["cached_a", "cached_b"]);
+
+        *mode.lock() = 1;
+        let stale = run_op(&gw, "listing").await.expect("fallback listing");
+        assert_eq!(stale, vec!["cached_a", "cached_b"]);
+        let cached = shared.servers[0].state.lock().await;
+        let (_, stored) = cached
+            .listed
+            .as_ref()
+            .expect("complete listing kept in cache");
+        let stored_names: Vec<&str> = stored.iter().map(|t| t.tool.as_str()).collect();
+        assert_eq!(stored_names, vec!["cached_a", "cached_b"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_fails_on_repeated_cursor_cycle() {
+        let (gw, _, calls) = mock_mcp_gateway(DEFAULT_CACHE, |_| {
+            json!({
+                "tools": [{ "name": "loop_tool", "inputSchema": { "type": "object" } }],
+                "nextCursor": "same-cursor"
+            })
+        });
+        let err = run_op(&gw, "fetch").await.expect_err("cursor cycle errors");
+        assert!(err.contains("repeated"), "unexpected error: {err}");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }
