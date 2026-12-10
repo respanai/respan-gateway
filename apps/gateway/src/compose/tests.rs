@@ -1421,3 +1421,56 @@ async fn fireworks_answers_each_decision_contract_in_its_own() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
+    use axum::{Json, Router, extract::State, routing::post as route_post};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    type Captured = Arc<Mutex<Vec<Value>>>;
+    async fn fake(State(seen): State<Captured>, Json(body): Json<Value>) -> Json<Value> {
+        seen.lock().expect("capture").push(body);
+        let content = json!([{"type": "output_text", "text": "<0f>0<|box;x1=1|>"}]);
+        Json(json!({"object": "response", "status": "completed",
+            "output": [{"type": "message", "content": content}],
+            "usage": {"images_processed": 1}}))
+    }
+    let seen: Captured = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/v1/responses", route_post(fake))
+                .with_state(seen.clone()),
+        )
+        .into_future(),
+    );
+    let text = format!(
+        "providers = {{ meta = {{ formats = \"meta-segmentations\", base_url = \"http://{addr}/v1\", key = \"provider-secret\" }} }}\nformats = [\"meta-segmentations\", \"openai-responses\"]\n"
+    );
+    let gateway = resolve(&text).expect("gateway");
+    let image = json!({"type": "input_image", "image_url": "https://a.example/i.png"});
+    let content = json!([{"type": "input_text", "text": "dog"}, image]);
+    let body = json!({"model": "meta/sam-3.1", "metadata": {"mask_encoding": "one_bit"},
+        "input": [{"type": "message", "role": "user", "content": content}]});
+    let (resp, _) = serve(&gateway, post("/meta/v1/responses", body.to_string())).await;
+    let (status, _, answer) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{answer:?}");
+    let answer: Value = serde_json::from_slice(&answer.expect("response body")).expect("json");
+    assert_eq!(answer["usage"]["images_processed"], 1);
+    gateway.idle().await;
+    {
+        let captured = seen.lock().expect("capture");
+        let [call] = captured.as_slice() else {
+            panic!("one call: {captured:?}");
+        };
+        assert_eq!(call["model"], "sam-3.1");
+        assert_eq!(call["metadata"]["mask_encoding"], "one_bit");
+        assert_eq!(call["input"], body["input"]);
+    }
+    server.abort();
+}

@@ -54,12 +54,18 @@ Each vendor is in one of two tiers:
 | <img src="assets/vendors/empiriolabs.png" width="20" height="20" alt=""> | EmpirioLabs AI | `empiriolabs` | `EMPIRIOLABS_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, `openai-images`, `openai-embeddings`, `openai-speech`, `openai-realtime`, `decisions`, `empiriolabs-videos` |
 | <img src="assets/vendors/stepfun.svg" width="20" height="20" alt=""> | StepFun | `stepfun` | `STEPFUN_API_KEY` | `openai-chat`, `openai-speech`, `openai-transcriptions`, `openai-realtime-beta` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/primeintellect-dark.png"><img src="assets/vendors/primeintellect.png" width="20" height="20" alt=""></picture> | Prime Intellect | `primeintellect` | `PRIME_API_KEY` | `openai-chat`, `decisions` (its evaluations, at `/evaluations`) |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/morph-dark.svg"><img src="assets/vendors/morph.svg" width="20" height="20" alt=""></picture> | Morph | `morph` | `MORPH_API_KEY` | `openai-chat`, `decisions` (at `/systemone`) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/morph-dark.svg"><img src="assets/vendors/morph.svg" width="20" height="20" alt=""></picture> | Morph | `morph` | `MORPH_API_KEY` | `openai-chat`, `openai-transcriptions`, `decisions` (at `/systemone`) |
 | <img src="assets/vendors/deeprelay.svg" width="20" height="20" alt=""> | DeepRelay | `deeprelay` | `DEEPRELAY_API_KEY` | `openai-chat`, `openai-embeddings`, `openai-images`, `openai-videos` (a creation's `seconds` a number) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/bfl-dark.svg"><img src="assets/vendors/bfl.svg" width="20" height="20" alt=""></picture> | Black Forest Labs | `bfl` | `BFL_API_KEY` | `bfl-images`, `bfl-videos` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/elevenlabs-dark.svg"><img src="assets/vendors/elevenlabs.svg" width="20" height="20" alt=""></picture> | ElevenLabs | `elevenlabs` | `ELEVENLABS_API_KEY` | `elevenlabs-speech`, `elevenlabs-transcriptions` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/vidu-dark.svg"><img src="assets/vendors/vidu.svg" width="20" height="20" alt=""></picture> | Vidu | `vidu` | `VIDU_API_KEY` | `vidu-videos` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/runway-dark.svg"><img src="assets/vendors/runway.svg" width="20" height="20" alt=""></picture> | Runway | `runway` | `RUNWAYML_API_SECRET` | `runway-images`, `runway-videos` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/ideogram-dark.svg"><img src="assets/vendors/ideogram.svg" width="20" height="20" alt=""></picture> | Ideogram | `ideogram` | `IDEOGRAM_API_KEY` | `ideogram-images` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/phonic-dark.svg"><img src="assets/vendors/phonic.svg" width="20" height="20" alt=""></picture> | Phonic | `phonic` | `PHONIC_API_KEY` | `phonic-sts` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/groq-dark.svg"><img src="assets/vendors/groq.svg" width="20" height="20" alt=""></picture> | Groq | `groq` | `GROQ_API_KEY` | `openai-chat`, `openai-transcriptions`, `openai-speech` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/cerebras-dark.svg"><img src="assets/vendors/cerebras.svg" width="20" height="20" alt=""></picture> | Cerebras | `cerebras` | `CEREBRAS_API_KEY` | `openai-chat` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/concentrate-dark.svg"><img src="assets/vendors/concentrate.svg" width="20" height="20" alt=""></picture> | Concentrate | `concentrate` | `CONCENTRATE_API_KEY` | `openai-chat`, `openai-responses`, `decisions` (at `/systemone`), `openai-decisions` |
+| | Subquadratic | `subquadratic` | `SUBQUADRATIC_API_KEY` | `openai-chat`, `openai-responses`, `decisions` (at `/systemone`) |
 
 These tables are kept by hand: a vendor added to `ALL` in
 [`crates/vendors`](../crates/vendors/README.md), or a format added to a
@@ -86,6 +92,59 @@ xAI's images take no `size`: it is sent as the nearest `aspect_ratio` xAI
 draws (within 5%, else 400) and a `resolution`, `2k` above 1024 pixels on the
 long side, else `1k`. xAI takes no form, so an edit's images are sent in JSON
 as data URLs of their bytes.
+
+## Provider settings from OpenAI clients
+
+A client of `openai-speech`, `openai-transcriptions` or `openai-videos` can
+set what only one provider has in a top-level `provider` field, as OpenRouter
+takes it: `{"options": {"<vendor id>": {"<key>": <value>}}}`, each vendor by
+its id in the tables above. A call to a provider of that vendor carries those
+settings, where its format says; another vendor's are ignored. A form's
+`provider` is the same object as JSON text.
+
+```json
+{
+  "model": "speech-2.8-hd",
+  "input": "Hello",
+  "voice": "English_expressive_narrator",
+  "provider": {"options": {"minimax": {"pitch": 3, "language_boost": "English"}}}
+}
+```
+
+Each format lets through only the keys below. Any other key for the vendor
+the call goes to, or a key whose field the gateway already maps from the
+request (a `size`, `seconds`, `voice` or `language`), is refused, 400, naming
+`provider.options.<vendor>.<key>`. A setting a typed field of the request
+covers, such as a video's size, is set by that field only.
+
+| Format | Vendor id | Keys |
+| --- | --- | --- |
+| `minimax-speech` | `minimax` | `vol`, `pitch`, `emotion` (in `voice_setting`), `language_boost`, `pronunciation_dict`, `text_normalization_mode`, `voice_modify` |
+| `minimax-videos` | `minimax` | `extra` |
+| `dashscope-transcriptions` | `qwen` | `asr_options` (an object, joined field by field to the `language` the request gave) |
+| `dashscope-videos` | `qwen` | `prompt_extend`, `watermark`, `shot_type` (in `parameters`) |
+| `dashscope-speech` | `qwen` | none |
+| `gemini-speech` | `gemini` | none |
+| `zai-videos` | `zai` | `fps`, `quality` |
+| `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
+| `empiriolabs-videos` | `empiriolabs` | `mode` |
+| `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
+| `bfl-videos` | `bfl` | `safety_tolerance` |
+| `elevenlabs-speech` | `elevenlabs` | `stability`, `similarity_boost`, `style`, `use_speaker_boost` (in `voice_settings`), `language_code`, `seed`, `previous_text`, `next_text`, `apply_text_normalization` |
+| `elevenlabs-transcriptions` | `elevenlabs` | `diarize`, `num_speakers`, `tag_audio_events`, `timestamps_granularity` |
+| `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
+| `runway-images` | `runway` | `contentModeration` |
+| `runway-videos` | `runway` | `contentModeration`, `videoUri` |
+| `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
+| `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
+
+`provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,
+`openai-transcriptions`, `openai-images`, `openai-videos`, `openai-embeddings`,
+at OpenAI or any vendor, a dialect of it included) never sends it on, whatever
+the vendor, so no setting for another provider leaves the gateway. Such a
+vendor already receives the request's other extra fields at the top level, so
+it needs no entry of its own. OpenRouter is the one exception: `provider` is its
+own field and is sent as it is.
 
 ## Base URLs
 
@@ -137,6 +196,14 @@ Qwen's Omni Realtime models speak it too, at
 `wss://dashscope-intl.aliyuncs.com/api-ws/v1`. It hears PCM at 16 kHz, which
 the user's audio is converted to, and speaks it at 24 kHz; a session names
 neither format to it.
+Qwen-Audio-Live speaks `dashscope-live`, DashScope's Live API, only at a
+workspace's own domain, so it is a provider of its own, with that format
+and base URL, `wss://<workspace>.ap-southeast-1.maas.aliyuncs.com/api-ws/v1`:
+the key a bearer token and the service, such as `qwen-audio-3.1-live`, at
+`?model=`, its clients speaking `openai-live` or `openai-realtime`. The
+speech model that talks is `qwen-audio-3.1-realtime-flash`, tasks are
+delegated to the client unless the session says otherwise, and it hears
+and speaks as Qwen's Realtime does.
 Perplexity's Agent API speaks `openai-responses` at
 `https://api.perplexity.ai/v1`; its models are named `<vendor>/<model>`,
 such as `openai/gpt-5.6-sol`. Its `decisions` are at the same base, and
@@ -162,6 +229,31 @@ video generation, which its
 OpenAI-compatible endpoint does not serve), take its region's API with the
 version, `https://dashscope-intl.aliyuncs.com/api/v1`, the key a bearer token.
 
+Black Forest Labs' formats, `bfl-images` (FLUX image generation and editing)
+and `bfl-videos` (FLUX 3 video), take its API with the
+version, `https://api.bfl.ai/v1`, the key in `x-key`. Each model is an
+endpoint below it, and a task is polled at the host of the region that runs
+it, which its answer names, without the key.
+
+ElevenLabs' formats, `elevenlabs-speech` (speech synthesis) and
+`elevenlabs-transcriptions` (Scribe speech recognition), take its API with
+the version, `https://api.elevenlabs.io/v1`, or a residency host's, the key
+in `xi-api-key`. A speech request's `voice` is an ElevenLabs voice id.
+
+Vidu's format, `vidu-videos` (its video generation from a prompt or from an
+image), takes its API with the version, `https://api.vidu.com/ent/v2`, the
+key after `Token` in `Authorization`.
+
+Runway's formats, `runway-images` (Gen-4 image generation) and
+`runway-videos` (its video generation and editing), take its API with the
+version, `https://api.dev.runwayml.com/v1`, the key a bearer token. Every
+call names the API's own version, `X-Runway-Version: 2024-11-06`.
+
+Ideogram's format, `ideogram-images` (image generation and editing), takes
+its API with the version, `https://api.ideogram.ai/v2`, the key in
+`Api-Key`. Each model is an endpoint below it, and a generation is polled
+there by its id.
+
 Z.ai's formats, its OpenAI-compatible ones and `zai-videos` (CogVideoX
 video generation), take its international site's API with the version,
 `https://api.z.ai/api/paas/v4`, the key a bearer token. Its transcriptions
@@ -172,7 +264,8 @@ DeepRelay's formats take its API with the version, `https://api.deeprelay.ai/v1`
 the key a bearer token. Its videos take a creation's `seconds` as a number,
 not OpenAI's string, and end `cancelled` or `expired`, read as `failed`.
 
-Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`) takes
+Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`) and
+`meta-segmentations` (its Segment Anything models at `/responses`) take
 its API with the version, `https://api.meta.ai/v1`, the key a bearer token.
 
 Respan's formats sit under one API, `https://api.respan.ai/api`:

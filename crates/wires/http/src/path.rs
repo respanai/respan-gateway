@@ -105,9 +105,45 @@ pub fn set_path(head: &mut RequestHead, path: &str) -> Result<(), Fault> {
     Ok(())
 }
 
+/// The mark of a call that names its own location ([`set_location`]), in
+/// its head's extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Located;
+
+/// Set a call's whole URL, a location its provider named, such as a job's
+/// polling URL at another host, in place of a path below the transport's
+/// base. A transport sends it only where its format's redirects may go
+/// ([`Reach::Http`](crate::Reach::Http)), without the key if it leaves the
+/// base's origin. `Err` with `upstream` if `url` has no scheme and host.
+pub fn set_location(head: &mut RequestHead, url: &str) -> Result<(), Fault> {
+    let whole = |uri: &http::Uri| uri.scheme().is_some() && uri.host().is_some();
+    let uri = url.parse::<http::Uri>().ok().filter(whole);
+    head.uri =
+        uri.ok_or_else(|| Fault::upstream("the provider named a location that is no URL"))?;
+    head.extensions.insert(Located);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_location_is_a_whole_url_and_marks_its_call() {
+        let mut call = head(http::Method::GET, "/");
+        set_location(&mut call, "https://eu1.api.example/v1/result?id=7").expect("a URL");
+        assert_eq!(call.uri.host(), Some("eu1.api.example"));
+        assert_eq!(
+            call.uri.path_and_query().map(|p| p.as_str()),
+            Some("/v1/result?id=7")
+        );
+        assert_eq!(call.extensions.get::<Located>(), Some(&Located));
+        for url in ["/v1/result", "eu1.api.example", "https://", ""] {
+            let mut call = head(http::Method::GET, "/");
+            assert!(set_location(&mut call, url).is_err(), "{url}");
+            assert_eq!(call.extensions.get::<Located>(), None, "{url}");
+        }
+    }
 
     fn head(method: http::Method, uri: &str) -> RequestHead {
         let req = http::Request::builder().method(method).uri(uri).body(());

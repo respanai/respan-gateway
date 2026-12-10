@@ -24,8 +24,8 @@
 //! `systemInstruction` is a leading system message; `tools` are the function
 //! declarations, their `parameters` (or `parametersJsonSchema`) JSON Schema;
 //! `toolConfig` gives the tool choice;
-//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, stop
-//! sequences, structured output (`responseMimeType` with a schema) and
+//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, `seed`,
+//! stop sequences, structured output (`responseMimeType` with a schema) and
 //! `thinkingConfig`: `thinkingLevel` is an effort, `thinkingBudget` a token
 //! budget (`0` is off), `includeThoughts` the summary. A `thinkingBudget`
 //! beside a `thinkingLevel`, or a dynamic one (`-1`), stays native.
@@ -101,7 +101,7 @@ use std::marker::PhantomData;
 use decode::GeminiDecoder;
 use encode::{EventStream, JsonArray, ResponseFields, part_of};
 use request::{
-    effort_thinking, read_config, read_messages, read_tools, sign_calls, split_system,
+    effort_thinking, fit_call, read_config, read_messages, read_tools, sign_calls, split_system,
     write_config, write_messages, write_tools,
 };
 pub use request::{media_part, needs_signatures};
@@ -375,6 +375,14 @@ impl Schema for GeminiGenerate {
         read_messages(v, &mut chat)?;
         read_tools(v, &mut chat);
         read_config(v, &mut chat);
+        // Gemini's tiers, by OpenAI's names, as the kind says them.
+        let tier = |t: &Value| match t.as_str()? {
+            "standard" => Some("default".to_owned()),
+            tier @ ("flex" | "priority") => Some(tier.to_owned()),
+            _ => None,
+        };
+        chat.options.service_tier =
+            crate::schema::take_native::<Self, _>(&mut chat.native, "serviceTier", tier);
         Ok(chat)
     }
 
@@ -391,6 +399,13 @@ impl Schema for GeminiGenerate {
         v.insert("contents".into(), contents.into());
         write_tools(chat, &mut v)?;
         write_config(chat, &mut v)?;
+        // WARN: a tier Gemini has no name for, such as `auto` or `scale`, is dropped.
+        let tier = match chat.options.service_tier.as_deref() {
+            Some("default") => Some("standard"),
+            Some(tier @ ("flex" | "priority")) => Some(tier),
+            _ => None,
+        };
+        set(&mut v, "serviceTier", tier.map(Into::into));
         Ok(v)
     }
 
@@ -451,9 +466,12 @@ impl Schema for GeminiGenerate {
     }
 
     /// A client of another format names its reasoning by an effort: Gemini
-    /// thinks as its model does for it (`effort_thinking`).
+    /// thinks as its model does for it (`effort_thinking`), and is sent only
+    /// what it takes (`fit_call`).
     fn translated(input: &Input, v: &mut Map<String, Value>) {
-        effort_thinking(input.model.as_deref().unwrap_or_default(), v);
+        let model = input.model.as_deref().unwrap_or_default();
+        effort_thinking(model, v);
+        fit_call(model, v);
     }
 
     fn error_body(fault: &Fault) -> Value {

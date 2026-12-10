@@ -12,14 +12,24 @@
 //! - [`minimax`]: MiniMax's video generation and speech synthesis, on its
 //!   own API.
 //! - [`openrouter`]: OpenRouter's video generation.
+//! - [`bfl`]: Black Forest Labs' FLUX image generation, each a task run to
+//!   its end, and its video generation as jobs.
+//! - [`runway`]: Runway's image generation, each a task run to its end, and
+//!   its video generation as jobs.
+//! - [`ideogram`]: Ideogram's image generation, each a generation run to
+//!   its end.
 //! - [`dashscope`]: Alibaba Cloud Model Studio's speech synthesis,
 //!   recognition, image generation and video generation, on DashScope's own
 //!   API.
+//! - [`elevenlabs`]: ElevenLabs' speech synthesis and recognition, on its
+//!   own API.
 //! - [`together`]: Together's video generation.
 //! - [`empiriolabs`]: EmpirioLabs AI's video generation, and its images'
 //!   jobs.
 //! - [`zai`]: Z.ai's video generation.
-//! - [`meta`]: Meta's speech recognition.
+//! - [`vidu`]: Vidu's video generation.
+//! - [`meta`]: Meta's speech recognition, and its Segment Anything models
+//!   through `responses`.
 //!
 //! A vendor's departures from one of them are its dialect of it, laid over
 //! it ([`respan_gateway_http::dialect`]).
@@ -29,17 +39,23 @@ use respan_gateway_http::native::Json;
 use serde_json::{Map, Value};
 
 pub mod bedrock;
+pub mod bfl;
 pub mod cohere;
 pub mod dashscope;
 mod edge;
+pub mod elevenlabs;
 pub mod empiriolabs;
 pub mod gemini;
+pub mod ideogram;
 pub mod meta;
 pub mod minimax;
 mod multipart;
 pub mod openai;
 pub mod openrouter;
+mod options;
+pub mod runway;
 pub mod together;
+pub mod vidu;
 pub mod zai;
 
 pub use edge::named_aspect;
@@ -56,7 +72,10 @@ pub const JOB_IDS: &[(&str, &str)] = &[
     (empiriolabs::EmpirioLabsVideos::NAME, empiriolabs::PREFIX),
     (dashscope::DashScopeVideos::NAME, dashscope::videos::PREFIX),
     (zai::ZaiVideos::NAME, zai::PREFIX),
+    (bfl::BflVideos::NAME, bfl::videos::PREFIX),
+    (runway::RunwayVideos::NAME, runway::videos::PREFIX),
     (minimax::MiniMaxVideos::NAME, minimax::videos::PREFIX),
+    (vidu::ViduVideos::NAME, vidu::PREFIX),
 ];
 
 /// What the video format named `format` starts its jobs' ids with, which
@@ -102,11 +121,20 @@ impl Natives for gemini::GeminiTranscriptions {}
 impl Natives for gemini::GeminiOmni {}
 impl Natives for minimax::MiniMaxVideos {}
 impl Natives for openrouter::OpenRouterVideos {}
+impl Natives for bfl::BflImages {}
+impl Natives for bfl::BflVideos {}
+impl Natives for runway::RunwayImages {}
+impl Natives for runway::RunwayVideos {}
+impl Natives for ideogram::IdeogramImages {}
 impl Natives for dashscope::DashScopeImages {}
 impl Natives for dashscope::DashScopeSpeech {}
 impl Natives for dashscope::DashScopeTranscriptions {}
 impl Natives for dashscope::DashScopeVideos {}
 impl Natives for minimax::MiniMaxSpeech {}
+impl Natives for elevenlabs::ElevenLabsSpeech {}
+impl Natives for elevenlabs::ElevenLabsTranscriptions {}
 impl Natives for together::TogetherVideos {}
 impl Natives for zai::ZaiVideos {}
+impl Natives for vidu::ViduVideos {}
 impl Natives for meta::MetaTranscriptions {}
+impl Natives for meta::MetaSegmentations {}

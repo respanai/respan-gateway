@@ -12,7 +12,8 @@ use http::{HeaderMap, Method, StatusCode, Uri};
 use http_body_util::BodyExt;
 use respan_gateway_core::Fault;
 
-use respan_gateway_http::call::{CONNECT_TIMEOUT, MAX_BODY, invalid, own_headers};
+use respan_gateway_http::call::{CONNECT_TIMEOUT, MAX_BODY, credentials, invalid, own_headers};
+use respan_gateway_http::path::Located;
 use respan_gateway_http::rules::{is_connection_header, remove_if};
 use respan_gateway_http::{Body, ProviderIo, Sent};
 use respan_gateway_http::{call::is_credential, call::prepare_call, call::strip_origin_headers};
@@ -30,7 +31,9 @@ const REDIRECTS: usize = 5;
 type Allow = dyn Fn(&Uri) -> bool + Send + Sync;
 
 /// Reaches one provider over HTTP(S) at a base URL, which each call's path
-/// extends, sharing one connection pool. It prepares
+/// extends, sharing one connection pool. A call that names its own location
+/// ([`Located`]) goes there instead, if redirects may
+/// ([`follow_redirects`](Self::follow_redirects)). It prepares
 /// a call ([`prepare_call`]) and strips the response
 /// ([`strip_origin_headers`]). It sets no timeout on an answer: timing is
 /// [`watchdog`](respan_gateway_http::call::watchdog)'s.
@@ -106,7 +109,10 @@ impl HttpTransport {
     /// accepts, up to 5 in a row; any other answer is the client's to follow.
     /// A call that leaves its origin leaves its credentials behind: its
     /// `Authorization`, `Cookie` and every header or query parameter that
-    /// names a key, token or secret.
+    /// names a key, token or secret. A `GET` or `HEAD` call that names its
+    /// own location ([`Located`]) is sent to one `allow` accepts, with the
+    /// transport's headers at the base's origin and, at another, without
+    /// them or any credential of its own; any other fails `upstream`.
     pub fn follow_redirects(
         mut self,
         allow: impl Fn(&Uri) -> bool + Send + Sync + 'static,
@@ -117,7 +123,10 @@ impl HttpTransport {
 
     /// Send an encoded call and return its response.
     pub async fn send(&self, mut call: http::Request<Body>) -> Sent {
-        prepare_call(&mut call, &self.base, &self.headers)?;
+        match call.extensions().get::<Located>() {
+            Some(Located) => self.locate(&mut call)?,
+            None => prepare_call(&mut call, &self.base, &self.headers)?,
+        }
         let (mut parts, body) = call.into_parts();
         let no_body = !body.is_streaming() && body.full_bytes().is_none_or(|b| b.is_empty());
         let reads = matches!(parts.method, Method::GET | Method::HEAD);
@@ -173,6 +182,25 @@ impl HttpTransport {
             .map(|body| Body::stream(body.map_err(broke).into_data_stream()));
         strip_origin_headers(resp.headers_mut());
         Ok((resp, None))
+    }
+
+    /// Make `call`, which names its own location, the request sent there:
+    /// its keys decided as any call's at the base's origin, and left behind
+    /// at another.
+    fn locate(&self, call: &mut http::Request<Body>) -> Result<(), Fault> {
+        let reads = matches!(*call.method(), Method::GET | Method::HEAD);
+        let allowed = self.follow.as_ref().is_some_and(|allow| allow(call.uri()));
+        if !(reads && allowed) {
+            return Err(Fault::upstream(
+                "the provider named a location its calls do not go to",
+            ));
+        }
+        let base = self.base.parse::<Uri>().map_err(invalid)?;
+        match origin(call.uri()) == origin(&base) {
+            true => credentials(call, &self.headers),
+            false => leave_origin(call.headers_mut()),
+        }
+        Ok(())
     }
 
     /// A provider factory sharing this client's pool and configuration.
@@ -257,6 +285,58 @@ fn leave_origin(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderValue;
+    use http::header::AUTHORIZATION;
+
+    /// A `method` call that names `url` as its location, carrying a key of
+    /// its own.
+    fn located(method: Method, url: &str) -> http::Request<Body> {
+        let (mut head, body) = http::Request::new(Body::full("")).into_parts();
+        head.method = method;
+        head.headers
+            .insert("x-api-key", HeaderValue::from_static("own"));
+        respan_gateway_http::path::set_location(&mut head, url).expect("a URL");
+        http::Request::from_parts(head, body)
+    }
+
+    #[test]
+    fn a_located_call_goes_where_redirects_may_and_leaves_its_key_at_another_origin() {
+        let key = HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer k"))]);
+        let regions = |uri: &Uri| uri.host().is_some_and(|h| h.ends_with(".api.example"));
+        let transport = HttpTransport::new("https://api.example/v1")
+            .and_then(|t| t.with_headers(key))
+            .expect("a transport");
+        let mut call = located(Method::GET, "https://eu1.api.example/v1/result?id=7");
+        assert!(
+            transport.locate(&mut call).is_err(),
+            "no location is allowed"
+        );
+
+        let transport = transport.follow_redirects(regions);
+        transport.locate(&mut call).expect("allowed");
+        assert_eq!(call.uri(), "https://eu1.api.example/v1/result?id=7");
+        assert!(call.headers().is_empty(), "another origin gets no key");
+
+        let mut call = located(Method::GET, "https://api.example/v2/result?id=7");
+        assert!(transport.locate(&mut call).is_err(), "not a region");
+        let mut call = located(Method::POST, "https://eu1.api.example/v1/result");
+        assert!(transport.locate(&mut call).is_err(), "only a read");
+    }
+
+    #[test]
+    fn a_located_call_at_the_bases_origin_carries_the_transports_key() {
+        let key = HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer k"))]);
+        let transport = HttpTransport::new("https://api.example/v1")
+            .and_then(|t| t.with_headers(key))
+            .expect("a transport")
+            .follow_redirects(|uri| uri.host() == Some("api.example"));
+        let mut call = located(Method::GET, "https://api.example/v2/result?id=7");
+        transport.locate(&mut call).expect("allowed");
+        assert_eq!(call.uri(), "https://api.example/v2/result?id=7");
+        let sent = call.headers().get(AUTHORIZATION).map(HeaderValue::as_bytes);
+        assert_eq!(sent, Some(&b"Bearer k"[..]));
+        assert!(call.headers().get("x-api-key").is_none());
+    }
 
     fn answer(body: impl Into<Bytes>) -> http::Response<Body> {
         http::Response::new(Body::full(body))

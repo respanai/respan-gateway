@@ -11,7 +11,10 @@
 //!   `thinking` block opens a [`Block::Text`], [`Block::ToolCall`] or
 //!   [`Block::Reasoning`]; `text_delta`, `input_json_delta` and
 //!   `thinking_delta` are its deltas, and `content_block_stop` its end. A
-//!   whole body's blocks are the same events, one delta each.
+//!   whole body's blocks are the same events, one delta each. A
+//!   `thinking_delta` that says more than its text (`estimated_tokens`, the
+//!   progress of thinking that is not shown) is also an
+//!   [`Output::BlockNative`] of the event without the text.
 //! - `message_delta`'s `stop_reason` is the [`Output::Finish`]; `usage` of
 //!   `message_start` and `message_delta` are [`Output::Usage`] increments.
 //! - A block's fields the kind has no place for are its
@@ -52,7 +55,8 @@ use crate::schema::{
     sealed, set, stop_json, unsupported_fields, unwritable_content, usage_extra,
 };
 use respan_gateway_conversation::{
-    Assembled, AssembledItem, Block, Content, Finish, Input, Message, Output, Role, Usage,
+    Assembled, AssembledItem, Block, CacheMark, Content, Finish, Input, Message, Output, Role,
+    Usage,
 };
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
@@ -63,7 +67,9 @@ use std::marker::PhantomData;
 
 use decode::AnthropicDecoder;
 use encode::EventStream;
-pub(crate) use request::{effort_name, effort_thinking, fit_thinking, write_thinking};
+pub(crate) use request::{
+    effort_name, effort_thinking, fit_effort, fit_sampling, fit_thinking, write_thinking,
+};
 use request::{
     ran_steps, read_effort, read_output, read_thinking, read_tools_of, signed, write_output,
     write_tools,
@@ -157,6 +163,7 @@ const KNOWN: &[&str] = &[
     "max_tokens",
     "temperature",
     "top_p",
+    "top_k",
     "stop_sequences",
     "stream",
     "metadata",
@@ -244,10 +251,32 @@ impl Schema for AnthropicMessages {
     const OWN: &'static [&'static str] = &["metadata", "output_config", "thinking"];
     type Decoding = AnthropicDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        let field = match mark {
+            CacheMark::Default => json!({ "type": "ephemeral" }),
+            CacheMark::Long => json!({ "type": "ephemeral", "ttl": "1h" }),
+            _ => return None,
+        };
+        Some(("cache_control", field))
+    }
+
+    /// A lifetime it spells out that is its default stays the part's own.
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        let key = "cache_control";
+        [CacheMark::Default, CacheMark::Long]
+            .into_iter()
+            .find(|mark| Self::cache_field(*mark).is_some_and(|(_, f)| fields.get(key) == Some(&f)))
+            .map(|mark| (key, mark))
+    }
+
     /// A client of another format names its reasoning by an effort alone:
-    /// Claude thinks as its model does for it (`effort_thinking`).
+    /// Claude thinks as its model does for it (`effort_thinking`), to an
+    /// effort it has (`fit_effort`), and is sent only the sampling it takes
+    /// (`fit_sampling`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         effort_thinking(v);
+        fit_effort(v);
+        fit_sampling(v);
     }
 
     /// Claude is sent only the thinking its model takes (`fit_thinking`).
@@ -294,6 +323,7 @@ impl Schema for AnthropicMessages {
         chat.options.max_output_tokens = v["max_tokens"].as_u64();
         chat.options.temperature = v["temperature"].as_f64();
         chat.options.top_p = v["top_p"].as_f64();
+        chat.options.top_k = v["top_k"].as_u64();
         chat.options.stop = v["stop_sequences"]
             .as_array()
             .into_iter()
@@ -327,6 +357,7 @@ impl Schema for AnthropicMessages {
         read_output(v, &mut chat);
         read_thinking(&mut chat);
         read_effort(&mut chat);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 
@@ -367,9 +398,14 @@ impl Schema for AnthropicMessages {
         v.insert("messages".into(), messages.into());
         set(&mut v, "temperature", temperature.map(Into::into));
         set(&mut v, "top_p", top_p.map(Into::into));
+        set(&mut v, "top_k", o.top_k.map(Into::into));
         set(&mut v, "stop_sequences", stop_json(&chat.options.stop));
         let mut metadata = Value::Object(Map::new());
-        if let Some(user) = &chat.user {
+        if let Some(user) = chat
+            .user
+            .as_ref()
+            .or(chat.options.safety_identifier.as_ref())
+        {
             metadata["user_id"] = user.as_str().into();
         }
         if let Some(more) = Self::fields(&chat.native)
@@ -588,6 +624,14 @@ fn usage_body(u: &Usage, native: &Map<String, Value>) -> Value {
     if written > 0 {
         body["cache_creation_input_tokens"] = json!(written);
     }
+    // A usage read in this format says its own lifetimes, in `native`.
+    let long = u.cache_write_long_input_tokens.min(written);
+    if long > 0 {
+        body["cache_creation"] = json!({
+            "ephemeral_5m_input_tokens": written - long,
+            "ephemeral_1h_input_tokens": long,
+        });
+    }
     if u.reasoning_tokens > 0 {
         body["output_tokens_details"] = json!({ "thinking_tokens": u.reasoning_tokens });
     }
@@ -619,6 +663,8 @@ fn usage_of(u: &Value) -> Result<Usage, Fault> {
         usage.input_tokens = input.saturating_add(cached).saturating_add(written);
         usage.cached_input_tokens = cached;
         usage.cache_write_input_tokens = written;
+        let long = count(u.pointer("/cache_creation/ephemeral_1h_input_tokens"))?;
+        usage.cache_write_long_input_tokens = long.unwrap_or(0).min(written);
     }
     usage.output_tokens = n("output_tokens")?.unwrap_or(0);
     let thinking = u.pointer("/output_tokens_details/thinking_tokens");

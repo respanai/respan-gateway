@@ -10,6 +10,7 @@ export type Kind =
   | "embedding"
   | "rerank"
   | "decision"
+  | "segmentation"
   | "video"
   | "mcp"
   | "passthrough";

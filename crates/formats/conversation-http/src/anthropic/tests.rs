@@ -257,6 +257,19 @@ fn stream_usage_is_counted_once_and_thinking_is_reasoning() {
 }
 
 #[test]
+fn a_thinking_delta_of_progress_alone_is_written_as_it_was_read() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
+    let open = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
+    let progress = json!({ "type": "thinking_delta", "thinking": "", "estimated_tokens": 50 });
+    let event = json!({ "type": "content_block_delta", "index": 0, "delta": progress });
+    let said = format!("event: content_block_delta\ndata: {event}\n\n");
+    let out = decode(&[start, open, &said]);
+    assert!(!out.contains(&Output::reasoning(0, "")));
+    let stream = stream_of(&out).expect("writable");
+    assert!(stream_events(&stream).contains(&event));
+}
+
+#[test]
 fn an_event_it_cannot_read_is_content_filters_see() {
     let out = decode(&[
         "event: future\ndata: {\"type\":\"future\",\"text\":\"secret\"}\n\n",
@@ -378,18 +391,56 @@ fn a_system_prompt_with_cache_markers_is_written_as_it_is() {
     // Edited elsewhere, it is as it was.
     let edited = written(body.clone(), |c| c.messages[1].content = vec!["HI".into()]);
     assert_eq!(edited.map(|v| v["system"].clone()).ok(), Some(system));
-    // A part with a marker is text, with the marker in its own native.
+    // A part with a marker is text, with the kind's cache mark.
     let chat = AnthropicMessages.decode_json(&body).expect("read");
     assert!(chat.messages[0].is_plain());
-    let Content::Text { text, native, .. } = &chat.messages[0].content[0] else {
+    let Content::Text { text, cache, .. } = &chat.messages[0].content[0] else {
         panic!("{:?}", chat.messages[0].content);
     };
     assert_eq!(text, "the repo");
     assert_eq!(
-        AnthropicMessages::fields(native).get("cache_control"),
-        Some(&json!({ "type": "ephemeral" }))
+        *cache,
+        Some(respan_gateway_conversation::CacheMark::Default)
+    );
+    // Which OpenAI's formats say as a breakpoint, and Gemini not at all.
+    let chat_sent = OpenAiChat.encode_request(&chat).expect("chat");
+    assert_eq!(
+        chat_sent["messages"][0]["content"][0]["prompt_cache_breakpoint"],
+        json!({ "mode": "explicit" })
     );
     assert_eq!(chat.messages[0].content[1], Content::from("be brief"));
+}
+
+#[test]
+fn a_cache_mark_reaches_only_a_gpt_that_takes_breakpoints() {
+    let mark = json!({ "mode": "explicit" });
+    let cases = [
+        ("gpt-5.6", true),
+        ("gpt-6.2-mini", true),
+        ("gpt-5.5", false),
+        ("gpt-5-mini", false),
+        ("gpt-4.1", false),
+        ("gpt-4o", false),
+        ("gpt-4o-mini", false),
+        ("m", true),
+    ];
+    for (model, kept) in cases {
+        let part = json!({ "type": "text", "text": "the repo",
+            "cache_control": { "type": "ephemeral" } });
+        let body = json!({ "max_tokens": 5,
+            "messages": [{ "role": "user", "content": [part] }] });
+        let mut chat = AnthropicMessages.decode_json(&body).expect("read");
+        chat.model = Some(model.into());
+        let mut sent = OpenAiChat.encode_request(&chat).expect("chat");
+        OpenAiChat::translated(&chat, &mut sent);
+        let said = &sent["messages"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+        let responses = crate::responses::OpenAiResponses;
+        let mut sent = responses.encode_request(&chat).expect("responses");
+        crate::responses::OpenAiResponses::translated(&chat, &mut sent);
+        let said = &sent["input"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+    }
 }
 
 #[test]
@@ -1071,18 +1122,26 @@ fn every_output_effort_is_the_kinds_and_reaches_openai() {
             Some(json!(name))
         );
     }
-    // `max` is Anthropic's own: written back, dropped by OpenAI.
+    // `max` reaches Responses as it is, and Chat, which has none, as `xhigh`.
     let v = json!({ "model": "m", "max_tokens": 64, "output_config": { "effort": "max" },
         "messages": [{ "role": "user", "content": "hi" }] });
     let chat = AnthropicMessages.decode_json(&v).expect("read");
-    assert!(chat.options.reasoning.is_none());
+    assert!(chat.native.is_empty());
     let back = AnthropicMessages.encode_request(&chat).map(Value::from);
     assert_eq!(
         back.ok().map(|v| v["output_config"].clone()),
         Some(json!({ "effort": "max" }))
     );
     let sent = OpenAiChat.encode_request(&chat).map(Value::from);
-    assert!(sent.is_ok_and(|v| v.get("reasoning_effort").is_none()));
+    assert_eq!(
+        sent.ok().map(|v| v["reasoning_effort"].clone()),
+        Some(json!("xhigh"))
+    );
+    let responses = crate::responses::OpenAiResponses.encode_request(&chat);
+    assert_eq!(
+        responses.ok().map(|v| Value::from(v)["reasoning"].clone()),
+        Some(json!({ "effort": "max" }))
+    );
 }
 
 #[test]

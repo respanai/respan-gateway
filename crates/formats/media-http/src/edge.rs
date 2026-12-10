@@ -119,6 +119,11 @@ const POLL: Duration = Duration::from_secs(2);
 pub(crate) enum Step<O> {
     /// A job not ended, by its id as its video format gives it.
     Wait(String),
+    /// A job not ended, by its id, and what its making already said, such
+    /// as its usage, given after its outputs.
+    Made(String, Vec<O>),
+    /// The job last named, not ended.
+    Pending,
     /// Its outputs.
     Done(Vec<O>),
 }
@@ -143,7 +148,8 @@ pub(crate) fn job_in(
 /// The provider edge of `format`, whose provider may run a call as a job,
 /// run to its end within the call: `call` is its call and `read` reads
 /// each answer, the call's and a poll's alike. A job not ended is polled
-/// with `poll`, its video format's call, after a rest, until one is; a
+/// with `poll`, its video format's call, after a rest, until one is, and
+/// what its making said beside it ([`Step::Made`]) follows its outputs; a
 /// client that leaves ends the polling. Nothing times the wait but each
 /// call's own transport.
 pub(crate) fn bind_waited<I, O>(
@@ -157,26 +163,52 @@ where
     I: Clone + Send + Sync + 'static,
     O: Clone + Send + Sync + 'static,
 {
+    bind_waited_with(io, format, read_provider_error, call, poll, read)
+}
+
+/// [`bind_waited`], each call's failure read by `refusal`.
+pub(crate) fn bind_waited_with<I, O>(
+    io: ProviderIo,
+    format: &'static str,
+    refusal: fn(http::Response<Bytes>) -> Fault,
+    call: impl FnOnce(&mut RequestHead, &I) -> Result<Box<dyn Encoder<I>>, Fault> + Send + 'static,
+    poll: JobCall,
+    read: fn(Bytes) -> Result<Step<O>, Fault>,
+) -> Connection<O, I>
+where
+    I: Clone + Send + Sync + 'static,
+    O: Clone + Send + Sync + 'static,
+{
     let more = io.another();
-    let (opening, sink) = bind_provider(io, format, call, move |_, _| steps(read));
+    let (opening, sink) = bind_provider_with(io, format, refusal, call, move |_, _| steps(read));
     let opening = async move {
         let mut answer = opening.await?;
+        let (mut job, mut said) = (None, Vec::new());
         loop {
             if let Some(fault) = answer.refusal() {
                 return Ok(EventStream::refused(fault.clone()));
             }
             let step = answer.next().await;
             let step = step.ok_or_else(|| Fault::upstream("the provider answered nothing"))??;
-            let id = match step {
+            match step {
                 Step::Done(outputs) => {
-                    let outputs = futures::stream::iter(outputs.into_iter().map(Ok));
-                    return Ok(EventStream::stream(outputs));
+                    let outputs = outputs.into_iter().chain(said).map(Ok);
+                    return Ok(EventStream::stream(futures::stream::iter(outputs)));
                 }
-                Step::Wait(id) => id,
-            };
+                Step::Wait(id) => job = Some(id),
+                Step::Made(id, more) => {
+                    job = Some(id);
+                    said.extend(more);
+                }
+                Step::Pending => {}
+            }
+            let named = || Fault::upstream("the provider's answer names no job");
+            let id = job.clone().ok_or_else(named)?;
             tokio::time::sleep(POLL).await;
             let (polled, mut sink) =
-                bind_provider(more.another(), format, poll, move |_, _| steps(read));
+                bind_provider_with(more.another(), format, refusal, poll, move |_, _| {
+                    steps(read)
+                });
             let mut retrieve = EventStream::single(video::Input::Retrieve { id });
             sink.prepare(&mut retrieve)?;
             let (polled, sent) = futures::join!(polled, sink.close());
@@ -233,6 +265,24 @@ pub(crate) fn ended_as(error: Option<video::JobError>, state: &str) -> Option<vi
 /// A video a job names, at `url`.
 pub(crate) fn video_at(url: &str) -> Media {
     Media::new("video/mp4", MediaSource::Url(url.to_owned()))
+}
+
+/// What a `size` says of a shape that `f` reads from it, for the parts of
+/// the shape a request does not say itself: all said (`said`), none of it
+/// is read; some, a size `f` refuses is ignored; none, it is refused.
+pub(crate) fn derived<T>(
+    size: Option<&str>,
+    said: (bool, bool),
+    f: impl FnOnce(&str) -> Result<T, Fault>,
+) -> Result<Option<T>, Fault> {
+    let Some(size) = size else {
+        return Ok(None);
+    };
+    match said {
+        (true, true) => Ok(None),
+        (false, false) => f(size).map(Some),
+        _ => Ok(f(size).ok()),
+    }
 }
 
 /// The width and height of a size `WxH`, neither of them zero.
@@ -372,4 +422,75 @@ pub(crate) fn frame(
         frames.push(out.freeze());
     }
     Ok(())
+}
+
+/// `v` as JSON bytes.
+pub(crate) fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
+    serde_json::to_vec(v)
+        .map(Bytes::from)
+        .map_err(|e| Fault::internal("a body could not be written").with_source(e))
+}
+
+/// The JSON of a provider's stream event `raw` of `format`: `None` for one
+/// with no data or `[DONE]`; data that is no JSON as a string; an error
+/// event as its fault.
+pub(crate) fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
+    let Some(data) = respan_gateway_sse::event_data(raw) else {
+        return Ok(None);
+    };
+    if data.trim() == "[DONE]" {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&data) else {
+        return Ok(Some(Value::String(data)));
+    };
+    match says_error(&v) {
+        true => Err(said_error(Bytes::from(data))),
+        false => Ok(Some(v)),
+    }
+}
+
+/// Whether a provider's JSON says an error: an `error` type, or an `error`
+/// that says something.
+fn says_error(v: &Value) -> bool {
+    v["type"] == "error"
+        || match &v["error"] {
+            Value::Object(o) => !o.is_empty(),
+            Value::String(s) => !s.is_empty(),
+            _ => false,
+        }
+}
+
+/// The fault of an error a provider said in a success: read
+/// as its error answers are, a 502 unless it says another status.
+fn said_error(raw: Bytes) -> Fault {
+    let mut answer = http::Response::new(raw);
+    let json = HeaderValue::from_static("application/json");
+    answer.headers_mut().insert(CONTENT_TYPE, json);
+    read_provider_error(answer)
+}
+
+/// A provider's whole JSON body `raw` of `format`, if `is_response` says it
+/// is one; else the error it says, or an `upstream` fault.
+pub(crate) fn whole_json(
+    format: &str,
+    raw: Bytes,
+    is_response: fn(&Value) -> bool,
+) -> Result<Value, Fault> {
+    let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
+    if is_response(&v) {
+        return Ok(v);
+    }
+    Err(match says_error(&v) {
+        true => said_error(raw),
+        false => Fault::upstream(format!(
+            "the provider's success is not a response of {format}"
+        )),
+    })
+}
+
+/// Set a response's content type.
+pub(crate) fn content_type(head: &mut ResponseHead, value: &'static str) {
+    head.headers
+        .insert(CONTENT_TYPE, HeaderValue::from_static(value));
 }
