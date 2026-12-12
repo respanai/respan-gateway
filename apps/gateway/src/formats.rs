@@ -25,7 +25,7 @@ use respan_gateway_media_http::dashscope::{
 use respan_gateway_media_http::elevenlabs::{ElevenLabsSpeech, ElevenLabsTranscriptions};
 use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
 use respan_gateway_media_http::gemini::{
-    GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
+    GeminiEmbeddings, GeminiImagen, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::ideogram::IdeogramImages;
 use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
@@ -230,6 +230,7 @@ mod endpoints {
     ];
     pub const SPEECH: &[&str] = &["POST /v1/audio/speech"];
     pub const EMBEDDINGS: &[&str] = &["POST /v1/embeddings"];
+    pub const PREDICT: &[&str] = &["POST /v1beta/models/{model}:predict"];
     pub const EMBED_CONTENT: &[&str] = &[
         "POST /v1beta/models/{model}:embedContent",
         "POST /v1beta/models/{model}:batchEmbedContents",
@@ -322,6 +323,8 @@ pub fn formats() -> Vec<KnownFormat> {
             draws,
         )
         .model(Model::of(image::Input::model, image::Input::set_model)),
+        KnownFormat::of(kind::IMAGE, endpoints::PREDICT, GeminiImagen)
+            .model(Model::of(image::Input::model, image::Input::set_model)),
         session(kind::REALTIME, GeminiLive, GeminiLive::PATH, true).model(realtime()),
         session(
             kind::REALTIME,

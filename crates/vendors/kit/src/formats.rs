@@ -16,7 +16,7 @@ use respan_gateway_media_http::dashscope::{
 use respan_gateway_media_http::elevenlabs::{ElevenLabsSpeech, ElevenLabsTranscriptions};
 use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
 use respan_gateway_media_http::gemini::{
-    GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
+    GeminiEmbeddings, GeminiImagen, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::ideogram::IdeogramImages;
 use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
@@ -68,6 +68,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &ElevenLabsSpeech,
     &ElevenLabsTranscriptions,
     &GeminiImages,
+    &GeminiImagen,
     &BedrockEmbeddings,
     &BedrockImages,
     &GeminiEmbeddings,
