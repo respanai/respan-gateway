@@ -17,6 +17,7 @@ pub mod empiriolabs;
 pub mod fireworks;
 pub mod groq;
 pub mod ideogram;
+pub mod iteracompute;
 pub mod minimax;
 pub mod mistral;
 pub mod morph;
@@ -76,6 +77,7 @@ pub const ALL: &[&Vendor] = &[
     &runway::VENDOR,
     &ideogram::VENDOR,
     &subquadratic::VENDOR,
+    &iteracompute::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,
