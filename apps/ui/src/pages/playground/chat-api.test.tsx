@@ -1,6 +1,6 @@
-import { screen } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { json, renderApp, serve } from "@/test/render";
 import { ChatTab } from "./chat";
 
@@ -110,4 +110,51 @@ it("keeps partial replies in the conversation after a stream error", async () =>
     { role: "assistant", content: "The answer starts here." },
     { role: "user", content: "Continue" },
   ]);
+});
+
+it("keeps request details with the current conversation after clearing", async () => {
+  const record = (id: string) => ({
+    id,
+    started_at: new Date().toISOString(),
+    format: "openai-chat",
+    model: "gpt-6-luna",
+    provider: "openai",
+    status: 200,
+  });
+  let resolvePrevious!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { resolvePrevious = resolve; });
+  const lookup = vi.fn()
+    .mockReturnValueOnce(delayed)
+    .mockImplementationOnce(() => json({ requests: [record("r_current")] }));
+  const complete = (reply: string) => stream(
+    ["message", { choices: [{ delta: { content: reply }, finish_reason: "stop" }] }],
+  );
+  const answer = vi.fn()
+    .mockImplementationOnce(() => complete("Previous reply."))
+    .mockImplementationOnce(() => complete("Current reply."));
+  serve({
+    "GET /v1/models": () => json({ object: "list", data: [] }),
+    "GET /ui/api/routes": () => json({ serve: serveAll.slice(0, 1), routes: [], defaults: [] }),
+    "GET /ui/api/providers": () => json({ providers: [] }),
+    "GET /ui/api/requests": lookup,
+    "POST /v1/chat/completions": answer,
+  });
+  renderApp(<ChatTab />);
+
+  await userEvent.type(await screen.findByLabelText("Message"), "First{Enter}");
+  expect(await screen.findByText("Previous reply.")).toBeInTheDocument();
+  await waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
+  await userEvent.click(screen.getByRole("button", { name: "Clear conversation" }));
+
+  await userEvent.type(screen.getByLabelText("Message"), "Second{Enter}");
+  expect(await screen.findByText("Current reply.")).toBeInTheDocument();
+  const details = await screen.findByRole("link", { name: "Request details" });
+  expect(details).toHaveAttribute("href", "/requests/r_current");
+
+  await act(async () => {
+    resolvePrevious(json({ requests: [record("r_previous")] }));
+    await delayed;
+  });
+  expect(screen.queryByText("Previous reply.")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Request details" })).toHaveAttribute("href", "/requests/r_current");
 });
