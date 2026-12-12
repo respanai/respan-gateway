@@ -57,6 +57,31 @@ describe("VideoTab", () => {
     expect(calls.filter((c) => c.key.endsWith("/content"))).toHaveLength(1);
   });
 
+  it("downloads a video already completed in the creation response without polling", async () => {
+    const calls = serve({
+      "GET /v1/models": models,
+      "POST /v1/videos": job("completed"),
+      "GET /v1/videos/v_1/content": mp4,
+    });
+    create();
+    expect(await screen.findByLabelText("Generated video")).toHaveAttribute("src", "blob:video");
+    await advance(10_000);
+    expect(polls(calls)).toHaveLength(0);
+    expect(calls.filter((c) => c.key.endsWith("/content"))).toHaveLength(1);
+  });
+
+  it("reports the creation failure without asking the provider for its status again", async () => {
+    const calls = serve({
+      "GET /v1/models": models,
+      "POST /v1/videos": job("failed", { error: { message: "content policy" } }),
+    });
+    create();
+    expect(await screen.findByRole("alert")).toHaveTextContent("content policy");
+    await advance(10_000);
+    expect(polls(calls)).toHaveLength(0);
+    expect(calls.some((c) => c.key.endsWith("/content"))).toBe(false);
+  });
+
   it("reports a failed job with the provider's message, and stops polling", async () => {
     const calls = serve({
       "GET /v1/models": models,
