@@ -246,7 +246,7 @@ export interface RequestRecord {
   provider: string | null;
   /** The name of the client key the request came with; absent without named client keys. */
   client?: string;
-  /** null while the request is in flight */
+  /** HTTP status, or null when the request has no response head. */
   status: number | null;
   duration_ms: number | null;
   ttfb_ms: number | null;

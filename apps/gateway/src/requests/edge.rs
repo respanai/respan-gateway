@@ -175,6 +175,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_request_dropped_before_its_response_is_exported_as_an_error() {
+        let config = crate::Config::parse("log = 'off'").expect("log config");
+        let log = RequestLog::new(&config);
+        let entry = log.start(&Request::new(Body::empty()));
+        let headless = Headless(Some((log.clone(), entry)));
+        let filter = |status: &str| crate::history::Filter {
+            status: Some(status.to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(log.export(&filter("pending")).len(), 1);
+        assert!(log.export(&filter("error")).is_empty());
+
+        drop(headless);
+
+        let errors = log.export(&filter("error"));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].status, None);
+        assert!(errors[0].error.is_some());
+        assert!(log.export(&filter("pending")).is_empty());
+    }
+
+    #[test]
     fn an_error_message_is_read_from_its_body() {
         assert_eq!(
             error_message(br#"{"error":{"message":"bad key","type":"x"}}"#),

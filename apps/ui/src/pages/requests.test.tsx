@@ -21,6 +21,26 @@ const record: RequestRecord = {
   error: null,
 };
 
+describe("RequestsPage outcomes", () => {
+  it.each(["the client left before the response began", ""])(
+    "shows a request with a recorded error (%j) and no response as failed", async (error) => {
+      serve({
+        "GET /ui/api/requests": () => json({
+          requests: [
+            { ...record, status: null, ttfb_ms: null, error },
+            { ...record, id: "r_2", model: "in-flight", status: null, duration_ms: null, ttfb_ms: null },
+          ],
+        }),
+      });
+
+      renderApp(<RequestsPage />, "/?status=error");
+      expect(await screen.findByRole("cell", { name: "Failed" })).toBeInTheDocument();
+      expect(screen.getByText("model-a")).toBeInTheDocument();
+      expect(screen.queryByText("in-flight")).not.toBeInTheDocument();
+    },
+  );
+});
+
 describe("RequestsPage clients", () => {
   it("shows a Client column and a client filter when records carry clients", async () => {
     serve({
