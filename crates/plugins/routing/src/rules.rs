@@ -7,7 +7,7 @@ use std::time::Duration;
 use respan_gateway_plugin_fallback::{Backoff, Until};
 
 use crate::stats::Stats;
-use respan_gateway_sdk::Catalog;
+use respan_gateway_sdk::{Catalog, Price};
 
 /// A route: requests for model `name` go to one of `to`.
 #[derive(Debug, Clone)]
@@ -181,15 +181,37 @@ pub(crate) fn order<T>(
     match pick {
         Pick::First => {}
         Pick::Cheapest => {
-            let cost = |c: &T| {
-                let (candidate, model) = of(c);
-                catalog
-                    .get(&candidate.provider, model)
-                    .and_then(|m| m.price)
-                    .map(|p| p.weight())
-                    .unwrap_or(f64::INFINITY)
+            let mut priced: Vec<_> = candidates
+                .into_iter()
+                .map(|c| {
+                    let (candidate, model) = of(&c);
+                    let price = catalog
+                        .get(&candidate.provider, model)
+                        .and_then(|m| m.price);
+                    (c, price)
+                })
+                .collect();
+            // Rates are comparable across duration-only prices. Keep the
+            // token heuristic when a known price also bills tokens.
+            let audio_only = priced.iter().filter_map(|(_, price)| *price).all(|p| {
+                p.per_second.is_some()
+                    && p.input == 0.0
+                    && p.output == 0.0
+                    && p.cached_input.unwrap_or_default() == 0.0
+                    && p.cache_write.unwrap_or_default() == 0.0
+            });
+            let cost = |price: Option<Price>| {
+                let Some(price) = price else {
+                    return f64::INFINITY;
+                };
+                if audio_only {
+                    price.per_second.unwrap_or(f64::INFINITY)
+                } else {
+                    price.weight()
+                }
             };
-            candidates.sort_by(|a, b| cost(a).total_cmp(&cost(b)));
+            priced.sort_by(|(_, a), (_, b)| cost(*a).total_cmp(&cost(*b)));
+            candidates = priced.into_iter().map(|(c, _)| c).collect();
         }
         Pick::Fastest => {
             let latency = |c: &T| {
@@ -260,7 +282,7 @@ pub fn glob(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use respan_gateway_sdk::{Model, Price};
+    use respan_gateway_sdk::Model;
 
     #[test]
     fn globs_match_any_run_of_characters() {
@@ -314,6 +336,38 @@ mod tests {
         let stats = Stats::default();
         let got = names(Pick::Cheapest, &["dear", "unknown", "cheap"], &stats);
         assert_eq!(got, ["cheap", "dear", "unknown"]);
+    }
+
+    #[test]
+    fn cheapest_compares_duration_rates_when_the_known_prices_only_bill_audio() {
+        let stats = Stats::default();
+        let catalog = Catalog::default();
+        let audio = |seconds| {
+            let mut model = Model::new("m");
+            let mut price = Price::new(0.0, 0.0, None);
+            price.per_second = Some(seconds);
+            model.price = Some(price);
+            model
+        };
+        catalog.set("dear", [audio(0.0003)]);
+        catalog.set("cheap", [audio(0.0001)]);
+        let ranked = || {
+            let candidates = ["dear", "unknown", "cheap"]
+                .into_iter()
+                .map(Candidate::parse)
+                .collect();
+            order(Pick::Cheapest, candidates, |c| (c, "m"), &stats, &catalog)
+                .into_iter()
+                .map(|c| c.provider)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(ranked(), ["cheap", "dear", "unknown"]);
+
+        let mut priced_by_tokens = Model::new("m");
+        priced_by_tokens.price = Some(Price::new(0.5, 1.5, None));
+        catalog.set("cheap", [priced_by_tokens]);
+        assert_eq!(ranked(), ["dear", "cheap", "unknown"]);
     }
 
     #[test]
