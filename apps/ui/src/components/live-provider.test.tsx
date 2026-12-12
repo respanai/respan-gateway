@@ -38,6 +38,7 @@ function mount() {
 /** One open event stream: write to it, and an abort errors it like a real fetch. */
 interface Stream {
   write: (text: string) => void;
+  close: () => void;
   aborted: () => boolean;
 }
 
@@ -62,6 +63,7 @@ function events(failing: () => boolean = () => false) {
       });
       streams.push({
         write: (text) => controller.enqueue(encoder.encode(text)),
+        close: () => controller.close(),
         aborted: () => init.signal?.aborted ?? false,
       });
       return new Response(body, { status: 200 });
@@ -169,6 +171,29 @@ describe("LiveProvider", () => {
     await advance(30_000);
     expect(streams).toHaveLength(1);
     expect(screen.getByText("mode:live")).toBeInTheDocument();
+  });
+
+  it("keeps backing off after empty responses and resets after a heartbeat", async () => {
+    const streams = events();
+    mount();
+    await advance(0);
+    streams[0].close();
+    await advance(2000);
+    expect(streams).toHaveLength(2);
+
+    streams[1].close();
+    await advance(3999);
+    expect(streams).toHaveLength(2);
+    expect(screen.getByText("mode:polling")).toBeInTheDocument();
+    await advance(1);
+    expect(streams).toHaveLength(3);
+
+    streams[2].write(": ping\n\n");
+    streams[2].close();
+    await advance(1999);
+    expect(streams).toHaveLength(3);
+    await advance(1);
+    expect(streams).toHaveLength(4);
   });
 
   it("stops everything when unmounted", async () => {
