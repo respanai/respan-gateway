@@ -416,6 +416,8 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   item's native fields, such as `title`, go in its request; the `input_type`
   is each request's `taskType` (`query` is `RETRIEVAL_QUERY`, `document`
   `RETRIEVAL_DOCUMENT`, with `classification` and `clustering`).
+- An answer must hold one vector for each request; another count is a
+  provider fault.
 - Usage is `usageMetadata`'s `promptTokenCount`, which Gemini reports for
   some models only (not `gemini-embedding-001`); its OpenAI-compatible
   endpoint reports none. `promptTokenDetails` are the input tokens of each
@@ -445,6 +447,8 @@ only, its key a Bedrock API key as a bearer token.
 - Titan Text (`amazon.titan-embed-text-*`) and Titan Multimodal's texts
   (`amazon.titan-embed-image-v1`) embed one text per call, so a request of
   several is refused, 400; v2 and Multimodal take `dimensions`.
+- An answer must hold one vector for each text; another count is a
+  provider fault.
 - Usage is the input tokens Bedrock counts: Titan's `inputTextTokenCount`,
   else the `x-amzn-bedrock-input-token-count` header.
 - Token ids, parts and a `dimensions` the model takes none of are refused,
