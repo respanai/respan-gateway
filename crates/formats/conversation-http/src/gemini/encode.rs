@@ -1,18 +1,20 @@
 //! Events as Gemini generateContent, whole or streamed: the encoders.
 
 use crate::schema::{
-    Gate, Schema, arguments_object, block_fields, check_usage, merge_fields, merge_into,
+    Gate, GatewaySteps, Own, Schema, arguments_object, check_usage, merge_fields, merge_into,
     own_fields, unwritable_content,
 };
 use respan_gateway_conversation::{Block, Delta, Finish, Output, Start, Usage};
-use respan_gateway_core::{Fault, NativeValue};
+use respan_gateway_core::Fault;
 use respan_gateway_http::Encoder;
 use respan_gateway_http::bytes::{Bytes, BytesMut};
 use respan_gateway_sse::{event, event_data};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
+use super::decode::Chunk;
 use super::request::is_synthetic;
-use super::{BLOCKED, FINISH, GEMINI, GeminiGenerate, USAGE, usage_body};
+use super::{BLOCKED, FINISH, GeminiGenerate, SIGNATURE, USAGE, usage_body};
 
 /// Writes the SSE frames of `inner` as the elements of one JSON array, which
 /// is how Gemini streams without `alt=sse`.
@@ -133,7 +135,7 @@ impl ResponseFields {
     ) -> Result<Value, Fault> {
         let reason = reason_of(finish)?;
         let mut body = Map::new();
-        body.extend(own_fields(start, GEMINI));
+        body.extend(own_fields::<GeminiGenerate>(start));
         let blocked = reason == BLOCKED;
         let mut candidates = Vec::new();
         if !blocked {
@@ -168,7 +170,7 @@ impl ResponseFields {
 /// The reason to write for `finish`.
 pub(super) fn reason_of(finish: &Finish) -> Result<&str, Fault> {
     match finish {
-        Finish::Native { format, reason, .. } if **format == *GEMINI && reason == BLOCKED => {
+        Finish::Native { native, .. } if GeminiGenerate::value(native) == Some(&BLOCKED.into()) => {
             Ok(BLOCKED)
         }
         finish => FINISH.reason(finish),
@@ -199,7 +201,20 @@ pub(super) struct EventStream {
     blocks: Vec<Slot>,
     /// The fields of blocks that have not opened, by block.
     pending: Vec<(u32, Map<String, Value>)>,
+    /// The steps the gateway ran, which Gemini has no part for: left out.
+    // WARN: a call the gateway ran and its result are dropped.
+    steps: GatewaySteps,
     gate: Gate,
+    chunk: Option<PendingChunk>,
+    native_finish: bool,
+}
+
+/// A native frame whose canonical events are still being delivered.
+#[derive(Debug)]
+struct PendingChunk {
+    chunk: Arc<Chunk>,
+    seen: usize,
+    translated: BytesMut,
 }
 
 impl EventStream {
@@ -213,14 +228,10 @@ impl EventStream {
         let first = !std::mem::replace(&mut self.began, true);
         let mut v = Map::new();
         if first {
-            v.extend(own_fields(self.start.as_ref(), GEMINI));
+            v.extend(own_fields::<GeminiGenerate>(self.start.as_ref()));
         }
         let mut candidate = Map::new();
-        if !parts.is_empty() || last.is_none() {
-            candidate.insert("content".into(), json!({ "role": "model", "parts": parts }));
-        } else {
-            candidate.insert("content".into(), json!({ "role": "model", "parts": [] }));
-        }
+        candidate.insert("content".into(), json!({ "role": "model", "parts": parts }));
         candidate.insert("index".into(), 0.into());
         let mut blocked = false;
         if let Some(finish) = last {
@@ -339,8 +350,42 @@ impl EventStream {
 
 impl EventStream {
     pub(crate) fn encode_into(&mut self, reply: &Output, out: &mut BytesMut) -> Result<(), Fault> {
+        if self.steps.leaves_out(reply) {
+            return Ok(());
+        }
+        if let Some(mut pending) = self.chunk.take() {
+            if pending.chunk.events.get(pending.seen) == Some(reply) {
+                self.write(reply, &mut pending.translated)?;
+                pending.seen += 1;
+                if pending.seen == pending.chunk.events.len() {
+                    self.native_finish |= pending
+                        .chunk
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Output::Finish(_)));
+                    self.gate
+                        .pass(reply, event(None, &pending.chunk.response).as_bytes(), out);
+                } else {
+                    self.gate.pass(reply, &[], out);
+                    self.chunk = Some(pending);
+                }
+                return Ok(());
+            }
+            self.gate.pass(reply, &pending.translated, out);
+        }
         let mut made = BytesMut::new();
-        self.write(reply, &mut made)?;
+        match Chunk::of(reply) {
+            Some(chunk) if !chunk.events.is_empty() => {
+                self.chunk = Some(PendingChunk {
+                    chunk: chunk.clone(),
+                    seen: 0,
+                    translated: BytesMut::new(),
+                });
+                return Ok(());
+            }
+            Some(chunk) => made.extend_from_slice(event(None, &chunk.response).as_bytes()),
+            None => self.write(reply, &mut made)?,
+        }
         self.gate.pass(reply, &made, out);
         Ok(())
     }
@@ -352,8 +397,17 @@ impl EventStream {
     ) -> Result<(), Fault> {
         if end.is_ok() {
             self.gate.release(out);
+            if let Some(pending) = self.chunk.take() {
+                out.extend_from_slice(&pending.translated);
+            }
         }
-        self.write_end(end, out)
+        if !self.native_finish && (end.is_ok() || self.finish.is_some()) {
+            self.finish(out)?;
+        }
+        if let Err(fault) = end {
+            crate::schema::write_error::<GeminiGenerate>(None, fault, out);
+        }
+        Ok(())
     }
 }
 
@@ -379,45 +433,41 @@ impl EventStream {
                 check_usage(&self.usage, USAGE)?;
             }
             Output::Finish(finish) => {
+                self.native_finish = false;
                 reason_of(finish)?;
                 self.finish = Some(finish.clone());
             }
-            Output::Native(NativeValue { format, value: raw }) if **format == *GEMINI => {
-                match (block_fields(raw), raw["type"].as_str()) {
-                    (Some((block, fields)), _) => {
-                        match self.blocks.iter_mut().find(|b| b.block == block) {
-                            Some(slot) => slot.fields = Some(fields.clone()),
-                            None => self.pending.push((block, fields.clone())),
-                        }
-                    }
-                    (None, Some("part")) => self.emit(vec![raw["part"].clone()], out)?,
+            Output::Signature {
+                block: Some(block),
+                data,
+            } => {
+                let signed = Map::from_iter([(SIGNATURE.to_owned(), data.as_str().into())]);
+                match self.blocks.iter_mut().find(|b| b.block == *block) {
+                    Some(slot) => slot.fields.get_or_insert_default().extend(signed),
+                    None => self.pending.push((*block, signed)),
+                }
+            }
+            // WARN: Gemini has no part for reasoning withheld; it is dropped here, silently.
+            Output::Signature { block: None, .. } => {}
+            Output::BlockFields { block, native } if GeminiGenerate::value(native).is_some() => {
+                let fields = GeminiGenerate::fields(native).clone();
+                match self.blocks.iter_mut().find(|b| b.block == *block) {
+                    Some(slot) => slot.fields = Some(fields),
+                    None => self.pending.push((*block, fields)),
+                }
+            }
+            Output::Native(n) if GeminiGenerate::value(n).is_some() => {
+                let raw = GeminiGenerate::value(n).unwrap_or_default();
+                match raw["type"].as_str() {
+                    Some("part") => self.emit(vec![raw["part"].clone()], out)?,
                     _ if self.fields.add(raw) => {}
                     _ => return Err(unwritable_content()),
                 }
             }
             // Another format's: only a client of that format could read it.
-            Output::Native(_) => {}
+            Output::BlockFields { .. } | Output::BlockNative { .. } | Output::Native(_) => {}
             _ => return Err(unwritable_content()),
         }
         Ok(())
-    }
-
-    fn write_end(&mut self, end: &Result<(), Fault>, out: &mut BytesMut) -> Result<(), Fault> {
-        if let Err(f) = end {
-            // What the provider finished before it broke off is kept.
-            if self.finish.is_some() {
-                self.finish(out)?;
-            }
-            let body = match f
-                .get::<respan_gateway_http::raw::RawReply>()
-                .map(|r| r.0.body())
-            {
-                Some(raw) => String::from_utf8_lossy(raw).into_owned(),
-                None => GeminiGenerate::error_body(f).to_string(),
-            };
-            out.extend_from_slice(event(None, &body).as_bytes());
-            return Ok(());
-        }
-        self.finish(out)
     }
 }

@@ -7,37 +7,46 @@
 //! [`Tools`] runner beside the client's own, calls the provider, and while the
 //! reply calls only the runner's tools it runs them (in parallel), appends the
 //! calls and their results to the conversation and calls again. The client
-//! sees one reply.
+//! sees one reply, those calls and their results in it.
 //!
 //! It stops at a reply that calls no runner tool, which goes to the client;
 //! at a reply that calls a *client* tool (the client runs its own tools; the
-//! runner's calls in that reply are left out of what it sees); at
+//! runner's calls in that reply are not run, and left out of what it sees); at
 //! [`max_steps`](ToolLoop::max_steps), where the last call forbids tools and a
 //! reply that still calls one is refused; and at the wall-clock
 //! [`timeout`](ToolLoop::timeout).
 //!
 //! The reply is one stream: a step's text and client tool calls flow to the
-//! client as they arrive, while the runner's tool calls are held back and run;
-//! the next step's blocks follow, renumbered, in the same reply. Usage is
-//! summed over the steps and sent once, before the finish.
+//! client as they arrive, while the runner's tool calls are held back and
+//! run. Once they ran, each is sent as a [`Block::GatewayCall`], the
+//! [`Block::ToolResult`] the model read right after it (a failure's flagged,
+//! without its `Error: `), in the order the model asked; the next step's
+//! blocks follow, all renumbered, in the same reply. A format with a form
+//! for the pair writes it, and reads it back from the history a client sends
+//! as the call and result the conversation had, so the model reads them on
+//! the client's next turn; another drops it. Usage is summed over the steps
+//! and sent once, before the finish.
+//!
+//! [`Block::GatewayCall`]: respan_gateway_conversation::Block::GatewayCall
+//! [`Block::ToolResult`]: respan_gateway_conversation::Block::ToolResult
 //!
 //! What the model said is replayed to it as the conversation kind holds it:
 //! the text, the reasoning and the calls of a step, in order, each with the
 //! fields its format kept beside it, so a signed `thinking` block of
 //! Anthropic or a `thoughtSignature` of Gemini goes back in the assistant
 //! message the next step starts from, and the provider accepts the step. A
-//! block's fields are its [`block_fields`]; a `redacted_thinking`
-//! block, which only natives carry, is replayed whole. Other blocks only natives carry (a provider-run tool's)
-//! are not replayed.
+//! block's fields are its [`BlockFields`], and its signature follows it.
+//! Blocks only natives carry (a provider-run tool's) are not replayed.
 //!
-//! Native events of a step reach the client as its blocks do. One that names
-//! a block (by `index` or `block`) is renumbered with it, and dropped with it
-//! if the runner holds the block; one that names a block no event opens (a
+//! Native events of a step reach the client as its blocks do. A block's
+//! ([`BlockFields`], [`BlockNative`]) is renumbered with it, and dropped with
+//! it if the runner holds the block; one of a block no event opens (a
 //! provider-run tool's) gets a number of its own. Events about the step as a
 //! whole (`ping`, a stop sequence, response fields) are those of the first
 //! step; the client has no use for those of the steps after.
 //!
-//! [`block_fields`]: respan_gateway_conversation::Output::block_fields
+//! [`BlockFields`]: respan_gateway_conversation::Output::BlockFields
+//! [`BlockNative`]: respan_gateway_conversation::Output::BlockNative
 //!
 //! A tool's failure is the model's to read, not the gateway's: a result with
 //! `is_error` set. Only the provider's failure, a limit, or a malformed reply
@@ -45,8 +54,9 @@
 
 mod filter;
 mod live;
-mod replay;
 mod steps;
+#[cfg(test)]
+mod tests;
 mod tools;
 
 use std::collections::HashSet;
@@ -110,6 +120,17 @@ pub trait Toolbox: Send + Sync + 'static {
     /// failure is an [`Outcome::error`]. Bounded by the tool loop's
     /// [`tool_timeout`](ToolLoop::tool_timeout).
     async fn call(&self, name: &str, arguments: Value) -> Outcome;
+
+    /// Whether it also runs `name`, a tool [`list`](Self::list) did not
+    /// offer, when the model calls it: a router that offers a search and a
+    /// call tool can run the tools it routes to, which a model may call by
+    /// the name it read in a search. Asked after `list`; a tool the client
+    /// names stays the client's. None, by default. Not asked in a live
+    /// session.
+    fn runs(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
 }
 
 /// Put on every call the tool loop makes to the model, as the extension
@@ -348,6 +369,7 @@ impl Plugin for ToolLoop {
             call: cx.call(target),
             toolbox,
             gateway,
+            client,
             input,
             limits: self.limits,
             deadline: Instant::now() + self.limits.timeout,
