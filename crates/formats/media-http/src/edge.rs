@@ -368,6 +368,21 @@ pub(crate) fn floats(vector: &[f32]) -> serde_json::Value {
     vector.iter().map(number).collect::<Vec<_>>().into()
 }
 
+/// A vector's finite `f32` components, decoded from a JSON array of numbers.
+pub(crate) fn float_vector(v: &Value) -> Result<Vec<f32>, Fault> {
+    let vector: Vec<f32> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| n.as_f64().map(|n| n as f32))
+        .collect::<Option<_>>()
+        .ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
+    if vector.iter().any(|number| !number.is_finite()) {
+        return Err(Fault::upstream("a vector holds non-finite numbers"));
+    }
+    Ok(vector)
+}
+
 /// The content of a video, chunk by chunk as it comes.
 pub(crate) fn content() -> Box<dyn Decoder<video::Output>> {
     Box::new(|bytes: Bytes, out: &mut Vec<video::Output>| {

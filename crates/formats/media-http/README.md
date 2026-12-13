@@ -425,6 +425,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   modality (text, image, audio, video, document).
 - Token ids are refused, 400, before the call; other fields of another
   format, such as an end user's id, are dropped.
+- A vector with a non-finite component, including a JSON number outside
+  the range of `f32`, is refused as a provider fault instead of being
+  rewritten with JSON `null` components.
 - A client speaks it too, of any provider of the kind: a `POST` to
   `.../models/{model}:embedContent`, one request, or
   `:batchEmbedContents`, its `requests`. A request's `content` is an item:
@@ -453,6 +456,9 @@ only, its key a Bedrock API key as a bearer token.
 - Token ids, parts and a `dimensions` the model takes none of are refused,
   400, before the call; other fields of another format, such as an end
   user's id, are dropped.
+- A vector with a non-finite component, including a JSON number outside
+  the range of `f32`, is refused as a provider fault instead of being
+  rewritten with JSON `null` components.
 
 `bedrock::BedrockImages`, named `bedrock-images`: Amazon Bedrock's Stability AI
 models on InvokeModel, `POST /model/{model}/invoke`, as a provider only, its
