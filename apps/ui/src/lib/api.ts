@@ -4,12 +4,12 @@
 export type Kind =
   | "chat"
   | "realtime"
-  | "responses"
   | "image"
   | "transcription"
   | "speech"
   | "embedding"
   | "decision"
+  | "segmentation"
   | "video"
   | "mcp"
   | "passthrough";

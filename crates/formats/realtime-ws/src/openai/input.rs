@@ -2,15 +2,15 @@
 //! [`Input`], read at the client's edge and written at the provider's.
 
 use respan_gateway_conversation::{Content, Message, Role};
-use respan_gateway_core::{Fault, NativeValue};
-use respan_gateway_http::bytes::Bytes;
+use respan_gateway_core::{Fault, Native};
+use respan_gateway_http::{bytes::Bytes, native::Json};
 use respan_gateway_realtime::{Audio, AudioFormat, Input, Purpose, Session, ToolResult};
 use serde_json::{Value, json};
 
-use super::{NAME, session};
+use super::{Key, NAME, session};
 use crate::audio::Convert;
 use crate::foreign;
-use crate::json::{self, merge, own, string, take, text, untranslatable_input};
+use crate::json::{self, merge, string, take, text, untranslatable_input};
 
 /// A client's frames as events, beginning with the session the handshake
 /// asked for, its model the one at `?model=`: the client's first
@@ -33,8 +33,7 @@ impl Client {
     }
 
     pub(super) fn read(&mut self, raw: Bytes, out: &mut Vec<Input>) -> Result<(), Fault> {
-        let v: Value = serde_json::from_slice(&raw)
-            .map_err(|_| Fault::bad_request("a client's frame is not a JSON event"))?;
+        let v = json::client_event(&raw)?;
         let mut event = decode(v, self.input);
         if let Some((model, purpose)) = self.opening.take() {
             match &mut event {
@@ -71,25 +70,25 @@ fn decode(v: Value, input: AudioFormat) -> Input {
         Some("session.update") => Some(Input::Session(session::decode(rest))),
         Some("input_audio_buffer.append") => audio(rest, input),
         Some("input_audio_buffer.commit") => Some(Input::Commit {
-            native: json::native(NAME, rest),
+            native: Native::json::<Key>(rest),
         }),
         Some("conversation.item.create") => item(rest),
         Some("response.create") => Some(Input::Respond {
-            native: json::native(NAME, rest),
+            native: Native::json::<Key>(rest),
         }),
         Some("response.cancel") => Some(Input::Cancel {
-            native: json::native(NAME, rest),
+            native: Native::json::<Key>(rest),
         }),
         _ => None,
     };
-    event.unwrap_or_else(|| Input::native(NAME, v))
+    event.unwrap_or_else(|| Input::Native(Native::json::<Key>(v)))
 }
 
 fn audio(mut rest: Value, format: AudioFormat) -> Option<Input> {
     let data = json::take_audio(&mut rest, &["audio"])?;
     Some(Input::Audio {
         audio: Audio { data, format },
-        native: json::native(NAME, rest),
+        native: Native::json::<Key>(rest),
     })
 }
 
@@ -102,7 +101,7 @@ fn item(mut rest: Value) -> Option<Input> {
             rest.as_object_mut()?.shift_remove("item");
             Some(Input::Message {
                 message,
-                native: json::native(NAME, rest),
+                native: Native::json::<Key>(rest),
             })
         }
         "function_call_output" => {
@@ -113,7 +112,7 @@ fn item(mut rest: Value) -> Option<Input> {
             let id = take(&mut rest, &["item", "call_id"], string, text)?;
             let output = take(&mut rest, &["item", "output"], string, text)?;
             let mut result = ToolResult::new(id, output);
-            result.native = json::native(NAME, rest);
+            result.native = Native::json::<Key>(rest);
             Some(Input::ToolResult(result))
         }
         _ => None,
@@ -144,8 +143,8 @@ fn message(item: &Value) -> Option<Message> {
     )?;
     let mut message = Message::new(role, "");
     message.content = parts.iter().map(part).collect();
-    message.native = json::native(NAME, std::mem::take(rest));
-    let written = message_json(&message, |_| Fault::internal("unwritable"));
+    message.native = Native::json::<Key>(std::mem::take(rest));
+    let written = message_json(&message);
     (written.ok().as_ref() == Some(item)).then_some(message)
 }
 
@@ -154,40 +153,32 @@ fn part(p: &Value) -> Content {
     let is_text = matches!(p["type"].as_str(), Some("input_text" | "output_text"));
     match (p.as_object().map(|o| o.len()), p["text"].as_str()) {
         (Some(2), Some(text)) if is_text => Content::from(text),
-        _ => Content::native(NAME, p.clone()),
+        _ => Content::Native(Native::json::<Key>(p.clone())),
     }
 }
 
-/// A message as an item: its text typed as its role's.
-fn message_json(m: &Message, refuse: fn(&str) -> Fault) -> Result<Value, Fault> {
+/// A message as an item, its text typed as its role's, or what of it has
+/// no item.
+fn message_json(m: &Message) -> Result<Value, &'static str> {
     let (role, text) = match m.role {
         Role::System => ("system", "input_text"),
         Role::User => ("user", "input_text"),
         Role::Assistant => ("assistant", "output_text"),
-        _ => return Err(refuse("a message of this role")),
+        _ => return Err("a message of this role"),
     };
     let part = |c: &Content| match c {
         Content::Text {
             text: t, native, ..
-        } if native.is_none() => Ok(json!({"type": text, "text": t})),
-        Content::Native(NativeValue { format, value }) if **format == *NAME => {
-            Ok(Value::clone(value))
+        } if native.fields::<Key>().is_empty() => Ok(json!({"type": text, "text": t})),
+        Content::Native(native) => {
+            (native.value::<Key>().cloned()).ok_or("a message part of this kind")
         }
-        _ => Err(refuse("a message part of this kind")),
+        _ => Err("a message part of this kind"),
     };
     let content = m.content.iter().map(part).collect::<Result<Vec<_>, _>>()?;
     let mut v = json!({"type": "message", "role": role, "content": content});
-    merge(
-        &mut v,
-        own(NAME, &m.native, || refuse("another format's message"))?,
-    );
+    merge(&mut v, m.native.fields::<Key>());
     Ok(v)
-}
-
-/// `event` with the fields of other formats' natives that OpenAI drops
-/// dropped, as its writer does; refused if one could change the answer.
-pub(super) fn admit(event: &Input) -> Result<Input, Fault> {
-    foreign::admit(NAME, event)
 }
 
 /// The client's events written to the provider.
@@ -219,12 +210,18 @@ impl Provider {
         }
     }
 
+    /// A writer to a provider that hears audio in `format` until a session
+    /// names another.
+    pub(super) fn hearing(mut self, format: AudioFormat) -> Self {
+        self.input = format;
+        self
+    }
+
     pub(super) fn write(&mut self, event: &Input, out: &mut Vec<Bytes>) -> Result<(), Fault> {
-        let event = foreign::admit(NAME, event)?;
-        if let Some(v) = self.encode(&event)? {
-            out.push(json::frame(&v)?);
-        }
-        Ok(())
+        let Some(event) = foreign::admit::<Key>(NAME, event) else {
+            return Ok(());
+        };
+        json::frames(self.encode(&event)?, out)
     }
 
     fn encode(&mut self, event: &Input) -> Result<Option<Value>, Fault> {
@@ -239,6 +236,10 @@ impl Provider {
                 if opening || s.model.as_ref() == Some(&self.model) {
                     s.model = None;
                 }
+                // A format it does not take is left out, and the audio
+                // converted to the one it has.
+                s.input_audio = s.input_audio.filter(|f| session::takes(*f));
+                s.output_audio = s.output_audio.filter(|f| session::takes(*f));
                 // A transcription names its model in its first session.
                 if s == Session::default() && !(opening && self.transcribing) {
                     return Ok(None);
@@ -246,12 +247,9 @@ impl Provider {
                 if let Some(format) = s.input_audio {
                     self.input = format;
                 }
-                let session = session::encode(&s, refuse)?;
+                let session = session::encode(&s).map_err(refuse)?;
                 let mut v = json!({"type": "session.update", "session": session});
-                merge(
-                    &mut v,
-                    own(NAME, &s.native, || refuse("another format's session"))?,
-                );
+                merge(&mut v, s.native.fields::<Key>());
                 if v["session"].get("type").is_none() {
                     let kind = if self.transcribing {
                         "transcription"
@@ -287,7 +285,7 @@ impl Provider {
             }
             Input::Commit { native } => (json!({"type": "input_audio_buffer.commit"}), native),
             Input::Message { message, native } => {
-                let item = message_json(message, refuse)?;
+                let item = message_json(message).map_err(refuse)?;
                 (
                     json!({"type": "conversation.item.create", "item": item}),
                     native,
@@ -301,18 +299,13 @@ impl Provider {
             }
             Input::Respond { native } => (json!({"type": "response.create"}), native),
             Input::Cancel { native } => (json!({"type": "response.cancel"}), native),
-            Input::Native(NativeValue { format, value }) if **format == *NAME => {
-                return Ok(Some(Value::clone(value)));
-            }
-            Input::Native(native) => {
-                return foreign::native_input(NAME, native, true).map(|()| None);
-            }
+            Input::Native(native) => match native.value::<Key>() {
+                Some(value) => return Ok(Some(value.clone())),
+                None => return Err(refuse("another format's event")),
+            },
             _ => return Err(refuse("another format's event")),
         };
-        merge(
-            &mut v,
-            own(NAME, native, || refuse("another format's event"))?,
-        );
+        merge(&mut v, native.fields::<Key>());
         Ok(Some(v))
     }
 }

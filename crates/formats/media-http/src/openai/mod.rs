@@ -19,8 +19,7 @@
 //! "param", "code"}}`, under its status.
 
 mod embeddings;
-mod images;
-mod multipart;
+pub(crate) mod images;
 mod speech;
 mod transcriptions;
 mod videos;
@@ -32,28 +31,29 @@ pub use speech::OpenAiSpeech;
 pub use transcriptions::OpenAiTranscriptions;
 pub use videos::OpenAiVideos;
 
-use crate::edge::{bind_provider, sends};
+use crate::edge::{
+    bind_provider, boolean, content_type, event_json, json_bytes, sends, whole_json, whole_number,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use respan_gateway_conversation::{Media, MediaSource, Usage};
+use respan_gateway_conversation_http::Schema;
 use respan_gateway_conversation_http::fields::{
-    self, kept, merge_missing, native_of, rest_of, set, unix_now,
+    self, base64_bytes, merge_missing, rest_of, set, unix_now,
 };
 use respan_gateway_conversation_http::openai::OpenAiChat;
-use respan_gateway_conversation_http::{Schema, read_provider_error};
-use respan_gateway_core::{Connection, ErrorCode, Fault, NativeValue};
+use respan_gateway_core::{Connection, ErrorCode, EventSink, Fault, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::CONTENT_TYPE;
 use respan_gateway_http::http::{
-    self, HeaderMap, HeaderValue, StatusCode, request::Parts as RequestHead,
-    response::Parts as ResponseHead,
+    self, HeaderMap, HeaderValue, request::Parts as RequestHead, response::Parts as ResponseHead,
 };
 use respan_gateway_http::path::path_ends_with;
-use respan_gateway_http::{ClientIo, Encoder, ProviderIo, raw::Original};
+use respan_gateway_http::{ClientIo, Encoder, ProviderIo, Reply, native::Json, raw::Original};
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
-use multipart::Writer;
+use crate::multipart::{self, Writer};
 
 /// A request's fields, from a JSON object or a form: a form's text fields
 /// as strings, those named `name[]` as an array under `name`, and its files
@@ -84,6 +84,23 @@ impl Form<'_> {
             Some(parsed) => parsed.clone(),
             None => parse_fields(self.headers, self.raw),
         }
+    }
+}
+
+/// A client's native fields as a call carries them: a `provider` is the
+/// gateway's own field (`provider.options`) and goes no further, but to a
+/// vendor whose own it is (`owned`, `ProviderIo::owns`).
+pub(crate) fn sent_fields(
+    fields: &Map<String, Value>,
+    owned: bool,
+) -> std::borrow::Cow<'_, Map<String, Value>> {
+    match fields.contains_key("provider") && !owned {
+        true => {
+            let mut sent = fields.clone();
+            sent.remove("provider");
+            std::borrow::Cow::Owned(sent)
+        }
+        false => std::borrow::Cow::Borrowed(fields),
     }
 }
 
@@ -171,15 +188,20 @@ const MIME: &[(&str, &str)] = &[
 ];
 
 /// The type a file's first bytes say, for the formats these endpoints take.
-fn sniff(content: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff(content: &[u8]) -> Option<&'static str> {
     let at = |from: usize, magic: &[u8]| content.get(from..from + magic.len()) == Some(magic);
+    let sync = |mask: u8, value: u8| {
+        content.first() == Some(&0xFF) && content.get(1).is_some_and(|b| b & mask == value)
+    };
     Some(match () {
         _ if at(0, b"\x89PNG") => "image/png",
         _ if at(0, b"\xFF\xD8\xFF") => "image/jpeg",
         _ if at(0, b"GIF8") => "image/gif",
         _ if at(0, b"RIFF") && at(8, b"WEBP") => "image/webp",
         _ if at(0, b"RIFF") && at(8, b"WAVE") => "audio/wav",
-        _ if at(0, b"ID3") || content.first() == Some(&0xFF) => "audio/mpeg",
+        // ADTS: its frame sync, then layer 0.
+        _ if sync(0xF6, 0xF0) => "audio/aac",
+        _ if at(0, b"ID3") || sync(0xE0, 0xE0) => "audio/mpeg",
         _ if at(0, b"OggS") => "audio/ogg",
         _ if at(0, b"fLaC") => "audio/flac",
         _ if at(0, b"\x1A\x45\xDF\xA3") => "audio/webm",
@@ -189,7 +211,7 @@ fn sniff(content: &[u8]) -> Option<&'static str> {
 }
 
 /// A file name for media of type `mime` that has none, such as `image.png`.
-fn file_name(media: &Media, stem: &str) -> String {
+pub(crate) fn file_name(media: &Media, stem: &str) -> String {
     if let Some(name) = &media.name {
         return name.clone();
     }
@@ -211,7 +233,7 @@ fn invalid(param: &str, what: &str) -> Fault {
 }
 
 /// A 400 for a request without the field `param`.
-fn missing(param: &str) -> Fault {
+pub(crate) fn missing(param: &str) -> Fault {
     invalid(param, "is required")
 }
 
@@ -243,9 +265,7 @@ fn take_number(map: &mut Map<String, Value>, key: &str) -> Result<Option<f64>, F
 fn take_count(map: &mut Map<String, Value>, key: &str) -> Result<Option<u32>, Fault> {
     let count = match map.remove(key) {
         None | Some(Value::Null) => return Ok(None),
-        Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(s)) => s.trim().parse().ok(),
-        Some(_) => None,
+        Some(v) => whole_number(&v),
     };
     count
         .and_then(|n| u32::try_from(n).ok())
@@ -253,13 +273,33 @@ fn take_count(map: &mut Map<String, Value>, key: &str) -> Result<Option<u32>, Fa
         .ok_or_else(|| invalid(key, "must be a whole number"))
 }
 
+/// The integer field `key`, taken from `map`, such as a seed.
+fn take_integer(map: &mut Map<String, Value>, key: &str) -> Result<Option<i64>, Fault> {
+    let number = match map.remove(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(_) => None,
+    };
+    number
+        .map(Some)
+        .ok_or_else(|| invalid(key, "must be a whole number"))
+}
+
+/// The boolean field `key`, taken from `map`: JSON's, or a form's text of
+/// one.
+fn take_flag(map: &mut Map<String, Value>, key: &str) -> Result<Option<bool>, Fault> {
+    match map.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => boolean(&v)
+            .map(Some)
+            .ok_or_else(|| invalid(key, "must be true or false")),
+    }
+}
+
 /// Whether a field says true: JSON's `true`, or a form's `true`.
 fn is_true(v: Option<&Value>) -> bool {
-    match v {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
-        _ => false,
-    }
+    v.and_then(boolean).unwrap_or(false)
 }
 
 /// `seconds` as JSON: a whole number as one, as OpenAI writes it.
@@ -296,26 +336,16 @@ fn write_usage(usage: &Usage) -> Map<String, Value> {
 }
 
 /// The fields of a usage object the kind has no place for, as an event of
-/// `format`, `{"usage": {..}}`, which its encoders write into the usage they
-/// write; none if there are none.
-fn usage_extras(format: &str, extras: Map<String, Value>) -> Option<NativeValue> {
-    (!extras.is_empty()).then(|| NativeValue::new(format, json!({ "usage": extras })))
+/// the format `K` names, `{"usage": {..}}`, which its encoders write into
+/// the usage they write; none if there are none.
+fn usage_extras<K: 'static>(extras: Map<String, Value>) -> Option<Native> {
+    (!extras.is_empty()).then(|| Native::json::<K>(json!({ "usage": extras })))
 }
 
 /// The usage fields of an event [`usage_extras`] made.
 fn as_usage_extras(v: &Value) -> Option<&Map<String, Value>> {
     let o = v.as_object().filter(|o| o.len() == 1)?;
     o.get("usage")?.as_object()
-}
-
-/// An event of another format than `format`, which it cannot write.
-fn foreign(format: &str, native: &NativeValue) -> Fault {
-    Fault::new(format!(
-        "an event of format {} cannot be written in {format}",
-        native.format
-    ))
-    .with(ErrorCode("untranslatable".into()))
-    .with(respan_gateway_http_faults::Status(StatusCode::BAD_GATEWAY))
 }
 
 /// Bytes as base64.
@@ -325,74 +355,13 @@ fn b64(bytes: &[u8]) -> String {
 
 /// Base64 `text` as bytes.
 fn unb64(text: &str) -> Option<Bytes> {
-    STANDARD.decode(text.trim()).ok().map(Bytes::from)
-}
-
-/// `v` as JSON bytes.
-fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
-    serde_json::to_vec(v)
-        .map(Bytes::from)
-        .map_err(|e| Fault::internal("a body could not be written").with_source(e))
+    base64_bytes(text).map(Bytes::from)
 }
 
 /// One server-sent event of `v`, without a name, as OpenAI's SDKs read it
 /// by its `type`.
 fn sse_event(v: &Value) -> String {
     respan_gateway_sse::event(None, v)
-}
-
-/// The JSON of a provider's stream event `raw` of `format`: `None` for one
-/// with no data or `[DONE]`; data that is no JSON as a string; an error
-/// event as its fault.
-fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
-    let Some(data) = respan_gateway_sse::event_data(raw) else {
-        return Ok(None);
-    };
-    if data.trim() == "[DONE]" {
-        return Ok(None);
-    }
-    let Ok(v) = serde_json::from_str::<Value>(&data) else {
-        return Ok(Some(Value::String(data)));
-    };
-    match says_error(&v) {
-        true => Err(said_error(Bytes::from(data))),
-        false => Ok(Some(v)),
-    }
-}
-
-/// Whether a provider's JSON says an error: an `error` type, or an `error`
-/// that says something.
-fn says_error(v: &Value) -> bool {
-    v["type"] == "error"
-        || match &v["error"] {
-            Value::Object(o) => !o.is_empty(),
-            Value::String(s) => !s.is_empty(),
-            _ => false,
-        }
-}
-
-/// The fault of an error a provider said in a success: read
-/// as its error answers are, a 502 unless it says another status.
-fn said_error(raw: Bytes) -> Fault {
-    let mut answer = http::Response::new(raw);
-    let json = HeaderValue::from_static("application/json");
-    answer.headers_mut().insert(CONTENT_TYPE, json);
-    read_provider_error(answer)
-}
-
-/// A provider's whole JSON body `raw` of `format`, if `is_response` says it
-/// is one; else the error it says, or an `upstream` fault.
-fn whole_json(format: &str, raw: Bytes, is_response: fn(&Value) -> bool) -> Result<Value, Fault> {
-    let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    if is_response(&v) {
-        return Ok(v);
-    }
-    Err(match says_error(&v) {
-        true => said_error(raw),
-        false => Fault::upstream(format!(
-            "the provider's success is not a response of {format}"
-        )),
-    })
 }
 
 /// A provider's answer of `format` that cannot be read, such as a
@@ -424,6 +393,25 @@ where
     I: Clone + Send + Sync + 'static,
     O: Clone + Send + Sync + 'static,
 {
+    respond_client(io, decode, move |reply, fields| {
+        let mut head = reply.head();
+        let encoder = encoder(reply.request(), fields, &mut head);
+        reply.write(head, encoder)
+    })
+}
+
+/// The client edge of a format: a request decoded by `decode`, and its
+/// response the sink `respond` makes of its [`Reply`] and the fields of the
+/// client's request.
+fn respond_client<I, O>(
+    io: ClientIo,
+    decode: fn(&RequestHead, &Form) -> Result<I, Fault>,
+    respond: impl FnOnce(Reply, &Map<String, Value>) -> EventSink<O> + Send + 'static,
+) -> Connection<I, O>
+where
+    I: Clone + Send + Sync + 'static,
+    O: Clone + Send + Sync + 'static,
+{
     let original = io.extensions().get::<Original>().cloned();
     let read = original.clone();
     io.with_error(refusal).bind(
@@ -439,12 +427,7 @@ where
                 Ok(())
             })
         },
-        move |reply| {
-            let mut head = reply.head();
-            let fields = asked(original.as_ref());
-            let encoder = encoder(reply.request(), fields, &mut head);
-            Ok(reply.write(head, encoder))
-        },
+        move |reply| Ok(respond(reply, asked(original.as_ref()))),
     )
 }
 
@@ -499,12 +482,6 @@ fn write_field(form: &mut Writer, name: &str, value: &Value) {
     }
 }
 
-/// Set a response's content type.
-fn content_type(head: &mut ResponseHead, value: &'static str) {
-    head.headers
-        .insert(CONTENT_TYPE, HeaderValue::from_static(value));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,7 +502,7 @@ mod tests {
     #[test]
     fn a_fault_is_written_in_openais_error_schema() {
         let mut head = http::Response::new(()).into_parts().0;
-        head.status = StatusCode::BAD_REQUEST;
+        head.status = http::StatusCode::BAD_REQUEST;
         let request = http::Request::new(Bytes::new());
         let body = refusal(&missing("prompt"), &request, &mut head);
         let v: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -590,5 +567,14 @@ mod tests {
         assert_eq!(framing["stream"], "true", "the framing gets the text");
         let parsed = original.memo(|_| -> Result<Fields, Fault> { unreachable!("parsed again") });
         assert!(parsed.is_some_and(Result::is_ok), "both read the one parse");
+    }
+
+    #[test]
+    fn provider_goes_no_further_but_to_a_vendor_whose_own_it_is() {
+        let fields = serde_json::json!({ "provider": { "options": {} }, "user": "u" });
+        let fields = fields.as_object().cloned().unwrap_or_default();
+        let sent = sent_fields(&fields, false);
+        assert!(sent.get("provider").is_none() && sent["user"] == "u");
+        assert!(sent_fields(&fields, true).contains_key("provider"));
     }
 }

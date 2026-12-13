@@ -1,5 +1,6 @@
 //! OpenAI Realtime over WebSocket.
 
+mod beta;
 mod input;
 mod output;
 mod session;
@@ -15,50 +16,17 @@ use respan_gateway_http::{Connect, Reach, Upstream};
 use respan_gateway_realtime::{Input, Output, Purpose};
 use respan_gateway_ws::WsTransport;
 
-use crate::foreign::{Drop, Harmless};
-use crate::session::{Spec, model_at, model_query, transcribes_at};
-use crate::{SessionModel, requested_model};
+pub use beta::OpenAiRealtimeBeta;
+
+use crate::session::{Spec, dialled_model, model_at, model_query, transcribes_at};
 
 const NAME: &str = SPEC.name;
+pub(crate) type Key = crate::Own<OpenAiRealtime>;
 
 /// The model OpenAI transcribes a session's input with, unless the session
 /// names one: it transcribes only with a named model, so a session that
 /// turns transcription on without one asks for this one.
 const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
-
-/// What of OpenAI Realtime's own natives another format may drop: its
-/// event and item ids, its session's noise reduction, speed,
-/// transcription settings, tracing, includes, context truncation and output
-/// cap, and its voice detection's tuning, as each format manages its
-/// context, and detects voices, itself; its truncation of what was heard
-/// and clearing of what is played, as a format keeps only what it sent, and
-/// its clearing of the user's audio if there is none. Its MCP events tell
-/// of what the model said.
-pub(crate) const HARMLESS: Harmless = Harmless {
-    session: &[
-        "event_id",
-        "session.audio.input.noise_reduction",
-        "session.audio.input.transcription",
-        "session.audio.output.speed",
-        "session.include",
-        "session.tracing",
-        "session.truncation",
-        "session.max_output_tokens",
-    ],
-    vad: &["type", "threshold", "eagerness"],
-    message: &["id"],
-    event: &["event_id", "item.id", "response_id"],
-    input: |event| {
-        let kind = event["type"].as_str().unwrap_or_default().to_owned();
-        let drop = match kind.as_str() {
-            "conversation.item.truncate" | "output_audio_buffer.clear" => Drop::Always,
-            "input_audio_buffer.clear" => Drop::Unheard,
-            _ => Drop::Never,
-        };
-        (drop, kind)
-    },
-    said: |event| event["type"].as_str().is_some_and(|t| t.contains("mcp")),
-};
 
 /// A handshake's query asking for a transcription, as [`purpose_at`] reads
 /// it.
@@ -79,7 +47,6 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: Some("realtime"),
     binary_text: false,
     transcribes: false,
-    harmless: Some(&HARMLESS),
 };
 
 /// OpenAI Realtime: a `GET` upgrade to a path ending in `/realtime`, and a
@@ -106,7 +73,7 @@ pub(crate) const SPEC: Spec = Spec {
 pub struct OpenAiRealtime;
 
 impl OpenAiRealtime {
-    /// The format's name, `openai-realtime`, which tags its native events.
+    /// The format's name, `openai-realtime`.
     pub const NAME: &'static str = SPEC.name;
     /// The path it is served at the end of, and sent to.
     pub const PATH: &'static str = SPEC.path;
@@ -114,14 +81,6 @@ impl OpenAiRealtime {
     /// A transport to its provider at `base_url` ([`WsTransport::new`]).
     pub fn transport(&self, base_url: impl Into<String>) -> Result<WsTransport, Fault> {
         SPEC.transport(base_url)
-    }
-
-    /// `input` as its writer takes it: the fields of other formats' natives
-    /// that OpenAI can do without are dropped, and one that could change
-    /// the answer is refused. A plugin that adds OpenAI's own fields to an
-    /// input from another format's client admits it first.
-    pub fn admit(&self, input: &Input) -> Result<Input, Fault> {
-        input::admit(input)
     }
 }
 
@@ -151,9 +110,7 @@ impl Upstream for OpenAiRealtime {
     }
 
     fn reach(&self) -> Reach {
-        Reach::Session {
-            binary_text: SPEC.binary_text,
-        }
+        SPEC.reach()
     }
 
     fn provider(&self, name: String, connect: Connect) -> Provider {
@@ -167,29 +124,36 @@ impl Format<ProviderIo, Output, Input> for OpenAiRealtime {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        // The model routing chose, else the one the client's handshake asks for.
-        let wire = io.extensions().get::<Original>();
-        let chosen = io.extensions().get::<SessionModel>().map(|m| m.0.clone());
-        let asked = || requested_model(wire?);
-        let model = chosen.or_else(asked).ok_or_else(|| {
-            Fault::bad_request(
-                "OpenAI Realtime takes its model at connect: name it with ?model= on the session's URL",
-            )
-        })?;
-        // OpenAI opens a transcription at its intent, with no model: the
-        // model is the one that transcribes.
-        let uri = wire.and_then(|w| Some(w.get()?.uri().clone()));
-        let transcribing = uri.is_some_and(|uri| {
-            purpose_at(&uri) == Some(Purpose::Transcription) || transcribes_at(&uri)
-        });
-        let query = match transcribing {
-            true => TRANSCRIPTION_QUERY.to_owned(),
-            false => model_query(&model),
-        };
-        let mut provider = input::Provider::new(model, transcribing);
+        let (query, mut provider, mut reader) = call(&io)?;
         let write = Box::new(move |event: &Input, out: &mut Vec<Bytes>| provider.write(event, out));
-        let mut provider = output::Provider::default();
-        let read = move |raw: Bytes, out: &mut Vec<Output>| provider.read(raw, out);
+        let read = move |raw: Bytes, out: &mut Vec<Output>| reader.read(raw, out);
         Ok(SPEC.provider(io, Some(query), write, Box::new(read), None))
     }
+}
+
+/// A call's query, its writer of the client's events and its reader of the
+/// provider's frames: it dials the model routing chose, else the one the
+/// client's handshake asks for.
+fn call(io: &ProviderIo) -> Result<(String, input::Provider, output::Provider), Fault> {
+    let model = dialled_model(io).ok_or_else(|| {
+        Fault::bad_request(
+            "OpenAI Realtime takes its model at connect: name it with ?model= on the session's URL",
+        )
+    })?;
+    // OpenAI opens a transcription at its intent, with no model: the model
+    // is the one that transcribes.
+    let wire = io.extensions().get::<Original>();
+    let uri = wire.and_then(|w| Some(w.get()?.uri().clone()));
+    let transcribing = uri.is_some_and(|uri| {
+        purpose_at(&uri) == Some(Purpose::Transcription) || transcribes_at(&uri)
+    });
+    let query = match transcribing {
+        true => TRANSCRIPTION_QUERY.to_owned(),
+        false => model_query(&model),
+    };
+    Ok((
+        query,
+        input::Provider::new(model, transcribing),
+        output::Provider::default(),
+    ))
 }
