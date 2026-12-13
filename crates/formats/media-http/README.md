@@ -74,6 +74,9 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   or more for a list relayed as written), each at its own `index`, in any
   order; a count that differs, an index twice or one past the inputs is a
   provider fault.
+- An embedding vector with a non-finite component, including a JSON number
+  outside the range of `f32`, is refused as an unreadable provider response
+  instead of being rewritten with JSON `null` components.
 - A client body without its required field (`prompt`, an edit's `image`,
   `file`, `input`) is refused, 400, before any call. A provider's error is
   read leniently, as compatible servers write it, and a client's is written
