@@ -1,0 +1,139 @@
+[package]
+name = "respan-gateway-examples"
+description = "Runnable examples of building on the gateway's crates, one self-contained file each."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+uuid.workspace = true
+parking_lot.workspace = true
+respan-gateway-http-faults.workspace = true
+respan-gateway-passthrough-http.workspace = true
+respan-gateway-realtime.workspace = true
+respan-gateway-realtime-ws.workspace = true
+respan-gateway-conversation.workspace = true
+respan-gateway-conversation-http.workspace = true
+respan-gateway-media.workspace = true
+respan-gateway-media-http.workspace = true
+respan-gateway-plugin-fallback.workspace = true
+respan-gateway-core.workspace = true
+respan-gateway-http.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+respan-gateway-plugin-relay = { path = "../../crates/plugins/relay" }
+respan-gateway-plugin-routing = { path = "../../crates/plugins/routing" }
+sha2 = "0.10"
+respan-gateway-http.workspace = true
+respan-gateway-http-transport = { path = "../../crates/wires/http-transport" }
+respan-gateway-mcp = { path = "../../crates/kinds/mcp" }
+respan-gateway-mcp-http = { path = "../../crates/formats/mcp-http" }
+respan-gateway-ws = { path = "../../crates/wires/ws" }
+respan-gateway-serve = { path = "../../crates/serve" }
+mockllm = { git = "https://github.com/lihe07/mockllm", rev = "26cf441" }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+async-trait.workspace = true
+base64 = "0.22"
+axum = { workspace = true, features = ["ws"] }
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+tracing = "0.1"
+
+[[example]]
+name = "billing"
+path = "billing.rs"
+
+[[example]]
+name = "logging"
+path = "logging.rs"
+
+[[example]]
+name = "guardrail"
+path = "guardrail.rs"
+
+[[example]]
+name = "pii"
+path = "pii.rs"
+
+[[example]]
+name = "admission"
+path = "admission.rs"
+
+[[example]]
+name = "tenants"
+path = "tenants.rs"
+
+[[example]]
+name = "media_caps"
+path = "media_caps.rs"
+
+[[example]]
+name = "fallback"
+path = "fallback.rs"
+
+[[example]]
+name = "judge"
+path = "judge.rs"
+
+[[example]]
+name = "batch_split"
+path = "batch_split.rs"
+
+[[example]]
+name = "models_merge"
+path = "models_merge.rs"
+
+[[example]]
+name = "mcp_proxy"
+path = "mcp_proxy.rs"
+
+[[example]]
+name = "custom_format"
+path = "custom_format.rs"
+
+[[example]]
+name = "custom_transport"
+path = "custom_transport.rs"
+
+[[example]]
+name = "attachments"
+path = "attachments.rs"
+
+[[example]]
+name = "embedded"
+path = "embedded.rs"
+
+[[example]]
+name = "local_proxy"
+path = "local_proxy.rs"
+
+[[example]]
+name = "jobs"
+path = "jobs.rs"
+
+[[example]]
+name = "background_jobs"
+path = "background_jobs.rs"
+
+[[example]]
+name = "realtime"
+path = "realtime.rs"
+
+[[example]]
+name = "gemini_live"
+path = "gemini_live.rs"
+
+[[example]]
+name = "tool_guard"
+path = "tool_guard.rs"

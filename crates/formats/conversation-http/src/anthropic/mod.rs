@@ -11,22 +11,35 @@
 //!   `thinking` block opens a [`Block::Text`], [`Block::ToolCall`] or
 //!   [`Block::Reasoning`]; `text_delta`, `input_json_delta` and
 //!   `thinking_delta` are its deltas, and `content_block_stop` its end. A
-//!   whole body's blocks are the same events, one delta each.
+//!   whole body's blocks are the same events, one delta each. A
+//!   `thinking_delta` that says more than its text (`estimated_tokens`, the
+//!   progress of thinking that is not shown) is also an
+//!   [`Output::BlockNative`] of the event without the text.
 //! - `message_delta`'s `stop_reason` is the [`Output::Finish`]; `usage` of
 //!   `message_start` and `message_delta` are [`Output::Usage`] increments.
-//! - A block's fields the kind has no place for, its `signature` (a
-//!   `signature_delta`) among them, are its [`Output::block_fields`].
-//! - What else the kind has no form for is a [`Output::Native`] of this
-//!   format, as the stream event that carries it: `ping`, a block
-//!   of another type (and its deltas and stop), citations, a `stop_sequence`
-//!   (as a `message_delta`), an event of an unknown type. In a whole body a
-//!   block of another type is a `content_block_start` of the whole block.
+//! - A block's fields the kind has no place for are its
+//!   [`Output::BlockFields`].
+//! - What else the kind has no form for is a native of this format, as the
+//!   stream event that carries it: an [`Output::BlockNative`] if it has an
+//!   `index` (a block of another type, its deltas and stop, citations), else
+//!   an [`Output::Native`] (`ping`, a `stop_sequence` as a `message_delta`,
+//!   an event of an unknown type). The block's number is the `index` written.
+//!   In a whole body a block of another type is a `content_block_start` of
+//!   the whole block.
 //!   `message_stop` ends the stream.
 //!
 //! Encoders do the reverse. A stream's blocks are written one at a time, as
 //! Anthropic does: a block that opens while another is open waits, with its
 //! deltas, until that one ends. A whole body is written from the events
 //! collected, empty text blocks left out, as Anthropic refuses them.
+//!
+//! A call the gateway ran ([`Block::GatewayCall`]) is an `mcp_tool_use` block
+//! of the server `respan-gateway`, and its result ([`Block::ToolResult`]) the
+//! `mcp_tool_result` after it. A stream writes each whole as it ends: the
+//! call's input is in its `content_block_start`, with no `input_json_delta`,
+//! as an SDK without the beta types drops those deltas of an `mcp_tool_use`. A request's assistant message with such a
+//! pair has it read back as the kind's tool call, and its result a user's
+//! message after it; another server's blocks stay native.
 
 mod decode;
 mod encode;
@@ -36,32 +49,36 @@ mod request;
 mod tests;
 
 use crate::schema::{
-    Asked, Names, NativeFieldsExt, Schema, UsageFields, arguments_object, check_usage, count,
-    decode_content, decode_message, encode_content, encode_message, merge_details, merge_fields,
-    merge_into, native_fields, own_fields, says, set, stop_json, unsupported_fields,
-    unwritable_content, usage_extra,
+    Asked, GATEWAY_SERVER, Names, Own, Schema, UsageFields, arguments_object, check_usage,
+    claude_sampling, count, decode_content, decode_message, edit_native, encode_content,
+    encode_message, merge_details, merge_fields, merge_into, merge_missing, own_fields, says,
+    sealed, set, stop_json, unsupported_fields, unwritable_content, usage_extra,
 };
 use respan_gateway_conversation::{
-    Assembled, AssembledItem, Block, Content, Finish, Input, Message, Output, Role, Usage,
-    block_fields,
+    Assembled, AssembledItem, Block, CacheMark, Content, Finish, Input, Message, Output, Role,
+    Usage,
 };
 use respan_gateway_core::Provider;
-use respan_gateway_core::{Connection, Fault, Format, NativeValue};
+use respan_gateway_core::{Connection, Fault, Format};
 use respan_gateway_http::{ClientIo, Encoder, ProviderIo, http};
 use respan_gateway_http::{Connect, KeyIn, Upstream};
 use serde_json::{Map, Value, json};
+use std::marker::PhantomData;
 
 use decode::AnthropicDecoder;
 use encode::EventStream;
+pub(crate) use request::{
+    effort_name, effort_thinking, fit_effort, fit_sampling, fit_thinking, write_thinking,
+};
 use request::{
-    effort_thinking, read_effort, read_output, read_thinking, read_tools_of, write_output,
-    write_thinking, write_tools,
+    ran_steps, read_effort, read_output, read_thinking, read_tools_of, signed, write_output,
+    write_tools,
 };
 
 /// The `max_tokens` of a translated request without one, as it is required.
 const DEFAULT_MAX_TOKENS: u64 = 4096;
 
-const FINISH: Names<Finish> = Names(
+const FINISH: Names<Finish, AnthropicMessages> = Names(
     &[
         ("end_turn", Finish::Stop),
         ("stop_sequence", Finish::Stop),
@@ -69,16 +86,18 @@ const FINISH: Names<Finish> = Names(
         ("tool_use", Finish::ToolUse),
         ("refusal", Finish::Filtered),
     ],
-    ANTHROPIC,
+    PhantomData,
 );
 
 /// A reason as a [`Finish`]: a full context window is the token limit to
 /// another format.
 fn finish_of(reason: &str) -> Finish {
     match reason {
-        "model_context_window_exceeded" => Finish::native_or(ANTHROPIC, reason, Finish::Length),
+        "model_context_window_exceeded" => {
+            Finish::native(AnthropicMessages::native(reason), Some(Finish::Length))
+        }
         // A tool loop Anthropic paused, such as a long web search: incomplete.
-        "pause_turn" => Finish::native_or(ANTHROPIC, reason, Finish::Length),
+        "pause_turn" => Finish::native(AnthropicMessages::native(reason), Some(Finish::Length)),
         _ => FINISH.finish(reason),
     }
 }
@@ -150,10 +169,20 @@ const KNOWN: &[&str] = &[
     "metadata",
 ];
 
-/// Roles a message can have; system prompts have their own field.
+/// Roles written in messages; leading instructions have their own field.
 const ROLES: Names<Role> = Names(
     &[("user", Role::User), ("assistant", Role::Assistant)],
-    ANTHROPIC,
+    PhantomData,
+);
+
+/// Clients can also send inline instructions in messages.
+const READ_ROLES: Names<Role> = Names(
+    &[
+        ("system", Role::System),
+        ("user", Role::User),
+        ("assistant", Role::Assistant),
+    ],
+    PhantomData,
 );
 
 /// Whether a message is instructions: Anthropic has one system prompt for a
@@ -163,37 +192,39 @@ fn is_system(m: &Message) -> bool {
 }
 
 /// The parts of the leading system messages, as the system prompt, and
-/// the rest; a later system message is refused.
-fn split_system(chat: &Input) -> Result<(Vec<Content>, &[Message]), Fault> {
+/// the rest, where a later system message is a user's.
+// WARN: a system message's own fields have no place in the prompt; dropped.
+fn split_system(chat: &Input) -> (Vec<Content>, &[Message]) {
     let lead = chat.messages.iter().take_while(|m| is_system(m)).count();
     let (system, rest) = chat.messages.split_at(lead);
-    if rest.iter().any(is_system) {
-        return Err(Fault::bad_request(
-            "Anthropic has no place for a system message after the conversation starts",
-        ));
-    }
-    if !system.iter().all(unsaid) {
-        return Err(Fault::bad_request(
-            "Anthropic's system prompt has no place for a message's other fields",
-        ));
-    }
     let parts = system.iter().flat_map(|m| m.content.iter().cloned());
-    Ok((parts.collect(), rest))
+    (parts.collect(), rest)
 }
 
-/// `m` as Anthropic takes it: without reasoning it did not sign, which it
-/// refuses and lets an earlier turn leave out, and without empty text parts
-/// if it says something else, such as a tool call.
+/// `m` as Anthropic takes it: its signed reasoning a `thinking` block,
+/// without reasoning it did not sign, which it refuses and lets an earlier
+/// turn leave out, and without empty text parts if it says something else,
+/// such as a tool call.
 fn writable(m: &Message) -> std::borrow::Cow<'_, Message> {
-    let unsigned = |c: &Content| match c {
-        Content::Reasoning { native, .. } => {
-            native.format() != Some(ANTHROPIC) || !native.fields().contains_key("signature")
-        }
-        _ => false,
-    };
     let mut m = std::borrow::Cow::Borrowed(m);
-    if m.content.iter().any(unsigned) {
-        m.to_mut().content.retain(|c| !unsigned(c));
+    if m.content
+        .iter()
+        .any(|c| matches!(c, Content::Reasoning { .. } | Content::Signature(_)))
+    {
+        let content = sealed(&m.content)
+            .filter_map(|(part, signature)| match part {
+                Content::Reasoning { text, native } => {
+                    let mut block =
+                        json!({ "type": "thinking", "thinking": text, "signature": signature? });
+                    merge_missing(&mut block, AnthropicMessages::fields(native).clone());
+                    Some(Content::Native(AnthropicMessages::native(block)))
+                }
+                // WARN: Anthropic signs only thinking; another part's signature is dropped here, silently.
+                Content::Signature(_) => None,
+                part => Some(part.clone()),
+            })
+            .collect();
+        m.to_mut().content = content;
     }
     let empty = |c: &Content| matches!(c, Content::Text { text, .. } if text.is_empty());
     if m.content.iter().any(empty) && !m.content.iter().all(empty) {
@@ -211,7 +242,7 @@ fn is_empty(m: &Message) -> bool {
 
 /// Whether a message's fields are none Anthropic writes.
 fn unsaid(m: &Message) -> bool {
-    m.native.format() != Some(ANTHROPIC)
+    AnthropicMessages::fields(&m.native).is_empty()
 }
 
 /// Anthropic counts no reasoning apart from the output.
@@ -230,10 +261,37 @@ impl Schema for AnthropicMessages {
     const OWN: &'static [&'static str] = &["metadata", "output_config", "thinking"];
     type Decoding = AnthropicDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        let field = match mark {
+            CacheMark::Default => json!({ "type": "ephemeral" }),
+            CacheMark::Long => json!({ "type": "ephemeral", "ttl": "1h" }),
+            _ => return None,
+        };
+        Some(("cache_control", field))
+    }
+
+    /// A lifetime it spells out that is its default stays the part's own.
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        let key = "cache_control";
+        [CacheMark::Default, CacheMark::Long]
+            .into_iter()
+            .find(|mark| Self::cache_field(*mark).is_some_and(|(_, f)| fields.get(key) == Some(&f)))
+            .map(|mark| (key, mark))
+    }
+
     /// A client of another format names its reasoning by an effort alone:
-    /// Claude thinks as its model does for it ([`effort_thinking`]).
+    /// Claude thinks as its model does for it (`effort_thinking`), to an
+    /// effort it has (`fit_effort`), and is sent only the sampling it takes
+    /// (`fit_sampling`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         effort_thinking(v);
+        fit_effort(v);
+        fit_sampling(v);
+    }
+
+    /// Claude is sent only the thinking its model takes (`fit_thinking`).
+    fn prepare_call(v: &mut Map<String, Value>) {
+        fit_thinking(v);
     }
 
     fn decoder(&self) -> AnthropicDecoder {
@@ -244,7 +302,7 @@ impl Schema for AnthropicMessages {
         self.decoder().body(v, out)
     }
 
-    fn decode_part(p: &Value) -> Option<Content> {
+    fn decode_part(p: &Value) -> Result<Option<Content>, Fault> {
         request::decode_part(p)
     }
 
@@ -270,7 +328,7 @@ impl Schema for AnthropicMessages {
     }
 
     /// The system prompt becomes a leading system message.
-    fn decode_json(&self, v: &Value) -> Input {
+    fn decode_json(&self, v: &Value) -> Result<Input, Fault> {
         let mut chat = Input::default();
         chat.options.max_output_tokens = v["max_tokens"].as_u64();
         chat.options.temperature = v["temperature"].as_f64();
@@ -283,7 +341,7 @@ impl Schema for AnthropicMessages {
             .filter_map(|s| s.as_str().map(Into::into))
             .collect();
         chat.user = v["metadata"]["user_id"].as_str().map(Into::into);
-        chat.native = native_fields(ANTHROPIC, unsupported_fields(v, KNOWN, &[]));
+        chat.native = AnthropicMessages::native(unsupported_fields(v, KNOWN, &[]));
         // Metadata beside the user id is kept for this format to write again.
         let others = v["metadata"].as_object().into_iter().flatten();
         let others: Map<String, Value> = others
@@ -291,50 +349,38 @@ impl Schema for AnthropicMessages {
             .map(|(k, x)| (k.clone(), x.clone()))
             .collect();
         if !others.is_empty() {
-            chat.native
-                .fields_mut(ANTHROPIC)
-                .insert("metadata".into(), others.into());
+            edit_native::<Self, _>(&mut chat.native, |f| {
+                f.insert("metadata".into(), others.into())
+            });
         }
         if says(&v["system"]) {
             let mut system = Message::new(Role::System, "");
-            system.content = decode_content::<Self>(&v["system"]);
+            system.content = decode_content::<Self>(&v["system"])?;
             chat.messages.push(system);
         }
         for m in v["messages"].as_array().into_iter().flatten() {
-            chat.messages.push(decode_message::<Self>(m, &ROLES));
+            let mut message = decode_message::<Self>(m, &READ_ROLES)?;
+            signed(&mut message, &m["content"]);
+            chat.messages.extend(ran_steps(message)?);
         }
         read_tools_of(v, &mut chat);
-        chat.native = native_fields(ANTHROPIC, std::mem::take(chat.native.fields_mut(ANTHROPIC)));
         read_output(v, &mut chat);
         read_thinking(&mut chat);
         read_effort(&mut chat);
-        chat
+        crate::schema::lift_marks::<Self>(&mut chat);
+        Ok(chat)
     }
 
     fn encode_json(&self, chat: &Input) -> Result<Map<String, Value>, Fault> {
-        let (system, rest) = split_system(chat)?;
-        if rest.is_empty() {
-            return Err(Fault::bad_request(
-                "Anthropic needs at least one user or assistant message",
-            ));
-        }
-        if chat.options.temperature.is_some_and(|t| t > 1.0) {
-            return Err(Fault::bad_request(
-                "Anthropic's temperature is at most 1, so a higher one cannot be translated",
-            ));
-        }
-        let thinking = write_thinking(chat)?;
+        let (system, rest) = split_system(chat);
+        let thinking = write_thinking(chat);
         // Anthropic's `max_tokens` must exceed the thinking budget.
         let budget = thinking.as_ref().and_then(|t| t["budget_tokens"].as_u64());
-        let default = match budget {
-            Some(budget) if budget >= DEFAULT_MAX_TOKENS => {
-                budget.saturating_add(DEFAULT_MAX_TOKENS)
-            }
-            _ => DEFAULT_MAX_TOKENS,
-        };
         let mut v = Map::new();
-        let max_tokens = chat.options.max_output_tokens.unwrap_or(default);
-        v.insert("max_tokens".into(), max_tokens.into());
+        let o = &chat.options;
+        let max = o.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        let (max_tokens, temperature, top_p) = claude_sampling(o, Some(max), budget);
+        v.insert("max_tokens".into(), max_tokens.unwrap_or(max).into());
         set(
             &mut v,
             "system",
@@ -351,35 +397,32 @@ impl Schema for AnthropicMessages {
             .enumerate()
             .filter(|(i, m)| *i == last || !is_empty(m));
         let messages = kept.map(|(_, m)| encode_message::<Self>(&m, &ROLES));
-        let messages: Vec<Value> = messages.collect::<Result<_, _>>()?;
+        let mut messages: Vec<Value> = messages.collect::<Result<_, _>>()?;
+        // WARN: a message whose every part was dropped is left out.
+        messages.retain(|m| m["content"] != json!([]));
+        if messages.is_empty() {
+            return Err(Fault::bad_request(
+                "Anthropic needs at least one user or assistant message",
+            ));
+        }
         v.insert("messages".into(), messages.into());
-        set(
-            &mut v,
-            "temperature",
-            chat.options.temperature.map(Into::into),
-        );
-        set(&mut v, "top_p", chat.options.top_p.map(Into::into));
-        set(&mut v, "top_k", chat.options.top_k.map(Into::into));
+        set(&mut v, "temperature", temperature.map(Into::into));
+        set(&mut v, "top_p", top_p.map(Into::into));
+        set(&mut v, "top_k", o.top_k.map(Into::into));
         set(&mut v, "stop_sequences", stop_json(&chat.options.stop));
         let mut metadata = Value::Object(Map::new());
-        if let Some(user) = &chat.user {
+        if let Some(user) = chat
+            .user
+            .as_ref()
+            .or(chat.options.safety_identifier.as_ref())
+        {
             metadata["user_id"] = user.as_str().into();
         }
-        let own = chat.native.format() == Some(ANTHROPIC);
-        if let Some(more) = chat
-            .native
-            .fields()
+        if let Some(more) = Self::fields(&chat.native)
             .get("metadata")
             .and_then(Value::as_object)
         {
-            merge_fields(
-                &mut metadata,
-                &more
-                    .iter()
-                    .filter(|_| own)
-                    .map(|(k, x)| (k.clone(), x.clone()))
-                    .collect(),
-            );
+            merge_fields(&mut metadata, more);
         }
         let empty = metadata.as_object().is_none_or(Map::is_empty);
         set(&mut v, "metadata", (!empty).then_some(metadata));
@@ -410,12 +453,24 @@ impl Schema for AnthropicMessages {
                     let block = match &part.kind {
                         Block::Text if part.text.is_empty() => continue,
                         Block::Text => json!({ "type": "text", "text": part.text }),
-                        Block::Reasoning => json!({ "type": "thinking", "thinking": part.text }),
+                        Block::Reasoning => {
+                            let mut b = json!({ "type": "thinking", "thinking": part.text });
+                            if let Some(s) = whole.signature(part.block) {
+                                b["signature"] = s.into();
+                            }
+                            b
+                        }
                         Block::ToolCall { id, name } => {
                             let input =
                                 arguments_object(&part.text).map_err(|_| unwritable_content())?;
                             json!({ "type": "tool_use", "id": id, "name": name, "input": input })
                         }
+                        Block::GatewayCall { id, name } => {
+                            let input =
+                                arguments_object(&part.text).map_err(|_| unwritable_content())?;
+                            ran_call(id, name, input)
+                        }
+                        Block::ToolResult { id, is_error } => ran_result(id, *is_error, &part.text),
                         _ => return Err(unwritable_content()),
                     };
                     let mut block = block;
@@ -425,40 +480,39 @@ impl Schema for AnthropicMessages {
                     at.push((part.block, content.len()));
                     content.push(block);
                 }
-                AssembledItem::Native(NativeValue { format, value: raw })
-                    if **format == *ANTHROPIC && block_fields(raw).is_some() =>
-                {
-                    let Some((block, more)) = block_fields(raw) else {
-                        continue;
-                    };
-                    // A block placed takes them now, as a signature after it.
-                    match at.iter().find(|(b, _)| *b == block) {
-                        Some((_, place)) => merge_fields(&mut content[*place], more),
-                        None => fields.push((block, more.clone())),
+                AssembledItem::Signature { block: None, data } => {
+                    content.push(json!({ "type": "redacted_thinking", "data": data }));
+                }
+                // WARN: Anthropic signs only thinking; another block's signature is dropped here, silently.
+                AssembledItem::Signature { .. } => {}
+                AssembledItem::BlockFields { block, native } if Self::value(native).is_some() => {
+                    let native = Self::fields(native);
+                    match at.iter().find(|(b, _)| b == block) {
+                        Some((_, place)) => merge_fields(&mut content[*place], native),
+                        None => fields.push((*block, native.clone())),
                     }
                 }
-                AssembledItem::Native(NativeValue { format, value: raw })
-                    if **format == *ANTHROPIC =>
-                {
-                    let place = raw["index"]
-                        .as_u64()
-                        .and_then(|i| u32::try_from(i).ok())
-                        .and_then(|i| at.iter().find(|(b, _)| *b == i))
-                        .map(|(_, place)| *place);
+                AssembledItem::Native(n) if Self::value(n).is_some() => {
+                    let raw = Self::value(n).unwrap_or_default();
+                    match raw["type"].as_str() {
+                        Some("ping") => {}
+                        Some("message_delta") => stop.add(raw),
+                        // WARN: an event of a type a body has no place for is dropped.
+                        _ => {}
+                    }
+                }
+                AssembledItem::BlockNative { block, native } if Self::value(native).is_some() => {
+                    let raw = Self::value(native).unwrap_or_default();
+                    let place = at.iter().find(|(b, _)| b == block).map(|(_, place)| *place);
                     match (raw["type"].as_str(), place) {
                         (Some("content_block_start"), _) => {
-                            let index = raw["index"].as_u64().and_then(|i| u32::try_from(i).ok());
-                            at.extend(index.map(|i| (i, content.len())));
+                            at.push((*block, content.len()));
                             content.push(raw["content_block"].clone());
                         }
-                        (Some("content_block_stop" | "ping"), _) => {}
-                        (Some("message_delta"), _) => stop.add(raw),
+                        (Some("content_block_stop"), _) => {}
                         (Some("content_block_delta"), Some(place)) => {
                             let delta = &raw["delta"];
                             match delta["type"].as_str() {
-                                Some("signature_delta") => {
-                                    content[place]["signature"] = delta["signature"].clone();
-                                }
                                 Some("citations_delta") => {
                                     let cites = &mut content[place]["citations"];
                                     if !cites.is_array() {
@@ -475,14 +529,16 @@ impl Schema for AnthropicMessages {
                                         None => input.push((place, json.to_owned())),
                                     }
                                 }
-                                _ => return Err(unwritable_content()),
+                                // WARN: a delta a body has no place for is dropped.
+                                _ => {}
                             }
                         }
-                        _ => return Err(unwritable_content()),
+                        // WARN: so is an event of a block that never started.
+                        _ => {}
                     }
                 }
                 // Another format's: only a client of that format could read it.
-                AssembledItem::Native(_) => {}
+                _ => {}
             }
         }
         for (place, text) in input {
@@ -499,7 +555,7 @@ impl Schema for AnthropicMessages {
         body.insert("type".into(), "message".into());
         body.insert("role".into(), "assistant".into());
         body.insert("model".into(), model.into());
-        body.extend(own_fields(whole.start.as_ref(), ANTHROPIC));
+        body.extend(own_fields::<AnthropicMessages>(whole.start.as_ref()));
         body.insert("content".into(), content.into());
         body.insert("stop_reason".into(), stop.reason(finish)?.into());
         let sequence = stop.delta.get("stop_sequence").cloned();
@@ -513,6 +569,24 @@ impl Schema for AnthropicMessages {
         let error = json!({ "type": fault.code(), "message": fault.message() });
         json!({ "type": "error", "error": merge_details(error, fault) })
     }
+}
+
+/// A call the gateway ran, as an `mcp_tool_use` block of its server
+/// ([`GATEWAY_SERVER`]).
+fn ran_call(id: &str, name: &str, input: Value) -> Value {
+    json!({
+        "type": "mcp_tool_use", "id": id, "name": name, "server_name": GATEWAY_SERVER,
+        "input": input,
+    })
+}
+
+/// What the tool of a call the gateway ran answered, as an
+/// `mcp_tool_result` block.
+fn ran_result(id: &str, is_error: bool, text: &str) -> Value {
+    let content = json!([{ "type": "text", "text": text }]);
+    json!({
+        "type": "mcp_tool_result", "tool_use_id": id, "is_error": is_error, "content": content,
+    })
 }
 
 /// What a `message_delta` [`Output::Native`] says beyond the finish and usage:
@@ -560,6 +634,14 @@ fn usage_body(u: &Usage, native: &Map<String, Value>) -> Value {
     if written > 0 {
         body["cache_creation_input_tokens"] = json!(written);
     }
+    // A usage read in this format says its own lifetimes, in `native`.
+    let long = u.cache_write_long_input_tokens.min(written);
+    if long > 0 {
+        body["cache_creation"] = json!({
+            "ephemeral_5m_input_tokens": written - long,
+            "ephemeral_1h_input_tokens": long,
+        });
+    }
     if u.reasoning_tokens > 0 {
         body["output_tokens_details"] = json!({ "thinking_tokens": u.reasoning_tokens });
     }
@@ -591,6 +673,8 @@ fn usage_of(u: &Value) -> Result<Usage, Fault> {
         usage.input_tokens = input.saturating_add(cached).saturating_add(written);
         usage.cached_input_tokens = cached;
         usage.cache_write_input_tokens = written;
+        let long = count(u.pointer("/cache_creation/ephemeral_1h_input_tokens"))?;
+        usage.cache_write_long_input_tokens = long.unwrap_or(0).min(written);
     }
     usage.output_tokens = n("output_tokens")?.unwrap_or(0);
     let thinking = u.pointer("/output_tokens_details/thinking_tokens");

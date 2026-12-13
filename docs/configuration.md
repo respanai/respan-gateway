@@ -88,7 +88,8 @@ A provider is a `vendor` with its key, or any compatible endpoint given
 `formats` and a `base_url`. The vendors are `openai`, `anthropic`, `gemini`,
 `respan`, `typesafe`, `groq`, `deepseek`, `openrouter`, `xai`, `mistral`,
 `together`, `fireworks`, `ollama`, `azure`, `vllm`, `cloudflare`, `cerebras`,
-`perplexity`, `deepinfra` and `empiriolabs`. Each vendor's tier, key, formats and
+`perplexity`, `deepinfra`, `empiriolabs`, `phonic`, `morph`, `stepfun`, `qwen`,
+`baseten`, `concentrate`, `primeintellect`, `zai`, `deeprelay`, `bfl`, `elevenlabs`, `vidu`, `runway`, `ideogram` and `subquadratic`. Each vendor's tier, key, formats and
 base URL are in [Vendors](vendors.md).
 
 ## Network
@@ -160,7 +161,8 @@ A request's model goes, in order, to:
 5. otherwise, the default provider for that kind of request.
 
 A route's `to` is a candidate or a list: `provider`, `provider/model`, or
-`provider/{model}`. `pick` orders the candidates: `first`, `cheapest`,
+`provider/{model}`. Each target may appear only once, regardless of its
+`weight`. `pick` orders the candidates: `first`, `cheapest`,
 `fastest`, `weighted` or `random`. `needs = ["tools"]` drops models that
 lack a capability, and `when` limits a route to certain client keys or
 kinds. A failed candidate falls back to the next (`tries`, `backoff`), and
@@ -186,7 +188,14 @@ A Responses client's `previous_response_id` works with every provider, not
 only OpenAI. When a translated provider keeps no state, the gateway keeps
 it in memory for `keep` (default 1 hour). A Chat client's reasoning between
 tool calls is kept the same way when OpenAI's Responses API serves it.
-`[plugins.responses] enabled = false` turns this off.
+The gateway also serves OpenAI's Conversations API (`/v1/conversations`),
+from conversations it keeps in memory for `keep` after each was last read,
+and a Responses request naming a `conversation` is sent its items with
+every provider. `[plugins.responses] enabled = false` turns this off.
+
+A Responses client may also connect over WebSocket (OpenAI's WebSocket
+mode, at `/v1/responses`): each `response.create` it sends is a streamed
+`POST /v1/responses` of its own, to any provider, as above.
 
 ## Tools
 

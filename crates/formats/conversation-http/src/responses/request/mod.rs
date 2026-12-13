@@ -7,7 +7,9 @@
 //! assistant produced (messages, function calls, reasoning) are one assistant
 //! message, and consecutive function call outputs are one user message of
 //! results. On an assistant message the item's fields are under `message`, on the first text part, which opens a new
-//! message item when it carries them. An item the kind has no form for is a
+//! message item when it carries them. A call the gateway ran, an `mcp_call`
+//! of its server with its output or error, is the assistant's tool call, and
+//! its result a user's message after it. An item the kind has no form for is a
 //! message of the native role `item`, holding the item as a native part.
 
 mod read;
@@ -16,14 +18,14 @@ mod write;
 
 pub(super) use read::read_input;
 pub(super) use settings::{
-    decode_part, encode_part, read_format, read_reasoning, read_tools, read_verbosity,
-    write_format, write_reasoning, write_tools,
+    decode_part, encode_part, read_format, read_reasoning, read_tools, write_format,
+    write_reasoning, write_tools,
 };
 pub(super) use write::{INSTRUCTIONS, write_input};
 
-use super::RESPONSES;
 use crate::schema::Names;
 use respan_gateway_conversation::Role;
+use std::marker::PhantomData;
 
 /// Roles an input message can have.
 const ROLES: Names<Role> = Names(
@@ -33,7 +35,7 @@ const ROLES: Names<Role> = Names(
         ("user", Role::User),
         ("assistant", Role::Assistant),
     ],
-    RESPONSES,
+    PhantomData,
 );
 
 /// The role of a message that holds an item the kind has no form for.
