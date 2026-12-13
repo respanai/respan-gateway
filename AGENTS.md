@@ -60,3 +60,11 @@ are the commit message: `<scope>: <imperative, lowercase, no period>`, where
 the scope is a crate's name without `respan-gateway-` (`core`, `vendors`,
 `serve`, …), `gateway`, `ui`, `python`, `ci`, `docs` or `deps`. Push review
 fixes as new commits; don't rebase an open pull request.
+
+This repository is public. Titles, descriptions, commit messages, comments,
+code and docs carry nothing internal: no issue-tracker ids or links (Linear
+`DEV-…`), no links to private repositories or their pull requests, no
+customer, organization or user ids, no production traffic, cost or incident
+numbers, no internal host, cluster or account names, and no names of who
+decided or approved what. Describe the change and its tests on their own
+terms; keep the internal context in the internal tracker.
