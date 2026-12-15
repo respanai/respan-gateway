@@ -6,6 +6,7 @@ use crate::edge::{bind_provider, content, derived, dimensions, sends, unsupporte
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use respan_gateway_conversation::{Media, MediaSource};
+use respan_gateway_conversation_http::fields::media_type;
 use respan_gateway_conversation_http::gemini;
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format, Native};
@@ -231,7 +232,7 @@ fn omni_body(model: &str, create: &Create) -> Result<Bytes, Fault> {
                 ));
             };
             json!([
-                {"type": "image", "data": STANDARD.encode(bytes), "mime_type": reference.mime_type},
+                {"type": "image", "data": STANDARD.encode(bytes), "mime_type": media_type(&reference.mime_type)},
                 {"type": "text", "text": create.prompt},
             ])
         }
@@ -941,6 +942,16 @@ mod tests {
             Some("https://generativelanguage.googleapis.com/v1beta/files/f1x2:download?alt=media")
         );
         assert_eq!(file("FAILED").status, Status::Failed);
+    }
+
+    #[test]
+    fn a_jpg_reference_is_sent_as_a_jpeg() {
+        let mut create = Create::new("a paper boat");
+        let jpg = Media::new("image/jpg", MediaSource::Bytes(vec![1].into()));
+        create.reference = Some(jpg);
+        let body = omni_body("gemini-omni-1.1-flash", &create).unwrap_or_default();
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(body["input"][0]["mime_type"], "image/jpeg");
     }
 
     #[test]

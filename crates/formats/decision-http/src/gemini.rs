@@ -2,6 +2,7 @@
 //! content blocks for media, `criteria` by question type.
 
 use super::*;
+use respan_gateway_conversation_http::fields::media_type;
 use respan_gateway_conversation_http::gemini::GeminiGenerate;
 use respan_gateway_http::KeyIn;
 
@@ -264,7 +265,7 @@ fn evidence_of(state: &Value) -> Result<Value, Fault> {
                         let what = "an image only as a base64 data: URL with a mime type";
                         Fault::bad_request(format!("{GEMINI} takes {what}"))
                     })?;
-                    json!({"type": "image", "data": data, "mime_type": mime})
+                    json!({"type": "image", "data": data, "mime_type": media_type(mime)})
                 }
                 None => json!({"type": "text", "text": part.get("text").unwrap_or(part)}),
             });
@@ -532,6 +533,11 @@ mod tests {
             json!([{"type": "text", "text": "a"}, {"type": "text", "text": "\n"},
                 {"type": "text", "text": "hi"},
                 {"type": "image", "data": "aGk=", "mime_type": "image/png"}])
+        );
+        let jpg = image("data:IMAGE/JPG;base64,aGk=");
+        assert_eq!(
+            sent(user(json!([jpg]))).expect("call")[0]["mime_type"],
+            "image/jpeg"
         );
         let params = image("data:image/png;charset=x;base64,aGk=");
         assert_eq!(
