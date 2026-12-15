@@ -4,7 +4,7 @@
 
 use super::{said_error, says_error, videos};
 use crate::Natives;
-use crate::edge::{Step, bind_waited, boolean, dimensions, job_in, posts, whole_number};
+use crate::edge::{Step, bind_waited, boolean, dimensions, job_in, posts};
 use crate::openai::OpenAiImages;
 use crate::openai::missing;
 use respan_gateway_conversation::{Media, MediaSource};
@@ -47,9 +47,9 @@ const TASKED_WAN: [&str; 3] = ["wan2.1-", "wan2.2-", "wan2.5-"];
 /// or a data URL of its bytes; a task's `input`'s `prompt`, which takes no
 /// image. The count is `n`, one unless asked, as Wan makes four otherwise;
 /// a `size` is written `1024*768`, and `auto` sends none. A request's
-/// `negative_prompt`, `prompt_extend`, `watermark` and `seed`, as OpenAI's
-/// clients send them, are parameters too, a form's text read as a number or
-/// a boolean, a task's `negative_prompt` its `input`'s; other fields of
+/// `negative_prompt` and `seed` are parameters too, and so are the
+/// `prompt_extend` and `watermark` OpenAI's clients send, a form's text read
+/// as a boolean, a task's `negative_prompt` its `input`'s; other fields of
 /// another format, such as a `quality`, are dropped.
 ///
 /// Qwen-MT-Image translates the text in an image: the first image is its
@@ -138,7 +138,7 @@ fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 /// The body of a call for `input` to `service`.
 fn body(input: &Input, service: Service) -> Result<Map<String, Value>, Fault> {
     let native = OpenAiImages::fields(&input.native);
-    if native.contains_key("mask") {
+    if input.mask.is_some() {
         return Err(invalid("mask", "is not taken by DashScope"));
     }
     if native.get("response_format").is_some_and(|f| f != "url") {
@@ -159,7 +159,7 @@ fn body(input: &Input, service: Service) -> Result<Map<String, Value>, Fault> {
         let (w, h) = dimensions(size).ok_or_else(|| invalid("size", "must be WIDTHxHEIGHT"))?;
         parameters.insert("size".into(), format!("{w}*{h}").into());
     }
-    passed(native, &mut parameters)?;
+    passed(input, native, &mut parameters)?;
     let drawn = match service {
         Service::Generation => {
             let mut content: Vec<Value> = (input.images.iter())
@@ -209,20 +209,22 @@ fn translated(input: &Input, native: &Map<String, Value>) -> Result<Map<String, 
     Ok(v)
 }
 
-/// DashScope's parameters of `native` into `parameters`, a form's text read
-/// as the number or boolean it says.
-fn passed(native: &Map<String, Value>, parameters: &mut Map<String, Value>) -> Result<(), Fault> {
-    if let Some(text) = native.get("negative_prompt") {
-        parameters.insert("negative_prompt".into(), text.clone());
-    }
+/// DashScope's parameters of `input` and its `native` fields into
+/// `parameters`, a form's text read as the number or boolean it says.
+fn passed(
+    input: &Input,
+    native: &Map<String, Value>,
+    parameters: &mut Map<String, Value>,
+) -> Result<(), Fault> {
+    set(parameters, "negative_prompt", input.negative_prompt.clone());
     for key in ["prompt_extend", "watermark"] {
         if let Some(flag) = native.get(key) {
             let flag = boolean(flag).ok_or_else(|| invalid(key, "must be true or false"))?;
             parameters.insert(key.into(), flag.into());
         }
     }
-    if let Some(seed) = native.get("seed") {
-        let seed = whole_number(seed).ok_or_else(|| invalid("seed", "must be a whole number"))?;
+    if let Some(seed) = input.seed {
+        let seed = u32::try_from(seed).map_err(|_| invalid("seed", "must be a whole number"))?;
         parameters.insert("seed".into(), seed.into());
     }
     Ok(())
@@ -306,9 +308,11 @@ mod tests {
 
     #[test]
     fn a_generation_is_a_message_of_its_prompt_and_its_parameters() {
-        let native = json!({ "negative_prompt": "blur", "seed": "7", "watermark": "false",
-            "prompt_extend": true, "quality": "high", "output_format": "png" });
+        let native = json!({ "watermark": "false", "prompt_extend": true, "quality": "high" });
         let mut i = input("an apple", native);
+        i.negative_prompt = Some("blur".into());
+        i.seed = Some(7);
+        i.output_format = Some("png".into());
         i.size = Some("1024x768".into());
         let want = json!({ "model": "qwen-image-2.0",
             "input": { "messages": [{ "role": "user", "content": [{ "text": "an apple" }] }] },
@@ -340,14 +344,18 @@ mod tests {
     fn what_it_cannot_do_is_refused_before_the_call() {
         let refuses =
             |i: &Input| body(i, Service::Generation).is_err_and(|f| f.is(FaultKind::Client));
-        let mask = json!({ "mask": { "image_url": "data:image/png;base64,bXNr" } });
-        assert!(refuses(&input("p", mask)));
+        let mut masked = input("p", json!({}));
+        let mask = Media::new("image/png", MediaSource::Bytes(Bytes::from_static(b"msk")));
+        masked.mask = Some(mask);
+        assert!(refuses(&masked));
         assert!(refuses(&input(
             "p",
             json!({ "response_format": "b64_json" })
         )));
         assert!(!refuses(&input("p", json!({ "response_format": "url" }))));
-        assert!(refuses(&input("p", json!({ "seed": "seven" }))));
+        let mut seeded = input("p", json!({}));
+        seeded.seed = Some(-1);
+        assert!(refuses(&seeded));
         let mut sized = input("p", json!({}));
         sized.size = Some("large".into());
         assert!(refuses(&sized));
