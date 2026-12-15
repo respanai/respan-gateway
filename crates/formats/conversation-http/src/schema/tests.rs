@@ -571,6 +571,55 @@ fn a_tool_the_kind_cannot_say_costs_another_format_only_that_tool() {
 }
 
 #[test]
+fn a_tool_call_cut_at_the_token_limit_is_still_written_whole() {
+    let call = json!({ "id": "call_1", "type": "function",
+        "function": { "name": "f", "arguments": "{\"code\": \"def f(" } });
+    let body = json!({ "id": "c1", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [{ "index": 0, "finish_reason": "length",
+            "message": { "role": "assistant", "content": null, "tool_calls": [call] } }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 9, "total_tokens": 14 } });
+    let mut events = Vec::new();
+    OpenAiChat.decode_body(&body, &mut events).expect("read");
+    let mut whole = Assembled::default();
+    for e in &events {
+        whole.push(e).expect("pushed");
+    }
+    let written = AnthropicMessages.encode_whole(&whole).expect("anthropic");
+    assert_eq!(written["content"][0]["input"], json!({}), "{written}");
+    assert_eq!(written["stop_reason"], "max_tokens", "{written}");
+    let written = GeminiGenerate.encode_whole(&whole).expect("gemini");
+    let part = &written["candidates"][0]["content"]["parts"][0];
+    assert_eq!(part["functionCall"]["args"], json!({}), "{written}");
+}
+
+#[test]
+fn a_gemini_clients_own_call_keeps_its_thinking_as_it_asked() {
+    use respan_gateway_http::raw::Original;
+    let body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "thinkingConfig": { "thinkingLevel": "low" } },
+    });
+    let raw = Bytes::from(body.to_string());
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/v1beta/models/gemini-3-flash-preview:generateContent")
+        .body(raw.clone())
+        .expect("request");
+    let original = Original::new(request);
+    let mut chat = GeminiGenerate.decode_request(raw).expect("read");
+    chat.model = Some("gemini-3-flash-preview".into());
+    let mut head = http::Request::new(()).into_parts().0;
+    let call = Some(&original);
+    let mut encoder =
+        super::exchange::post(GeminiGenerate, &mut head, Some(&chat), call, None).expect("a call");
+    let mut frames = Vec::new();
+    encoder.encode(&chat, &mut frames).expect("encoded");
+    let sent: Value = serde_json::from_slice(&frames.concat()).expect("json");
+    let thinking = &sent["generationConfig"]["thinkingConfig"];
+    assert_eq!(thinking, &json!({ "thinkingLevel": "low" }), "{sent}");
+}
+
+#[test]
 fn openai_request_options_survive_both_openai_formats() {
     let fields = json!({
         "prompt_cache_key": "shared-prefix",

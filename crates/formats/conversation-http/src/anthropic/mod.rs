@@ -11,7 +11,10 @@
 //!   `thinking` block opens a [`Block::Text`], [`Block::ToolCall`] or
 //!   [`Block::Reasoning`]; `text_delta`, `input_json_delta` and
 //!   `thinking_delta` are its deltas, and `content_block_stop` its end. A
-//!   whole body's blocks are the same events, one delta each.
+//!   whole body's blocks are the same events, one delta each. A
+//!   `thinking_delta` that says more than its text (`estimated_tokens`, the
+//!   progress of thinking that is not shown) is also an
+//!   [`Output::BlockNative`] of the event without the text.
 //! - `message_delta`'s `stop_reason` is the [`Output::Finish`]; `usage` of
 //!   `message_start` and `message_delta` are [`Output::Usage`] increments.
 //! - A block's fields the kind has no place for are its
@@ -48,8 +51,9 @@ mod tests;
 use crate::schema::{
     Asked, GATEWAY_SERVER, Names, Own, Schema, UsageFields, arguments_object, check_usage,
     claude_sampling, count, decode_content, decode_message, edit_native, encode_content,
-    encode_message, merge_details, merge_fields, merge_into, merge_missing, own_fields, says,
-    sealed, set, stop_json, unsupported_fields, unwritable_content, usage_extra,
+    encode_message, merge_details, merge_fields, merge_into, merge_missing, own_fields,
+    said_arguments, says, sealed, set, stop_json, unsupported_fields, unwritable_content,
+    usage_extra,
 };
 use respan_gateway_conversation::{
     Assembled, AssembledItem, Block, CacheMark, Content, Finish, Input, Message, Output, Role,
@@ -166,9 +170,19 @@ const KNOWN: &[&str] = &[
     "metadata",
 ];
 
-/// Roles a message can have; system prompts have their own field.
+/// Roles written in messages; leading instructions have their own field.
 const ROLES: Names<Role> = Names(
     &[("user", Role::User), ("assistant", Role::Assistant)],
+    PhantomData,
+);
+
+/// Clients can also send inline instructions in messages.
+const READ_ROLES: Names<Role> = Names(
+    &[
+        ("system", Role::System),
+        ("user", Role::User),
+        ("assistant", Role::Assistant),
+    ],
     PhantomData,
 );
 
@@ -346,7 +360,7 @@ impl Schema for AnthropicMessages {
             chat.messages.push(system);
         }
         for m in v["messages"].as_array().into_iter().flatten() {
-            let mut message = decode_message::<Self>(m, &ROLES)?;
+            let mut message = decode_message::<Self>(m, &READ_ROLES)?;
             signed(&mut message, &m["content"]);
             chat.messages.extend(ran_steps(message)?);
         }
@@ -448,8 +462,7 @@ impl Schema for AnthropicMessages {
                             b
                         }
                         Block::ToolCall { id, name } => {
-                            let input =
-                                arguments_object(&part.text).map_err(|_| unwritable_content())?;
+                            let input = said_arguments(&part.text);
                             json!({ "type": "tool_use", "id": id, "name": name, "input": input })
                         }
                         Block::GatewayCall { id, name } => {
@@ -529,7 +542,7 @@ impl Schema for AnthropicMessages {
             }
         }
         for (place, text) in input {
-            content[place]["input"] = arguments_object(&text).map_err(|_| unwritable_content())?;
+            content[place]["input"] = said_arguments(&text);
         }
         let finish = whole.finish.as_ref().unwrap_or(&Finish::Stop);
         let (id, model) = whole

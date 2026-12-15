@@ -8,6 +8,7 @@ formats over HTTP are
 | Module | Kind | `Input` | `Output` events |
 | --- | --- | --- | --- |
 | `image` | Image generation and edits | `prompt`, source `images` (an edit has them), `count`, `size`, `aspect_ratio`, `resolution`, `seed`, `negative_prompt`, `mask`, `output_format` | `Start`, `Image`, `Usage` |
+| `segmentation` | The objects of an image or a video, each a box and a mask | `prompt`, `media` (the image or the video) | `Delta`, `Segmentation`, `Images`, `Frames` |
 | `transcription` | Speech to text, or to English (`Task`) | `audio`, `task`, `language`, `prompt`, `temperature` | `Delta`, `Transcript`, `Rendered`, `Usage`, `Seconds` |
 | `speech` | Text to speech | `text`, `voice`, `instructions`, `speed`, `audio_format`, `sample_rate` | `Audio` chunks, `Usage` |
 | `embedding` | Embeddings of texts, images and videos | `items` (`Text`, `Parts` of texts and media, or a format's own item), `dimensions`, `input_type` (`Query`, `Document`, `Classification`, `Clustering`) | `Start`, `Embedding` vectors, `Usage`, `InputTokens` by modality |
@@ -24,7 +25,9 @@ Every `Input` has an optional `model`, read by `model()` and rewritten by
 conversation kind's `Media` (a MIME type, bytes or a URL, a name) and token
 usage its `Usage`; a kind has a type of its own only where neither says it:
 a `Transcript` (`text`, `language`, `duration`, `segments`, `words`), and
-`Seconds` of audio a provider bills, as Whisper does. Every `Output` also has
+`Seconds` of audio a provider bills, as Whisper does, and a `Segmentation`
+(its `text`, the objects as its format writes them), with the `Images` and
+video `Frames` a provider bills. Every `Output` also has
 `Native`, an event the kind has no form for.
 
 What a kind has no form for stays as the format that decoded it has it, in
@@ -48,7 +51,8 @@ reach the provider that made the job. Nothing in the request says which but
 the id's spelling: OpenAI Videos' ids start `video_` (OpenAI's own API was
 removed on 2026-09-24; a compatible provider's), Gemini Omni's `omni_` (and `veo_`, as it once spelled them), OpenRouter's
 `gen-vid-`, Together's `together_`, EmpirioLabs AI's `empiriolabs_`, DashScope's `dashscope_`,
-Z.ai's `zai_`, MiniMax's `minimax_`, Black Forest Labs' `bfl_`.
+Z.ai's `zai_`, MiniMax's `minimax_`, Black Forest Labs' `bfl_`, Vidu's `vidu_`,
+Runway's `runway_`.
 `video::VideoJobs`, registered after the router, sends each follow-up (and
 a page after one) to its job's provider by that spelling. Providers that
 spell ids alike, such as two deployments of one vendor, have their ids

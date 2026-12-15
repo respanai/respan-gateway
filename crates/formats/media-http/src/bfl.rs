@@ -341,7 +341,7 @@ pub(crate) fn why(v: &Value, moderated: &str) -> String {
 
 /// The type of the image at `url`, by its path's extension: a JPEG unless
 /// it says another.
-fn mime_of(url: &str) -> &'static str {
+pub(crate) fn mime_of(url: &str) -> &'static str {
     let path = url.split(['?', '#']).next().unwrap_or_default();
     match path.rsplit_once('.').map(|(_, extension)| extension) {
         Some("png") => "image/png",

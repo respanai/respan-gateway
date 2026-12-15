@@ -27,6 +27,8 @@ pub enum KeyIn {
     Bearer,
     /// The key alone, in this header (lower case).
     Header(&'static str),
+    /// `Authorization: <scheme> <key>`, such as Vidu's `Token`.
+    Scheme(&'static str),
 }
 
 /// How a format's calls reach their provider.

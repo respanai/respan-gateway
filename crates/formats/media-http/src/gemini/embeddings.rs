@@ -3,7 +3,7 @@
 //! [`embedding`](respan_gateway_media::embedding) kind, [`GeminiEmbeddings`].
 
 use super::{is_segment, refusal};
-use crate::edge::{bind_provider, floats, sends};
+use crate::edge::{bind_provider, float_vector, floats, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing};
 use respan_gateway_conversation_http::gemini::{media_part, method_of};
@@ -203,11 +203,7 @@ fn read_response(model: Option<String>) -> Box<dyn Decoder<Output>> {
         };
         out.push(Output::Start(Start::new(model.clone())));
         for (at, embedding) in embeddings.iter().enumerate() {
-            let numbers = embedding["values"].as_array().into_iter().flatten();
-            let vector = numbers
-                .map(|n| n.as_f64().map(|n| n as f32))
-                .collect::<Option<_>>();
-            let vector = vector.ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
+            let vector = float_vector(&embedding["values"])?;
             let at = u32::try_from(at).map_err(|_| Fault::upstream("too many vectors"))?;
             out.push(Output::Embedding(Embedding::new(at, vector)));
         }
@@ -445,6 +441,7 @@ fn response_of(events: &[Output], batch: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use respan_gateway_core::FaultKind;
 
     fn call(items: Vec<Item>, f: impl FnOnce(&mut Input)) -> Result<(String, Value), Fault> {
         let mut input = Input::new(items);
@@ -543,6 +540,34 @@ mod tests {
         );
         let uncounted = read(json!({ "embeddings": [{ "values": [0.5] }] }));
         assert_eq!(uncounted.len(), 2);
+    }
+
+    #[test]
+    fn json_vectors_outside_f32_range_are_refused() {
+        let decode = |answer: Value| -> Result<Vec<Output>, Fault> {
+            let mut decoder = read_response(Some("m".into()));
+            let mut out = Vec::new();
+            decoder.decode(answer.to_string().into(), &mut out)?;
+            decoder.end(Ok(()), &mut out)?;
+            Ok(out)
+        };
+        for number in [1e100, -1e100] {
+            let result = decode(json!({ "embeddings": [{ "values": [number] }] }));
+            assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+        let finite = [
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+        let events = decode(json!({ "embeddings": [{ "values": floats(&finite) }] }))
+            .expect("finite vector");
+        assert_eq!(
+            events[1],
+            Output::Embedding(Embedding::new(0, finite.to_vec()))
+        );
     }
 
     #[test]
