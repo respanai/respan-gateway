@@ -11,7 +11,10 @@
 //!   `thinking` block opens a [`Block::Text`], [`Block::ToolCall`] or
 //!   [`Block::Reasoning`]; `text_delta`, `input_json_delta` and
 //!   `thinking_delta` are its deltas, and `content_block_stop` its end. A
-//!   whole body's blocks are the same events, one delta each.
+//!   whole body's blocks are the same events, one delta each. A
+//!   `thinking_delta` that says more than its text (`estimated_tokens`, the
+//!   progress of thinking that is not shown) is also an
+//!   [`Output::BlockNative`] of the event without the text.
 //! - `message_delta`'s `stop_reason` is the [`Output::Finish`]; `usage` of
 //!   `message_start` and `message_delta` are [`Output::Usage`] increments.
 //! - A block's fields the kind has no place for are its
@@ -167,9 +170,19 @@ const KNOWN: &[&str] = &[
     "metadata",
 ];
 
-/// Roles a message can have; system prompts have their own field.
+/// Roles written in messages; leading instructions have their own field.
 const ROLES: Names<Role> = Names(
     &[("user", Role::User), ("assistant", Role::Assistant)],
+    PhantomData,
+);
+
+/// Clients can also send inline instructions in messages.
+const READ_ROLES: Names<Role> = Names(
+    &[
+        ("system", Role::System),
+        ("user", Role::User),
+        ("assistant", Role::Assistant),
+    ],
     PhantomData,
 );
 
@@ -347,7 +360,7 @@ impl Schema for AnthropicMessages {
             chat.messages.push(system);
         }
         for m in v["messages"].as_array().into_iter().flatten() {
-            let mut message = decode_message::<Self>(m, &ROLES)?;
+            let mut message = decode_message::<Self>(m, &READ_ROLES)?;
             signed(&mut message, &m["content"]);
             chat.messages.extend(ran_steps(message)?);
         }

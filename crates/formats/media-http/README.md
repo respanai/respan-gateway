@@ -67,13 +67,18 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   answer too, to an `openai-videos` provider only.
 - Usage `{"type": "tokens"}` is `Usage`, `{"type": "duration"}` `Seconds`; a
   usage object's other fields, such as `input_token_details`, stay native.
-- A stream that ends before its end event fails `truncated`.
+- Speech and transcription streams stop at their `*.done` event, keeping
+  its usage and leaving later data unread. A stream that ends before its
+  end event fails `truncated`.
   OpenAI image streams stop after the requested number of completed images
   and are truncated if fewer arrive.
 - An embeddings answer must hold one vector for each item of the call (one
   or more for a list relayed as written), each at its own `index`, in any
   order; a count that differs, an index twice or one past the inputs is a
   provider fault.
+- An embedding vector with a non-finite component, including a JSON number
+  outside the range of `f32`, is refused as an unreadable provider response
+  instead of being rewritten with JSON `null` components.
 - A client body without its required field (`prompt`, an edit's `image`,
   `file`, `input`) is refused, 400, before any call. A provider's error is
   read leniently, as compatible servers write it, and a client's is written
@@ -86,7 +91,10 @@ vendor's own settings by the id the vendors' config names it with
 (`ProviderIo::vendor`); a form sends it as JSON text. A provider-only format
 (`minimax-speech`, `minimax-videos`, `dashscope-transcriptions`,
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
-`together-videos`, `empiriolabs-videos`) reads the settings of its call's vendor
+`together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`,
+`elevenlabs-speech`, `elevenlabs-transcriptions`, `vidu-videos`,
+`runway-images`, `runway-videos`, `ideogram-images`) reads the settings of its
+call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
 these three clients. A key it does not list, or one a field of the request
@@ -104,6 +112,14 @@ reads of a request. The keys:
 | `zai-videos` | `zai` | `fps`, `quality` |
 | `together-videos` | `together` | `fps`, `steps`, `guidance_scale`, `output_quality` |
 | `empiriolabs-videos` | `empiriolabs` | `mode` |
+| `bfl-images` | `bfl` | `safety_tolerance`, `prompt_upsampling`, `disable_pup`, `raw`, `steps`, `guidance`, `image_prompt_strength` |
+| `bfl-videos` | `bfl` | `safety_tolerance` |
+| `elevenlabs-speech` | `elevenlabs` | `stability`, `similarity_boost`, `style`, `use_speaker_boost` (into `voice_settings`), `language_code`, `seed`, `previous_text`, `next_text`, `apply_text_normalization` |
+| `elevenlabs-transcriptions` | `elevenlabs` | `diarize`, `num_speakers`, `tag_audio_events`, `timestamps_granularity` |
+| `vidu-videos` | `vidu` | `off_peak`, `movement_amplitude`, `voice_id`, `is_rec`, `watermark` |
+| `runway-images` | `runway` | `contentModeration` |
+| `runway-videos` | `runway` | `contentModeration`, `videoUri` |
+| `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
@@ -328,6 +344,29 @@ are Z.ai's after `zai_`, which `video::VideoJobs` routes a follow-up by.
   `unsupported`, before any call, as is another format's operation, such as
   OpenAI's remix, delete, list or thumbnail.
 
+`meta::MetaSegmentations`, named `meta-segmentations`: Meta's Segment
+Anything models (`sam-3.1`) on its Responses API, of the segmentation kind,
+its key a bearer token, its base URL the API with its version
+(`https://api.meta.ai/v1`).
+
+- A client sends `POST /meta/v1/responses`, as OpenAI Responses has
+  `/v1/responses`: an SDK whose base URL is the gateway's `/meta/v1` calls
+  it as it calls Meta. A provider is called at `/responses`.
+- A request's `input` is one user message of an `input_text`, the prompt (a
+  phrase, or marks on the objects in Meta's own tokens), and an
+  `input_image` or an `input_video`, at a URL, as a `data:` URL or by a
+  file's id. Its other fields, such as the `metadata` that says how masks
+  are encoded, are the format's native fields. An `input` whose media is a
+  file's id is sent as it came.
+- An answer's text is the objects found, a line a frame, each a `box` and a
+  `mask` in Meta's own tokens, kept as text. A stream's
+  `response.output_text.delta`s are the kind's deltas and its
+  `response.completed` the segmentation; its other events go to a client as
+  they came, and it ends with `[DONE]`. A stream that ends without a
+  `response.completed` fails `truncated`.
+- The usage's `images_processed` is the images billed and its
+  `video_frames_processed` the frames.
+
 `meta::MetaTranscriptions`, named `meta-transcriptions`: Meta's speech
 recognition (`muse-voice-transcribe-1.0`) on `POST /asr/transcribe`, as a
 provider only, its key a bearer token, its base URL the API with its version
@@ -388,6 +427,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   modality (text, image, audio, video, document).
 - Token ids are refused, 400, before the call; other fields of another
   format, such as an end user's id, are dropped.
+- A vector with a non-finite component, including a JSON number outside
+  the range of `f32`, is refused as a provider fault instead of being
+  rewritten with JSON `null` components.
 - A client speaks it too, of any provider of the kind: a `POST` to
   `.../models/{model}:embedContent`, one request, or
   `:batchEmbedContents`, its `requests`. A request's `content` is an item:
@@ -416,6 +458,9 @@ only, its key a Bedrock API key as a bearer token.
 - Token ids, parts and a `dimensions` the model takes none of are refused,
   400, before the call; other fields of another format, such as an end
   user's id, are dropped.
+- A vector with a non-finite component, including a JSON number outside
+  the range of `f32`, is refused as a provider fault instead of being
+  rewritten with JSON `null` components.
 
 `bedrock::BedrockImages`, named `bedrock-images`: Amazon Bedrock's Stability AI
 models on InvokeModel, `POST /model/{model}/invoke`, as a provider only, its
@@ -479,6 +524,166 @@ its key a bearer token.
   `output.text`, or its first choice's text, is the transcript; its usage is
   the seconds billed and its tokens, if any. A translation, a prompt and a
   temperature are refused, 400, before the call.
+
+`bfl::BflImages`, named `bfl-images`: Black Forest Labs' FLUX models on its
+own API, as a provider only, the key in `x-key`. Each model is an endpoint,
+`POST /{model}` (`/flux-2-pro`), which answers a task at once; the task is
+run to its end within the call, so its client waits as for any other image.
+
+- The task's `polling_url` is at a host of the region that runs it, not the
+  base URL's, so the poll names its own location (`path::set_location`): the
+  format allows Black Forest Labs' hosts over HTTPS alone, and a poll at
+  another host carries no key, which it does not need.
+- The prompt is the `prompt`. The images to edit, each a URL or a data URL
+  of its bytes, are FLUX.3's `images`, FLUX1.1 and FLUX.1 dev's one
+  `image_prompt`, FLUX.1 Fill's one `image`, and any other model's
+  `input_image`, `input_image_2` and so on. A `size` is the `width` and
+  `height`, or the `aspect_ratio` it has for Kontext and FLUX1.1 Ultra, which
+  take no sides; `auto` sends none. An `aspect_ratio`, `resolution`, `seed`
+  and `output_format` go as they are. A mask, as a URL or a data URL, is the
+  `mask` of the first image, for FLUX.3.1 and FLUX.1 Fill, which takes its
+  bytes as bare base64.
+- It draws one image a call: a count above one, a mask for another model,
+  FLUX.1 Fill's mask by URL, and a `response_format` but `url` are refused,
+  400, before the call.
+- A task is `Pending`, `Reasoning` or `Generating` until `Ready`: its image
+  is its `result`'s `sample`, at a URL signed for about ten minutes. A
+  moderated one (`Request Moderated`, `Content Moderated`) is a 400 coded
+  `content_filter` naming why, and any other end a 502.
+- What the task said of its charge when made, its `cost` in credits and the
+  megapixels it read and drew (`input_mp`, `output_mp`), where the model
+  reports them, is a native `{"usage": {..}}` after the image.
+
+`ideogram::IdeogramImages`, named `ideogram-images`: Ideogram's models on
+its own API, as a provider only, the key in `Api-Key`. Each model is an
+endpoint, `POST /image/generate/{model}` (`/image/generate/ideogram-4-6`),
+asked to answer at once (`async`) with a `generation_id`; the generation is
+run to its end within the call, read at `GET /generations/{generation_id}`,
+so its client waits as for any other image.
+
+- The prompt is the `prompt`, the count the `num_images`, and a `seed` and
+  `negative_prompt` go as they are. The images to edit go as files, in a
+  form: Ideogram 4.5 and 4.6 take them at the same endpoint, as `images`,
+  with a mask as `mask`; an Ideogram Vector model, at
+  `/svg/generate/{model}`, as `images`; any other model takes one, the
+  `image` of `/image/remix/{model}`, or of `/image/inpaint/{model}` with a
+  mask. A mask goes as it is: Ideogram reads its black as what to redraw.
+- A `size` goes as it is for Ideogram 4.5 and 4.6; it is the `resolution` of
+  the others, or, for Ideogram 2, the transparent models and the vector
+  ones, which take no sides, the `aspect_ratio` nearest it of those the
+  model draws, and is refused, 400, where none is near; `auto` sends none
+  there. An `aspect_ratio`, which Ideogram takes with no `resolution`, is
+  sent without the `size`, as Ideogram spells one, `16x9`, and a
+  `resolution` as it is. An OpenAI client's `quality` and `background`, but `auto`, go
+  as they are; for a model but Ideogram 4.5, 4.6 and the vector ones, which
+  takes a `rendering_speed` and no `quality`, a `quality` of `low`, `medium`
+  or `high` is its `turbo`, `default` or `quality`, and another is refused,
+  400.
+- An image by URL, which Ideogram does not read, a second image for a model
+  that takes one, a mask with no image, an `aspect_ratio` or a `resolution`
+  for Ideogram 4.5 and 4.6, which read neither, an `output_format`, and a
+  `response_format` but `url` are refused, 400, before the call.
+- A generation is `pending` until `completed`: its images are the `url` of
+  each of its `data`. An image that did not pass its safety check has none
+  and is left out; where none did, and for a generation that `failed` as
+  `content_policy_violation`, the answer is a 400 coded `content_filter`,
+  and any other failure a 502.
+- What the generation was charged, its `usage_cost_usd_micros`, where
+  Ideogram reports it, is a native `{"usage": {..}}` after the images.
+
+`bfl::BflVideos`, named `bfl-videos`: Black Forest Labs' FLUX 3 video
+(`flux-3-video`), as a provider only, the key in `x-key`, its base URL that
+of `bfl-images`. Its job ids are `bfl_`, the region's host and Black Forest
+Labs' id, which `video::VideoJobs` routes a follow-up by and a poll needs.
+
+- `POST /flux-3-video` makes a task: the kind's `seconds` as `duration`,
+  its `aspect_ratio` (or the nearest of its `size`), `resolution` and
+  `generate_audio` as they are, its reference image as the `keyframes` of an
+  `i2v` `mode` (else `t2v`, or `v2v` where its native fields name a
+  `start_video`). A `seed` and a `negative_prompt` are refused, 400, before
+  any call.
+- The task's `polling_url`, at its region's host, is read with `GET` without
+  the key, on the hosts `bfl-images` allows. `Pending` is `queued`,
+  `Reasoning` and `Generating` `in_progress`, `Ready` `completed` with its
+  `result`'s `sample` as the video; a moderated task is `failed`, coded
+  `content_filter`, and any other end `failed` as it says.
+- Its `cost` in credits and `input_mp`, `output_mp` are the job's native
+  fields. A job made has the seconds asked for, none for `auto`; a poll's has
+  none, as its answer does not say its length.
+- It serves the video only at that URL, so content is refused, 400
+  `unsupported`, before any call, as is another format's operation.
+
+`vidu::ViduVideos`, named `vidu-videos`: Vidu's video generation, as a
+provider only, the key after `Token` in `Authorization`, its base URL the API
+with its version (`https://api.vidu.com/ent/v2`). Its job ids are Vidu's
+after `vidu_`, which `video::VideoJobs` routes a follow-up by.
+
+- `POST /text2video` makes a task from a prompt alone and `POST /img2video`
+  one from a reference image, a URL or a data URL of its bytes, the one of
+  `images`: the kind's `seconds` as `duration`, its `resolution` and `seed`
+  as they are, `generate_audio` as `audio`. A video from a prompt takes the
+  `aspect_ratio`, or the nearest of the `size`; one from an image has the
+  image's shape, so an `aspect_ratio` beside it is refused, 400, and so is a
+  `negative_prompt`, before any call.
+- `GET /tasks/{id}/creations` polls it: `created` and `queueing` are
+  `queued`, `processing` `in_progress`, `success` `completed` with the `url`
+  of each of its `creations` as its videos, which Vidu serves for a day;
+  `failed` is the kind's, its `err_code` the error's code, `content_filter`
+  where Vidu's moderation ended it, its `err_msg` the message.
+- The `credits` a task cost are the job's native `credits`. A job has the
+  model and the seconds its answer names.
+- It serves a video only at that URL, so content is refused, 400
+  `unsupported`, before any call, as is another format's operation.
+- Left out: its videos between a first and a last frame
+  (`/start-end2video`) and from reference subjects (`/reference2video`),
+  which take more images than the kind's one reference.
+
+`runway::RunwayImages`, named `runway-images`: Runway's image models
+(`gen4_image`) on its own API, as a provider only, a bearer key. Every call
+names the API's version, `X-Runway-Version: 2024-11-06`.
+`POST /text_to_image` answers a task at once; the task is run to its end
+within the call, `GET /tasks/{id}` read until it ends, so its client waits
+as for any other image.
+
+- The prompt is the `promptText`. The images to draw from, each a URL or a
+  data URL of its bytes, are the `referenceImages`. A `size`, `WxH`, is the
+  `ratio` (`1920:1080`), which Runway takes as the pixels to draw; `auto`
+  sends none. A `seed` goes as it is.
+- It draws one image a call, at a URL: a count above one, a mask, a
+  `negative_prompt`, an `aspect_ratio`, a `resolution`, an `output_format`
+  and a `response_format` but `url` are refused, 400, before the call.
+- A task is `PENDING`, `THROTTLED` or `RUNNING` until it has `SUCCEEDED`:
+  its images are the URLs of its `output`, served for a day or two. One that
+  `FAILED` on moderation (a `failureCode` of `SAFETY`) is a 400 coded
+  `content_filter`, and any other end a 502.
+- The credits a task that ended was charged, its `cost`, are a native
+  `{"usage": {"credits": n}}` after the images.
+
+`runway::RunwayVideos`, named `runway-videos`: Runway's video generation
+and editing (`gen4.5`, `aleph2`), as a provider only, its key, base URL and
+version header those of `runway-images`. Its job ids are Runway's after
+`runway_`, which `video::VideoJobs` routes a follow-up by.
+
+- A creation is a `POST /video_to_video` where its native fields, or the
+  vendor's `provider.options`, name a `videoUri`, the video to edit, a
+  `POST /image_to_video` where it has a
+  reference image, its `promptImage`, and a `POST /text_to_video` otherwise:
+  the kind's `seconds` as `duration`, its `size`, `WxH`, as the `ratio`
+  (`1280:720`), its `seed` as it is. A `negative_prompt`, a
+  `generate_audio`, an `aspect_ratio` and a `resolution` are refused, 400,
+  before any call.
+- `GET /tasks/{id}` polls it. `PENDING` and `THROTTLED` are `queued`,
+  `RUNNING` `in_progress`, `SUCCEEDED` `completed` with the URLs of its
+  `output` as the videos; `FAILED` is `failed` with its `failure` and
+  `failureCode`, coded `content_filter` where moderation refused it, and
+  `CANCELLED` `failed` as that.
+- The credits a job that ended was charged, its `cost`, are the job's native
+  `credits`. A job made has the seconds asked for; a poll's has none, as its
+  answer does not say its length.
+- It serves a video only at its URL, so content is refused, 400
+  `unsupported`, before any call, as is another format's operation.
+- A call Runway refuses for its body keeps what it says of each field, its
+  `issues`, in the message, as one of `runway-images` does.
 
 `dashscope::DashScopeImages`, named `dashscope-images`: Alibaba Cloud Model
 Studio's image models, as a provider only, at the same base URL. Qwen-Image
@@ -560,3 +765,36 @@ on its international API, as a provider only. A provider's base URL is
   0: it is a 400 for a parameter or voice refused (2013, 1042, 2054), 401 for
   a key (1004, 2049), 402 for a balance (1008), 429 for a limit (1002, 1039),
   else a 502.
+
+`elevenlabs::{ElevenLabsSpeech, ElevenLabsTranscriptions}`, named
+`elevenlabs-speech` and `elevenlabs-transcriptions`: ElevenLabs' speech
+synthesis and recognition on its own API, as a provider only. A provider's
+base URL is `https://api.elevenlabs.io/v1`, or a residency host's, its key
+in `xi-api-key`.
+
+- Speech is a `POST` of JSON to `/text-to-speech/{voice_id}/stream`, the
+  voice, an ElevenLabs voice id, in the path, and the audio's format in the
+  query, `output_format`. The text and the model (`model_id`) are its body,
+  with the speed (`voice_settings.speed`); native `voice_settings` fields
+  (`stability`) join it, and other native fields (`seed`) sit at the top.
+- A speech format is `mp3` (unless asked; `mp3_44100_128`, or
+  `mp3_22050_32` or `mp3_24000_48` by the `sample_rate`), `pcm` and `wav`
+  (at 24 kHz unless a `sample_rate` is asked), `opus` (`opus_48000_128`),
+  or one in ElevenLabs' own spelling (`mp3_44100_192`, `ulaw_8000`), sent
+  as it is. A `wav` is asked whole, at `/text-to-speech/{voice_id}`, as
+  ElevenLabs streams none. A request without a voice, with `instructions`,
+  of another format or at a rate ElevenLabs has none at is refused, 400,
+  before the call. The answer is the audio's bytes, relayed as they come.
+- Recognition is a `POST` of a form to `/speech-to-text`: the model
+  (`model_id`), the audio, its bytes as the `file` or its URL as the
+  `source_url`, for ElevenLabs to fetch, the language (`language_code`),
+  the temperature and native fields (`diarize`). A translation and a prompt
+  are refused, 400, before the call.
+- A transcript is the answer's `text`, its language the `language_code`,
+  its length the `audio_duration_secs`, which is also the seconds billed.
+  Each of its `words` that is a word is a word of the transcript, with its
+  `speaker_id` and `logprob` native; where words name speakers, each run of
+  one speaker's is a segment. An answer of many transcripts
+  (`use_multi_channel`) is not read.
+- A refusal's `detail` is the error: its `message`, and its `status` as the
+  code.
