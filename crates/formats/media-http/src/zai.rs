@@ -119,7 +119,7 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
 fn read_job(raw: Bytes, asked: Option<&str>, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = v["id"].as_str().or(asked);
+    let id = crate::edge::non_empty(&v["id"]).or(asked);
     let id = id.ok_or_else(|| unreadable("has no id"))?;
     let status = match v["task_status"].as_str() {
         Some("PROCESSING") => Status::InProgress,
@@ -243,5 +243,29 @@ mod tests {
         let create = options(json!({ "with_audio": "x" }));
         let fault = create_body(&create, Some("zai")).expect_err("refused");
         assert!(fault.message().contains("provider.options.zai.with_audio"));
+    }
+
+    #[test]
+    fn an_empty_id_is_refused_or_falls_back_to_asked() {
+        let mut out = Vec::new();
+        assert!(
+            read_job(
+                Bytes::from(json!({ "id": "", "task_status": "PROCESSING" }).to_string()),
+                None,
+                &mut out,
+            )
+            .is_err()
+        );
+        let mut out = Vec::new();
+        read_job(
+            Bytes::from(json!({ "id": "", "task_status": "PROCESSING" }).to_string()),
+            Some("8868"),
+            &mut out,
+        )
+        .expect("falls back");
+        let [Output::Job(job)] = &out[..] else {
+            panic!("a job");
+        };
+        assert_eq!(job.id, "zai_8868");
     }
 }

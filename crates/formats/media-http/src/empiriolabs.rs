@@ -197,9 +197,7 @@ fn shape_of(size: &str) -> Result<(String, String), Fault> {
 fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = v["job_id"]
-        .as_str()
-        .ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&v["job_id"]).ok_or_else(|| unreadable("has no id"))?;
     let state = v["status"].as_str();
     let status = match state {
         Some("processing") => Status::InProgress,

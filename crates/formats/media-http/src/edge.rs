@@ -508,6 +508,11 @@ pub(crate) fn whole_json(
     })
 }
 
+/// The string at `v`, if it is non-empty.
+pub(crate) fn non_empty(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| !s.is_empty())
+}
+
 /// Set a response's content type.
 pub(crate) fn content_type(head: &mut ResponseHead, value: &'static str) {
     head.headers
