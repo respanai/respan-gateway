@@ -449,7 +449,16 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
         let from = out.len();
         let result = self.reading.decode(raw, out);
         self.hold(out, from, result.is_err());
+        // The body stops at `done` without calling `end`. A quiet success
+        // still gives its start and any usage held behind it.
+        if result.is_ok() && self.reading.done() {
+            out.append(&mut self.held);
+        }
         result
+    }
+
+    fn done(&self) -> bool {
+        self.reading.done()
     }
 
     /// A broken stream ends at once; one that ended well gives what its

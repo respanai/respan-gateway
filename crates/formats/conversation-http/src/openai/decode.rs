@@ -358,6 +358,10 @@ impl respan_gateway_http::Decoder<Output> for OpenAiDecoder {
         self.event(raw, out)
     }
 
+    fn done(&self) -> bool {
+        self.done
+    }
+
     fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {
         end?;
         self.end_stream(out)

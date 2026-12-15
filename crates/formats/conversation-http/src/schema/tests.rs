@@ -14,6 +14,45 @@ use crate::responses::OpenAiResponses;
 use crate::schema::errors::answer;
 use crate::schema::{Own, decode_content, encode_content};
 
+#[test]
+fn a_stream_ends_at_its_last_event_without_waiting_for_the_body() {
+    fn check(schema: impl Schema, last: &str) {
+        let (head, _) = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(())
+            .expect("response")
+            .into_parts();
+        let mut reader = schema
+            .read_response(&head, &http::Request::new(Bytes::new()))
+            .expect("stream");
+        let mut out = Vec::new();
+        assert!(!reader.done());
+        reader.limit(Some(512));
+        // Even an oversized tail in the same frame goes unread.
+        let frame = format!("data: {last}\n\ndata: {}", "x".repeat(1024));
+        reader.decode(frame.into(), &mut out).expect("complete");
+        assert!(reader.done(), "{last}");
+    }
+    check(OpenAiChat, "[DONE]");
+    check(AnthropicMessages, r#"{"type":"message_stop"}"#);
+    check(
+        OpenAiResponses,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    );
+    check(
+        OpenAiResponses,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete"}}"#,
+    );
+    check(
+        GeminiGenerate,
+        r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+    );
+    check(
+        GeminiGenerate,
+        r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+    );
+}
+
 /// Asserts `a` and `b` are the same events, their natives by `C`'s JSON.
 #[track_caller]
 pub(crate) fn assert_same<C: Schema>(a: &[Output], b: &[Output]) {
