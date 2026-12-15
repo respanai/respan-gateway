@@ -754,8 +754,8 @@ async fn request(State(admin): State<Arc<Admin>>, Path(id): Path<String>) -> Res
 ///     "cost_usd": 0.42 }] }
 /// ```
 ///
-/// Empty without client keys, and before their first request finishes; what
-/// `request_log.history` no longer keeps is not counted.
+/// Empty without client keys, and before their first request finishes. Counts
+/// every finished request since the gateway started, across reloads.
 async fn clients(State(admin): State<Arc<Admin>>) -> Json<Value> {
     let clients: Vec<Value> = (admin.process.log.clients().iter())
         .map(|(name, s)| {
