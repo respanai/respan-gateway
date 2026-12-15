@@ -1509,7 +1509,18 @@ fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
 
 #[test]
 fn a_dotted_claude_3_7_keeps_its_thinking_budget() {
-    for model in ["claude-3-7-sonnet-20250219", "anthropic/claude-3.7-sonnet"] {
+    for (model, expects_budget) in [
+        ("claude-3-7-sonnet-20250219", true),
+        ("anthropic/claude-3.7-sonnet", true),
+        ("claude-sonnet-3.7", true),
+        ("claude-sonnet-3-7", true),
+        ("3.7-sonnet", true),
+        ("claude-sonnet-4-latest", true),
+        ("claude-opus-4:thinking", true),
+        ("claude-sonnet-4.5", true),
+        ("claude-3-5-sonnet-20241022", false),
+        ("claude-3-haiku-20240307", false),
+    ] {
         let mut v = serde_json::Map::new();
         v.insert("model".into(), model.into());
         v.insert("max_tokens".into(), 8000.into());
@@ -1520,8 +1531,26 @@ fn a_dotted_claude_3_7_keeps_its_thinking_budget() {
         let thinking = json!({ "type": "enabled", "budget_tokens": 2048 });
         v.insert("thinking".into(), thinking.clone());
         crate::anthropic::fit_thinking(&mut v);
-        assert_eq!(v.get("thinking"), Some(&thinking), "{model}");
+        assert_eq!(
+            v.get("thinking"),
+            expects_budget.then_some(&thinking),
+            "{model}"
+        );
     }
+    // 4.6+ upgrades budget to adaptive rather than dropping thinking.
+    let mut v = serde_json::Map::new();
+    v.insert("model".into(), "claude-opus-4-6".into());
+    v.insert("max_tokens".into(), 8000.into());
+    v.insert(
+        "messages".into(),
+        json!([{ "role": "user", "content": "hi" }]),
+    );
+    v.insert(
+        "thinking".into(),
+        json!({ "type": "enabled", "budget_tokens": 2048 }),
+    );
+    crate::anthropic::fit_thinking(&mut v);
+    assert_eq!(v.get("thinking"), Some(&json!({ "type": "adaptive" })));
 }
 
 #[test]

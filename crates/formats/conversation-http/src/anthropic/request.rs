@@ -603,45 +603,85 @@ enum Thinks {
     Never,
 }
 
+/// One- or two-digit number at the start of `s`, and what follows it; three
+/// or more digits (such as a date stamp) are none.
+fn number(s: &str) -> Option<(u32, &str)> {
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let n = s[..digits].parse::<u32>().ok().filter(|_| digits < 3)?;
+    Some((n, &s[digits..]))
+}
+
+/// The `(major, minor)` version after `prefix` in `model`, across `'-'` or `'.'`;
+/// a dated or untagged major version is its `.0`.
+fn version_after(model: &str, prefix: &str) -> Option<(u32, u32)> {
+    let (_, rest) = model.split_once(prefix)?;
+    let (major, rest) = number(rest)?;
+    let minor = rest.strip_prefix(['-', '.']).and_then(number);
+    Some((major, minor.map_or(0, |(minor, _)| minor)))
+}
+
+/// The `(major, minor)` version of a Claude `model` id, across `'-'` or `'.'`,
+/// whether written `claude-3.7-sonnet`, `claude-sonnet-3.7` or `3.7-sonnet`.
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
+    if let Some(v) = version_after(model, "claude-") {
+        return Some(v);
+    }
+    if let Some(v) = FAMILIES.iter().find_map(|f| {
+        version_after(model, &format!("{f}-")).or_else(|| version_after(model, &format!("{f}.")))
+    }) {
+        return Some(v);
+    }
+    // Version-first short ids such as `3-7-sonnet` or `3.7-sonnet`.
+    for f in FAMILIES {
+        let Some((before, _)) = model.split_once(&format!("-{f}")) else {
+            continue;
+        };
+        let min_start = before
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |i| i + 1);
+        let minor_s = &before[min_start..];
+        if minor_s.is_empty() || minor_s.len() >= 3 {
+            continue;
+        }
+        let Some(sep) = min_start
+            .checked_sub(1)
+            .and_then(|i| before.as_bytes().get(i))
+        else {
+            continue;
+        };
+        if !matches!(sep, b'-' | b'.') {
+            continue;
+        }
+        let head = &before[..min_start - 1];
+        let maj_start = head
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |i| i + 1);
+        let major_s = &head[maj_start..];
+        if major_s.is_empty() || major_s.len() >= 3 {
+            continue;
+        }
+        if (maj_start == 0 || !head.as_bytes()[maj_start - 1].is_ascii_alphanumeric())
+            && let (Ok(maj), Ok(min)) = (major_s.parse::<u32>(), minor_s.parse::<u32>())
+        {
+            return Some((maj, min));
+        }
+    }
+    None
+}
+
 fn thinks(model: &str) -> Thinks {
-    let budgeted = [
-        "-4-0", "-4.0", "-4-1", "-4.1", "-4-5", "-4.5", "-4-2025", "-4@",
-    ];
-    let family = |family: &str| {
-        model.ends_with(&format!("{family}-4"))
-            || budgeted
-                .iter()
-                .any(|v| model.contains(&format!("{family}{v}")))
-    };
-    // Dated ids spell it `claude-3-7`, and others, such as OpenRouter's, `claude-3.7`.
-    let sonnet_3_7 = ["claude-3-7", "claude-3.7", "3-7-sonnet", "3.7-sonnet"];
-    if sonnet_3_7.iter().any(|v| model.contains(v)) {
-        Thinks::ToBudget
-    } else if model.contains("claude-3") {
-        Thinks::Never
-    } else if ["opus", "sonnet", "haiku"].iter().any(|f| family(f)) {
-        Thinks::ToBudget
-    } else {
-        Thinks::Adaptively
+    match claude_version(model) {
+        Some(v) if v < (3, 7) => Thinks::Never,
+        Some(v) if v < (4, 6) => Thinks::ToBudget,
+        _ => Thinks::Adaptively,
     }
 }
 
 /// Whether Claude `model` is of a `family` at `from` or later, as
 /// `claude-opus-5-5` is Opus 5.5; a dated model is of its major's `.0`.
 fn at_least(model: &str, (family, from): &(&str, (u32, u32))) -> bool {
-    fn number(s: &str) -> Option<(u32, &str)> {
-        let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let n = s[..digits].parse::<u32>().ok().filter(|_| digits < 3)?;
-        Some((n, &s[digits..]))
-    }
-    let Some((major, rest)) = model
-        .split_once(&format!("{family}-"))
-        .and_then(|(_, r)| number(r))
-    else {
-        return false;
-    };
-    let minor = rest.strip_prefix(['-', '.']).and_then(number);
-    (major, minor.map_or(0, |(minor, _)| minor)) >= *from
+    version_after(model, &format!("{family}-")).is_some_and(|v| v >= *from)
 }
 
 /// Whether Claude `model` takes a forced tool choice: Opus and Sonnet 5.5,

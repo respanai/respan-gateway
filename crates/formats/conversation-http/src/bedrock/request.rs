@@ -324,7 +324,10 @@ pub(super) fn write_config(chat: &Input, v: &mut Map<String, Value>) -> Result<(
 /// Converse's temperature is at most 1, too.
 fn claude_call(chat: &Input, v: &mut Map<String, Value>) -> Map<String, Value> {
     let o = &chat.options;
-    let claude = chat.model.as_deref().is_some_and(|m| m.contains("claude"));
+    let claude = chat
+        .model
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("claude"));
     // WARN: an effort Anthropic has no level for is dropped.
     let effort = o.reasoning.as_ref().and_then(|r| r.effort);
     let effort = effort.and_then(|e| effort_name(e).ok().flatten());
