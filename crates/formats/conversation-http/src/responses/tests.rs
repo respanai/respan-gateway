@@ -1644,3 +1644,81 @@ fn a_conversation_reads_a_call_the_gateway_ran_back_by_its_id() {
         .collect();
     assert_eq!(ids, ["call_1", "call_1", "call_2", "call_2"]);
 }
+
+#[test]
+fn namespace_description_is_stored_once_in_request_native() {
+    let tool = |name: &str| json!({ "type": "function", "name": name, "parameters": {} });
+    let body = json!({
+        "model": "m",
+        "input": [{ "role": "user", "content": "hi" }],
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__railway",
+            "description": "Large server instructions",
+            "tools": [tool("deploy"), tool("status"), tool("logs")],
+        }],
+    });
+    let chat = decode_request(&body);
+    assert_eq!(chat.tools.len(), 3);
+    for t in &chat.tools {
+        assert!(
+            OpenAiResponses::fields(&t.native)
+                .get("namespace_description")
+                .is_none()
+        );
+    }
+    let back = round_trip(&body);
+    assert_eq!(back, body);
+    let sent = OpenAiChat.encode_request(&chat).expect("chat");
+    assert!(sent.get("namespace_descriptions").is_none());
+}
+
+#[test]
+fn a_custom_tool_in_a_namespace_survives_for_responses() {
+    let body = json!({
+        "model": "m",
+        "input": [{ "role": "user", "content": "hi" }],
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__tools",
+            "tools": [
+                { "type": "function", "name": "run", "parameters": {} },
+                { "type": "custom", "name": "shell_custom", "format": { "type": "text" } },
+            ],
+        }],
+    });
+    let chat = decode_request(&body);
+    let chat_req = OpenAiChat.encode_request(&chat).expect("chat");
+    assert_eq!(chat_req["tools"][0]["function"]["name"], "mcp__tools__run");
+    assert_eq!(round_trip(&body), body);
+}
+
+#[test]
+fn an_already_namespaced_tool_call_keeps_its_namespace() {
+    let request = json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [{
+            "type": "namespace",
+            "name": "a",
+            "tools": [{ "type": "function", "name": "b", "parameters": {} }],
+        }],
+    });
+    let fields = OpenAiResponses::native(Map::from_iter([("namespace".into(), "mcp".into())]));
+    let replies = vec![
+        Output::start("r1", "m"),
+        Output::block_fields(0, fields),
+        Output::block_start(
+            0,
+            Block::ToolCall {
+                id: "c1".into(),
+                name: "a__b".into(),
+            },
+        ),
+        Output::arguments(0, "{}"),
+        Output::block_end(0),
+        Output::finished(Finish::ToolUse),
+    ];
+    let body: Value = serde_json::from_slice(&answer(&request, &replies)).expect("a body");
+    assert_eq!(named(&body["output"][0]), (&json!("a__b"), &json!("mcp")));
+}

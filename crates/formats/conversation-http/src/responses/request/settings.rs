@@ -17,6 +17,10 @@ use serde_json::{Map, Value, json};
 
 // -------------------------------------------------------------------- tools
 
+/// Request-native map of namespace name to description, stored once rather than
+/// per function tool.
+pub(in crate::responses) const NAMESPACE_DESCRIPTIONS: &str = "namespace_descriptions";
+
 /// Function tools, the choice and whether calls may be parallel, as the
 /// kind's.
 pub(in crate::responses) fn read_tools(v: &Value, chat: &mut Input) {
@@ -31,6 +35,19 @@ pub(in crate::responses) fn read_tools(v: &Value, chat: &mut Input) {
     };
     let keys = ["tools", "tool_choice", "parallel_tool_calls"];
     decode_tools::<OpenAiResponses>(chat, tools, choice, parallel, keys);
+    let mut descriptions = Map::new();
+    for tool in v["tools"].as_array().into_iter().flatten() {
+        if tool["type"] == "namespace"
+            && let (Some(name), Some(desc)) = (tool["name"].as_str(), tool["description"].as_str())
+        {
+            descriptions.insert(name.to_owned(), desc.into());
+        }
+    }
+    if !descriptions.is_empty() {
+        edit_native::<OpenAiResponses, _>(&mut chat.native, |f| {
+            f.insert(NAMESPACE_DESCRIPTIONS.into(), descriptions.into());
+        });
+    }
 }
 
 /// Expand Responses namespaces into qualified function names for formats that
@@ -49,22 +66,23 @@ fn expanded_tools(tools: &Value) -> Value {
             continue;
         };
         for function in tool["tools"].as_array().into_iter().flatten() {
-            let Some(name) = function["name"]
-                .as_str()
-                .filter(|_| function["type"] == "function")
-            else {
+            if function["type"] != "function" {
+                expanded.push(function.clone());
+                continue;
+            }
+            let Some(name) = function["name"].as_str() else {
                 continue;
             };
             let joined = format!("{namespace}__{name}");
-            if tools.iter().any(|other| other["name"] == joined) {
+            if tools
+                .iter()
+                .any(|other| other["type"] != "namespace" && other["name"] == joined)
+            {
                 continue;
             }
             let mut function = function.clone();
             function["name"] = joined.as_str().into();
             function["namespace"] = namespace.into();
-            if let Some(description) = tool["description"].as_str() {
-                function["namespace_description"] = description.into();
-            }
             if let Some(existing) = expanded.iter_mut().find(|other| other["name"] == joined) {
                 if existing["namespace"]
                     .as_str()
@@ -84,7 +102,10 @@ fn expanded_tools(tools: &Value) -> Value {
 /// this request. A top-level function with the same name takes precedence.
 pub(in crate::responses) fn split<'a>(tools: &'a Value, name: &str) -> Option<(&'a str, &'a str)> {
     let tools = tools.as_array()?;
-    if tools.iter().any(|tool| tool["name"] == name) {
+    if tools
+        .iter()
+        .any(|tool| tool["type"] != "namespace" && tool["name"] == name)
+    {
         return None;
     }
     tools
@@ -202,10 +223,12 @@ pub(in crate::responses) fn write_tools(
             tool.insert("strict".into(), strict.into());
         }
         native.shift_remove("namespace");
-        native.shift_remove("namespace_description");
         tool.extend(native);
         Value::Object(tool)
     };
+    let descriptions = OpenAiResponses::fields(&chat.native)
+        .get(NAMESPACE_DESCRIPTIONS)
+        .and_then(Value::as_object);
     let mut tools = Vec::new();
     let mut namespaces: Vec<(String, Option<String>, Vec<Value>)> = Vec::new();
     for (t, value) in chat.tools.iter().zip(chat.tools.iter().map(tool)) {
@@ -214,15 +237,15 @@ pub(in crate::responses) fn write_tools(
             tools.push(value);
             continue;
         };
-        let description = native
-            .get("namespace_description")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         if let Some((_, _, functions)) =
             namespaces.iter_mut().find(|(name, _, _)| name == namespace)
         {
             functions.push(value);
         } else {
+            let description = descriptions
+                .and_then(|d| d.get(namespace))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             namespaces.push((namespace.to_owned(), description, vec![value]));
         }
     }

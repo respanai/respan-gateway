@@ -30,6 +30,9 @@
 //! the rest of `reasoning` (`generate_summary`, a summary but `auto`), `metadata`, built-in tools (web search,
 //! file search, computer use, code interpreter, MCP) and the items they
 //! make, and the rest of what the request says beyond the spec's defaults.
+//! Namespaces of function tools are flattened to `{namespace}__{name}` for
+//! other formats and rebuilt for Responses, with matching calls mapped back
+//! to `{name, namespace}`.
 //! A request with stop sequences cannot be written, as Responses has none.
 //!
 //! # Responses as events
@@ -196,8 +199,14 @@ impl Schema for OpenAiResponses {
     const CARRIED: &'static [&'static str] =
         &["openai-beta", "openai-organization", "openai-project"];
     /// The structured output requirement is in `text`; whether the request
-    /// had `instructions` is said by `request::write_input`.
-    const OWN: &'static [&'static str] = &["text", "reasoning", request::INSTRUCTIONS];
+    /// had `instructions` is said by `request::write_input`, and namespace
+    /// descriptions are kept once under `NAMESPACE_DESCRIPTIONS`.
+    const OWN: &'static [&'static str] = &[
+        "text",
+        "reasoning",
+        request::INSTRUCTIONS,
+        request::NAMESPACE_DESCRIPTIONS,
+    ];
     type Decoding = ResponsesDecoder;
 
     fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {

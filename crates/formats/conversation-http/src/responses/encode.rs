@@ -130,6 +130,8 @@ fn fields_only<'a>(raw: &'a Value, kind: &str) -> Option<&'a Map<String, Value>>
 pub(super) struct Namespaced {
     inner: Box<dyn Encoder<Output>>,
     tools: Value,
+    /// Blocks that already received a `namespace` from the provider's format.
+    named: Vec<u32>,
 }
 
 impl Namespaced {
@@ -144,7 +146,11 @@ impl Namespaced {
         let tools = serde_json::from_slice::<Tools>(body).map_or(Value::Null, |b| b.tools);
         let namespace = |t: &Value| t["type"] == "namespace";
         match tools.as_array().is_some_and(|t| t.iter().any(namespace)) {
-            true => Box::new(Self { inner, tools }),
+            true => Box::new(Self {
+                inner,
+                tools,
+                named: Vec::new(),
+            }),
             false => inner,
         }
     }
@@ -156,6 +162,14 @@ impl Encoder<Output> for Namespaced {
     }
 
     fn encode(&mut self, reply: &Output, frames: &mut Vec<Bytes>) -> Result<(), Fault> {
+        if let Output::BlockFields { block, native } = reply {
+            if OpenAiResponses::fields(native).contains_key("namespace")
+                && !self.named.contains(block)
+            {
+                self.named.push(*block);
+            }
+            return self.inner.encode(reply, frames);
+        }
         let Output::BlockStart {
             block,
             kind: Block::ToolCall { id, name },
@@ -163,6 +177,9 @@ impl Encoder<Output> for Namespaced {
         else {
             return self.inner.encode(reply, frames);
         };
+        if self.named.contains(block) {
+            return self.inner.encode(reply, frames);
+        }
         let Some((namespace, own)) = split(&self.tools, name) else {
             return self.inner.encode(reply, frames);
         };
