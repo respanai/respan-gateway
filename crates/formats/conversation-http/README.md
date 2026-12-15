@@ -144,7 +144,9 @@ and the user's location, its other options its own, and so is the code
 interpreter, its container its own: another format's is given one of
 OpenAI's choosing) and the items they make (but the gateway's own calls,
 [below](#calls-the-gateway-ran)), refusals, and annotations. A
-relay in this format sends them back. A function tool's `strict` is the kind's,
+relay in this format sends them back. Namespaces of function tools are
+flattened to `{namespace}__{name}` for other formats and rebuilt for Responses,
+returning calls of those functions with `{name, namespace}`. A function tool's `strict` is the kind's,
 as Chat Completions and Anthropic say it too: a tool that does not say it
 keeps the Responses default, and a tool another format sent is written with
 `strict: false`. So is a JSON schema's `strict`, which Chat Completions says
