@@ -1,5 +1,6 @@
 //! OpenAI's Live API over WebSocket.
 
+mod dashscope;
 mod input;
 mod output;
 mod session;
@@ -13,6 +14,8 @@ use respan_gateway_http::{ClientIo, ProviderIo};
 use respan_gateway_http::{Connect, Reach, Upstream};
 use respan_gateway_realtime::{Input, Output};
 use respan_gateway_ws::WsTransport;
+
+pub use dashscope::DashScopeLive;
 
 use crate::session::{self as spec, Spec};
 
