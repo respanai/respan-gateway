@@ -6,8 +6,8 @@ use crate::Schema;
 use crate::responses::OpenAiResponses;
 use crate::schema::{
     Own, allowed_choice, decode_tools, each_tool, edit_native, effort_for, effort_name,
-    location_value, only, parse_effort, rest_of, search_of, set, take_location, take_strict,
-    take_strings, untranslatable, write_search,
+    location_value, no_such_tool, only, parse_effort, provided_fields, rest_of, search_of, set,
+    take_location, take_strict, take_strings, untranslatable,
 };
 use respan_gateway_conversation::{
     Content, Effort, Input, ProviderTool, Reasoning, ResponseFormat, Tool, ToolChoice,
@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 /// Function tools, the choice and whether calls may be parallel, as the
 /// kind's.
 pub(in crate::responses) fn read_tools(v: &Value, chat: &mut Input) {
-    let tools = each_tool(&v["tools"], function_tool, web_search);
+    let tools = each_tool(&v["tools"], function_tool, provided);
     let choice = match &v["tool_choice"] {
         Value::Null => Some(None),
         choice => read_choice(choice).map(Some),
@@ -51,9 +51,14 @@ fn function_tool(tool: &Value) -> Option<Tool> {
     Some(kind)
 }
 
-/// A web search tool, of any dated or preview `type`.
-fn web_search(tool: &Value) -> Option<ProviderTool> {
+/// A web search tool, of any dated or preview `type`, or the code
+/// interpreter.
+fn provided(tool: &Value) -> Option<ProviderTool> {
     let kind = tool["type"].as_str()?;
+    if kind == "code_interpreter" {
+        let native = OpenAiResponses::native(rest_of(tool, &[]));
+        return Some(ProviderTool::CodeExecution { native });
+    }
     let search = kind == "web_search" || kind.starts_with("web_search_");
     if !search || kind == "web_search_call" {
         return None;
@@ -121,7 +126,17 @@ pub(in crate::responses) fn write_tools(
     };
     let mut tools: Vec<Value> = chat.tools.iter().map(tool).collect();
     for provided in &chat.provider_tools {
-        let mut search = Map::from_iter([("type".into(), "web_search".into())]);
+        let mut search = match provided {
+            ProviderTool::WebSearch { .. } => json!({ "type": "web_search" }),
+            // A container of OpenAI's choosing, unless the request names its own.
+            ProviderTool::CodeExecution { .. } => {
+                json!({ "type": "code_interpreter", "container": { "type": "auto" } })
+            }
+            _ => return Err(no_such_tool()),
+        };
+        let Some(search) = search.as_object_mut() else {
+            continue;
+        };
         // WARN: a search's blocked domains have no field here; dropped.
         if let ProviderTool::WebSearch {
             allowed_domains,
@@ -136,10 +151,10 @@ pub(in crate::responses) fn write_tools(
                 );
             }
             let location = user_location.as_ref().map(|l| location_value(l, false));
-            set(&mut search, "user_location", location);
+            set(search, "user_location", location);
         }
-        search.extend(write_search::<OpenAiResponses>(provided)?);
-        tools.push(search.into());
+        search.extend(provided_fields::<OpenAiResponses>(provided)?);
+        tools.push(std::mem::take(search).into());
     }
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));
     let choice = match &chat.options.tool_choice {

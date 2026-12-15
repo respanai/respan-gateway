@@ -21,7 +21,7 @@ use respan_gateway_http::{Connect, Decoder, Encoder, ProviderIo, Upstream, Whole
 use respan_gateway_media::embedding::{Embedding, Input, InputType, Item, Output, Start};
 use serde_json::{Value, json};
 
-use crate::edge::{bind_provider, sends};
+use crate::edge::{bind_provider, float_vector, sends};
 use std::sync::{Arc, OnceLock};
 
 const NAME: &str = "bedrock-embeddings";
@@ -225,11 +225,7 @@ fn read_response(
         }
         out.push(Output::Start(Start::new(model.clone())));
         for (at, vector) in vectors.into_iter().enumerate() {
-            let numbers = vector.as_array().into_iter().flatten();
-            let vector = numbers
-                .map(|n| n.as_f64().map(|n| n as f32))
-                .collect::<Option<_>>();
-            let vector = vector.ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
+            let vector = float_vector(vector)?;
             out.push(Output::Embedding(Embedding::new(at as u32, vector)));
         }
         let counted = v["inputTextTokenCount"].as_u64().or(tokens);
@@ -241,7 +237,7 @@ fn read_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use respan_gateway_core::Native;
+    use respan_gateway_core::{FaultKind, Native};
 
     fn call(
         model: &str,
@@ -381,5 +377,44 @@ mod tests {
             .parse()
             .expect("a path");
         assert_eq!(model_of(&uri).as_deref(), Some("us.cohere.embed-v4:0"));
+    }
+
+    #[test]
+    fn json_vectors_outside_f32_range_are_refused() {
+        let decode = |model: &str, answer: Value| -> Result<Vec<Output>, Fault> {
+            let mut decoder = read_response(Some(model.into()), None, None);
+            let mut out = Vec::new();
+            decoder.decode(answer.to_string().into(), &mut out)?;
+            decoder.end(Ok(()), &mut out)?;
+            Ok(out)
+        };
+        for number in [1e100, -1e100] {
+            let cohere = decode(
+                "cohere.embed-v4:0",
+                json!({ "embeddings": { "float": [[number]] } }),
+            );
+            assert!(cohere.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+            let titan = decode(
+                "amazon.titan-embed-text-v2:0",
+                json!({ "embedding": [number] }),
+            );
+            assert!(titan.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+        let finite = [
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+        let events = decode(
+            "amazon.titan-embed-text-v2:0",
+            json!({ "embedding": crate::edge::floats(&finite) }),
+        )
+        .expect("finite vector");
+        assert_eq!(
+            events[1],
+            Output::Embedding(Embedding::new(0, finite.to_vec()))
+        );
     }
 }
