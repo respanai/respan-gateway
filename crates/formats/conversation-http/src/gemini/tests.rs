@@ -757,12 +757,28 @@ fn signed_for(model: &str) -> Value {
 
 #[test]
 fn a_gemini_3_turns_first_call_without_a_signature_takes_the_placeholder() {
-    let parts = &signed_for("gemini-3-flash-preview")["contents"][1]["parts"];
-    assert_eq!(parts[0]["thoughtSignature"], SIGNATURE_PLACEHOLDER);
-    assert_eq!(parts[1]["thoughtSignature"], "own");
-
-    let parts = &signed_for("models/gemini-2.5-flash")["contents"][1]["parts"];
-    assert!(parts[0].get("thoughtSignature").is_none(), "{parts}");
+    for model in [
+        "models/gemini-2.5-flash",
+        "google/gemini-2.5-flash",
+        "Gemini-2.5-Flash",
+        "google/models/GEMINI-1-5-pro",
+    ] {
+        let parts = &signed_for(model)["contents"][1]["parts"];
+        assert!(
+            parts[0].get("thoughtSignature").is_none(),
+            "{model}: {parts}"
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "own");
+    }
+    for model in ["gemini-3-flash-preview", "gemini-10-flash", "other"] {
+        let parts = &signed_for(model)["contents"][1]["parts"];
+        assert_eq!(
+            parts[0]["thoughtSignature"], SIGNATURE_PLACEHOLDER,
+            "{model}"
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "own");
+    }
+    assert!(needs_signatures(None));
 }
 
 /// The signatures of the `model` contents of `contents`, written for a Gemini 3
@@ -913,7 +929,20 @@ fn a_chats_effort_is_the_thinking_its_gemini_has() {
         ("gemini-3-flash-preview", "medium", level("medium", true)),
         ("gemini-3.1-pro-preview", "minimal", level("low", true)),
         ("gemini-3.1-pro-preview", "medium", level("medium", true)),
+        ("gemini-3-1-flash", "minimal", level("minimal", true)),
+        (
+            "google/models/Gemini-3-1-Pro-Preview",
+            "medium",
+            level("medium", true),
+        ),
+        ("gemini-3-5-flash-lite", "medium", level("high", true)),
+        ("gemini-4-neon", "xhigh", level("xhigh", true)),
+        ("gemini-4.0-neon", "xhigh", level("xhigh", true)),
+        ("gemini-4-0-neon", "xhigh", level("xhigh", true)),
+        ("gemini-4.1-neon", "xhigh", level("high", true)),
         ("gemini-2.0-flash", "high", Value::Null),
+        ("google/GEMINI-2-0-FLASH", "high", Value::Null),
+        ("models/gemini-2-5-flash", "minimal", budget(1, true)),
     ];
     for (model, effort, want) in cases {
         assert_eq!(

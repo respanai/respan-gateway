@@ -316,6 +316,9 @@ later one unless its effort is `none`, which GPT-5.1 to 5.4 take an unnamed
 effort as. A GPT before 5.6 refuses a cache breakpoint, so its call is sent
 none.
 
+Gemini's signature and thinking rules read the model name after the last
+`/` in either case. For example, `google/models/Gemini-3-1-Flash` and
+`gemini-3.1-flash` take the same thinking levels and call signatures.
 Gemini levels are read in either case and written in lower case. A client of
 another format sends a Gemini 3 or later the level its model has (only
 Gemini 4 Neon has `xhigh`; the others get `high`), at most five stop
