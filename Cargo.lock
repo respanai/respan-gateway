@@ -1576,7 +1576,7 @@ dependencies = [
  "dotenvy",
  "form_urlencoded",
  "futures",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "humantime",
  "indexmap",
  "mockllm",
@@ -1932,7 +1932,7 @@ dependencies = [
 name = "respan-gateway-plugin-routing"
 version = "0.2.0"
 dependencies = [
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "parking_lot",
  "respan-gateway-conversation",
  "respan-gateway-core",
