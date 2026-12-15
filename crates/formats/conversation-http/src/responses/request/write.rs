@@ -5,6 +5,7 @@ use super::{ITEM_ROLE, MESSAGE, ROLES};
 use crate::Schema;
 use crate::fields::media_url;
 use crate::responses::OpenAiResponses;
+use crate::schema::openai_detail_name;
 use crate::schema::{FAILED_RESULT_PREFIX, Own, merge_missing, sealed};
 use respan_gateway_conversation::{Content, Input, Media, MediaSource, Message, Role};
 use respan_gateway_core::Fault;
@@ -171,6 +172,9 @@ pub(super) fn write_media(c: &Content, media: &Media) -> Value {
     };
     if let Some(name) = media.name.as_ref().filter(|_| !image) {
         v["filename"] = name.as_str().into();
+    }
+    if let Some(detail) = media.detail.and_then(openai_detail_name).filter(|_| image) {
+        v["detail"] = detail.into();
     }
     merge_missing(&mut v, native);
     if image && v.get("detail").is_none() {
