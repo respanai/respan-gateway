@@ -6,8 +6,8 @@
 use super::{
     Fields, Form, as_usage_extras, bind_client, bind_provider, bytes_of, event_json, file_name,
     invalid, is_true, json_bytes, merge_missing, missing, post_to, read_usage, rest_of,
-    seconds_json, sends, set, sse_event, streams, take_number, take_string, unreadable,
-    usage_extras, whole_json, write_field, write_usage,
+    seconds_json, sends, sent_fields, set, sse_event, streams, take_number, take_string,
+    unreadable, usage_extras, whole_json, write_field, write_usage,
 };
 use crate::edge::ended_events;
 use crate::multipart::{self, Writer};
@@ -90,10 +90,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiTranscriptions {
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let paths = [TRANSCRIPTIONS, TRANSLATIONS];
         let stream = streams(&io, &paths, |f| is_true(f.get("stream")));
+        let owned = io.owns("provider");
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream),
+            move |head, input| post(head, input, stream, owned),
             |head, _| Some(read_response(head)),
         ))
     }
@@ -127,6 +128,7 @@ fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     let path = match input.task {
         Task::Translate => TRANSLATIONS,
@@ -143,7 +145,7 @@ fn post(
     set(&mut v, "language", input.language.clone());
     set(&mut v, "prompt", input.prompt.clone());
     set(&mut v, "temperature", input.temperature);
-    merge_missing(&mut v, input.native.fields::<Key>());
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     if stream {
         v.insert("stream".into(), true.into());
     }
@@ -499,6 +501,41 @@ impl Encoder<Output> for StreamEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transcription_stream_stops_at_its_done_event() {
+        let stream = concat!(
+            "data: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: {\"type\":\"transcript.text.done\",\"text\":\"hi\",\"usage\":{\"type\":\"tokens\",\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}\n\n",
+            "data: {\"error\":{\"message\":\"after completion\"}}\n\n",
+        );
+        let head = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(())
+            .expect("response")
+            .into_parts()
+            .0;
+        for cut in 0..=stream.len() {
+            let mut decoder = read_response(&head);
+            let mut events = Vec::new();
+            for part in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                decoder
+                    .decode(Bytes::copy_from_slice(part), &mut events)
+                    .unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+            }
+            assert!(decoder.done(), "cut at {cut}");
+            decoder.end(Ok(()), &mut events).expect("complete");
+            assert_eq!(
+                events,
+                [
+                    Output::Delta(Delta::new("hi")),
+                    Output::Transcript(Transcript::new("hi")),
+                    Output::Usage(Usage::new(2, 3)),
+                ],
+                "cut at {cut}"
+            );
+        }
+    }
 
     #[test]
     fn a_transcript_renders_as_subrip_and_webvtt() {

@@ -235,9 +235,9 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
             { "videoMetadata": { "startOffset": "1s" }, "fileData": { "mimeType": "video/mp4", "fileUri": "gs://v" } },
         ] }],
         "safetySettings": [{ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" }],
-        "tools": [{ "codeExecution": {} }],
+        "tools": [{ "googleMaps": {} }],
         "toolConfig": { "functionCallingConfig": { "mode": "VALIDATED" } },
-        "generationConfig": { "seed": 3, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
+        "generationConfig": { "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
     });
     let chat = GeminiGenerate.decode_json(&body).expect("read");
     let native = GeminiGenerate::fields(&chat.native);
@@ -246,7 +246,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     }
     assert_eq!(
         native["generationConfig"],
-        json!({ "seed": 3, "thinkingConfig": { "thinkingBudget": -1 } })
+        json!({ "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 } })
     );
     assert_eq!(chat.options.temperature, Some(1.0));
     assert!(matches!(chat.messages[0].content[1], Content::Native(..)));
@@ -255,7 +255,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     assert_eq!(back["tools"], body["tools"]);
     assert_eq!(back["toolConfig"], body["toolConfig"]);
     assert_eq!(back["contents"], body["contents"]);
-    assert_eq!(back["generationConfig"]["seed"], 3);
+    assert_eq!(back["generationConfig"]["responseLogprobs"], true);
     assert_eq!(back["generationConfig"]["temperature"], 1.0);
 }
 
@@ -366,6 +366,7 @@ fn structured_output_is_a_mime_type_and_a_schema() {
             name: "response".into(),
             description: None,
             schema: schema.clone(),
+            strict: None,
         })
     );
     let back = written(body, |_| {}).expect("a request");
@@ -445,8 +446,8 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
-            reasoning_tokens: 3
+            reasoning_tokens: 3,
+            ..Usage::default()
         }
     );
     let words: Vec<_> = events
@@ -670,8 +671,8 @@ fn a_stream_is_written_a_response_per_delta_and_a_last_with_the_finish() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
             reasoning_tokens: 3,
+            ..Usage::default()
         }),
         Output::finished(Finish::ToolUse),
     ];
@@ -764,6 +765,66 @@ fn a_gemini_3_turns_first_call_without_a_signature_takes_the_placeholder() {
     assert!(parts[0].get("thoughtSignature").is_none(), "{parts}");
 }
 
+/// The signatures of the `model` contents of `contents`, written for a Gemini 3
+/// or later model: each content's parts as their signature, or `-` for none.
+fn signatures(contents: Value) -> Vec<Vec<String>> {
+    let body = json!({ "contents": contents });
+    let v = written(body, |chat| chat.model = Some("gemini-4-argon".into())).expect("a request");
+    let sig = |p: &Value| {
+        p.get("thoughtSignature")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_owned()
+    };
+    v["contents"]
+        .as_array()
+        .expect("contents")
+        .iter()
+        .filter(|c| c["role"] == "model")
+        .map(|c| {
+            c["parts"]
+                .as_array()
+                .expect("parts")
+                .iter()
+                .map(sig)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_after_text_takes_the_placeholder_too() {
+    // Gemini 3.8 and 4 refuse [call, text, call] with only the first call signed.
+    let call = |n: &str| json!({ "functionCall": { "name": n, "args": {} } });
+    let answer = |n: &str| json!({ "functionResponse": { "name": n, "response": {} } });
+    let got = signatures(json!([
+        { "role": "user", "parts": [{ "text": "go" }] },
+        { "role": "model", "parts": [call("f"), call("g"), { "text": "and" }, call("h"), call("i")] },
+        { "role": "user", "parts": [answer("f"), answer("g"), answer("h"), answer("i")] },
+    ]));
+    let p = SIGNATURE_PLACEHOLDER;
+    assert_eq!(got, [[p, "-", "-", p, "-"]]);
+}
+
+#[test]
+fn only_the_current_turn_is_signed() {
+    // A turn starts at the last user content that answers no call.
+    let call = json!({ "functionCall": { "name": "f", "args": {} } });
+    let answer = json!({ "functionResponse": { "name": "f", "response": {} } });
+    let got = signatures(json!([
+        { "role": "user", "parts": [{ "text": "first" }] },
+        { "role": "model", "parts": [call] },
+        { "role": "user", "parts": [answer] },
+        { "role": "model", "parts": [{ "text": "done" }] },
+        { "role": "user", "parts": [{ "text": "second" }] },
+        { "role": "model", "parts": [call] },
+        { "role": "user", "parts": [answer] },
+        { "role": "model", "parts": [call] },
+    ]));
+    let p = SIGNATURE_PLACEHOLDER;
+    assert_eq!(got, [vec!["-"], vec!["-"], vec![p], vec![p]]);
+}
+
 /// Writes each value as one event whose data spans two lines.
 struct TwoLines;
 
@@ -789,7 +850,7 @@ fn a_json_array_element_joins_the_data_lines_of_its_event() {
 }
 
 #[test]
-fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
+fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_own() {
     use respan_gateway_conversation::{Effort, Reasoning};
     for level in ["minimal", "low", "medium", "high"] {
         let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
@@ -815,7 +876,7 @@ fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
     });
     assert_eq!(
         sent.ok().map(|v| v["generationConfig"].clone()),
-        Some(json!({ "thinkingConfig": { "thinkingLevel": "high" } }))
+        Some(json!({ "thinkingConfig": { "thinkingLevel": "xhigh" } }))
     );
 }
 

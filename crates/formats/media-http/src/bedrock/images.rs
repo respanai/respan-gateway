@@ -4,7 +4,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use respan_gateway_conversation::{Media, MediaSource};
-use respan_gateway_conversation_http::fields::{base64_bytes, data_url, invalid};
+use respan_gateway_conversation_http::fields::{base64_bytes, invalid, set};
 use respan_gateway_core::{Connection, ErrorCode, Fault, Format, Provider};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
@@ -35,14 +35,8 @@ const ASPECT_RATIOS: [(u32, u32); 9] = [
 
 /// The native fields Stability takes: text, whole numbers, and other
 /// numbers, which a form sends as text.
-const TEXTS: &[&str] = &[
-    "negative_prompt",
-    "style_preset",
-    "output_format",
-    "search_prompt",
-    "select_prompt",
-];
-const INTEGERS: &[&str] = &["seed", "grow_mask", "left", "right", "up", "down"];
+const TEXTS: &[&str] = &["style_preset", "search_prompt", "select_prompt"];
+const INTEGERS: &[&str] = &["grow_mask", "left", "right", "up", "down"];
 const NUMBERS: &[&str] = &[
     "strength",
     "control_strength",
@@ -62,8 +56,8 @@ const NUMBERS: &[&str] = &[
 /// conservative upscales). An inference profile's id (`us.stability.*`) is
 /// the model as it is.
 ///
-/// A generation is `{prompt}` with the nearest `aspect_ratio` of its `size`
-/// (within 5%, else 400; `auto` is none). An edit is its first image as
+/// A generation is `{prompt}` with its `aspect_ratio` as given, else the
+/// nearest one of its `size` (within 5%, else 400; `auto` is none). An edit is its first image as
 /// `image` (style transfer's `init_image`, its second `style_image`): Stable
 /// Diffusion 3.5 Large and Ultra take it as an image-to-image, Core takes
 /// none, and the Image Services take no generation. A `mask` is `mask`, for
@@ -71,8 +65,8 @@ const NUMBERS: &[&str] = &[
 /// guide's `aspect_ratio`. The prompt is dropped where a service takes none
 /// (erase, remove background, fast upscale).
 ///
-/// A request's `output_format` and Stability's own fields, `seed`,
-/// `negative_prompt`, `style_preset`, `strength`, `search_prompt`,
+/// A request's `seed`, `negative_prompt` and `output_format` are sent as
+/// they are, and so are Stability's own fields, `style_preset`, `strength`, `search_prompt`,
 /// `select_prompt`, `grow_mask`, `left`, `right`, `up`, `down`,
 /// `control_strength`, `fidelity`, `creativity`, `composition_fidelity`,
 /// `style_strength` and `change_strength`, are sent as they are, a form's
@@ -241,18 +235,25 @@ fn body(family: Family, input: &Input) -> Result<Map<String, Value>, Fault> {
     if edit && family == Family::Sd35 {
         v.insert("mode".into(), "image-to-image".into());
     }
-    if let Some(mask) = native.get("mask") {
+    if let Some(mask) = &input.mask {
         if !family.takes_mask() {
             return Err(invalid("mask", "is not taken by this model"));
         }
-        v.insert("mask".into(), masked(mask)?.into());
+        v.insert("mask".into(), encoded(mask)?.into());
     }
     if !edit || family == Family::StyleGuide {
-        let ratio = input.size.as_deref().map(aspect_ratio).transpose()?;
-        if let Some(ratio) = ratio.flatten() {
+        let ratio = match (&input.aspect_ratio, input.size.as_deref()) {
+            (Some(ratio), _) => Some(ratio.clone()),
+            (None, Some(size)) => aspect_ratio(size)?,
+            (None, None) => None,
+        };
+        if let Some(ratio) = ratio {
             v.insert("aspect_ratio".into(), ratio.into());
         }
     }
+    set(&mut v, "seed", input.seed);
+    set(&mut v, "negative_prompt", input.negative_prompt.clone());
+    set(&mut v, "output_format", input.output_format.clone());
     passed(native, &mut v)?;
     Ok(v)
 }
@@ -262,16 +263,6 @@ fn encoded(media: &Media) -> Result<String, Fault> {
     match &media.source {
         MediaSource::Bytes(bytes) => Ok(STANDARD.encode(bytes)),
         MediaSource::Url(_) => Err(invalid("image", "must be bytes: Bedrock takes no URLs")),
-    }
-}
-
-/// The base64 of a mask, `{"image_url"}` of a data URL.
-fn masked(mask: &Value) -> Result<String, Fault> {
-    let url = mask["image_url"].as_str();
-    let url = url.ok_or_else(|| invalid("mask", "must name an image_url"))?;
-    match data_url(url).map_err(|e| invalid("mask", e.reason()))? {
-        Some((_, bytes)) => Ok(STANDARD.encode(bytes)),
-        None => Err(invalid("mask", "must be bytes: Bedrock takes no URLs")),
     }
 }
 
@@ -379,13 +370,23 @@ mod tests {
 
     #[test]
     fn a_generation_is_a_prompt_with_its_aspect_ratio_and_options() {
-        let native = json!({"seed": "7", "output_format": "jpeg", "negative_prompt": "blur",
-            "response_format": "b64_json", "quality": "high", "user": "u"});
+        let native = json!({"response_format": "b64_json", "quality": "high", "user": "u"});
         let mut i = input("stability.stable-image-core-v1:1", "a fox", native);
         i.size = Some("1792x1024".into());
+        i.seed = Some(7);
+        i.output_format = Some("jpeg".into());
+        i.negative_prompt = Some("blur".into());
         let want = json!({"prompt": "a fox", "aspect_ratio": "16:9", "seed": 7,
             "output_format": "jpeg", "negative_prompt": "blur"});
         assert_eq!(sent(&i), want);
+    }
+
+    #[test]
+    fn an_explicit_aspect_ratio_is_sent_as_given() {
+        let mut i = input("stability.stable-image-core-v1:1", "a fox", json!({}));
+        i.size = Some("1792x1024".into());
+        i.aspect_ratio = Some("4:5".into());
+        assert_eq!(sent(&i), json!({"prompt": "a fox", "aspect_ratio": "4:5"}));
     }
 
     #[test]
@@ -407,13 +408,13 @@ mod tests {
 
     #[test]
     fn inpaint_takes_its_mask_and_fields() {
-        let mask = json!({"image_url": "data:image/png;base64,bXNr"});
         let mut i = input(
             "us.stability.stable-image-inpaint-v1:0",
             "sky",
-            json!({"mask": mask, "grow_mask": "5"}),
+            json!({"grow_mask": "5"}),
         );
         i.images = vec![media(b"img")];
+        i.mask = Some(media(b"msk"));
         let want = json!({"prompt": "sky", "image": "aW1n", "mask": "bXNr", "grow_mask": 5});
         assert_eq!(sent(&i), want);
     }
@@ -459,13 +460,9 @@ mod tests {
         let mut core = input("stability.stable-image-core-v1:1", "p", json!({}));
         core.images = vec![media(b"img")];
         assert!(refuses(&core), "Core takes no image");
-        let mask = json!({"image_url": "data:image/png;base64,bXNr"});
-        let mut masked = input(
-            "us.stability.stable-outpaint-v1:0",
-            "",
-            json!({"mask": mask}),
-        );
+        let mut masked = input("us.stability.stable-outpaint-v1:0", "", json!({}));
         masked.images = vec![media(b"img")];
+        masked.mask = Some(media(b"msk"));
         assert!(refuses(&masked), "outpaint takes no mask");
         let mut linked = input("us.stability.stable-outpaint-v1:0", "", json!({}));
         let url = MediaSource::Url("https://a.test/i.png".into());
