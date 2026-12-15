@@ -165,7 +165,7 @@ fn read_job(
 ) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = v["id"].as_str().or(asked);
+    let id = crate::edge::non_empty(&v["id"]).or(asked);
     let id = id.ok_or_else(|| unreadable("has no id"))?;
     let mut error = None;
     let status = match v["status"].as_str() {

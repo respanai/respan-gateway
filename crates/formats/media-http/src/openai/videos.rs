@@ -311,7 +311,7 @@ fn decode_whole(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         matches!(
             v["object"].as_str(),
             Some("video" | "list" | "video.deleted")
-        ) || v["id"].is_string()
+        ) || crate::edge::non_empty(&v["id"]).is_some()
             || v["data"].is_array()
     })?;
     let job = !matches!(v["object"].as_str(), Some("list" | "video.deleted"))
@@ -345,7 +345,7 @@ fn each_id(v: &mut Value, f: &mut impl FnMut(&mut String)) {
 }
 
 fn id_of(v: &Value) -> Result<String, Fault> {
-    let id = v["id"].as_str().map(str::to_owned);
+    let id = crate::edge::non_empty(&v["id"]).map(str::to_owned);
     id.ok_or_else(|| unreadable(NAME, "names no video id"))
 }
 
@@ -688,5 +688,13 @@ mod tests {
         let (body, _) = create_body(&create, false).expect("a body");
         let sent: Value = serde_json::from_slice(&body).expect("JSON");
         assert!(sent.get("provider").is_none());
+    }
+
+    #[test]
+    fn an_empty_id_beside_an_error_reads_the_error() {
+        let body = json!({ "id": "", "error": { "message": "bad prompt", "code": "invalid" } });
+        let mut out = Vec::new();
+        let err = decode_whole(Bytes::from(body.to_string()), &mut out).expect_err("refused");
+        assert!(err.message().contains("bad prompt"), "{err:?}");
     }
 }

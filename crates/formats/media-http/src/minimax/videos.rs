@@ -159,7 +159,7 @@ fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     if said != 0 {
         return Err(super::speech::said_error(said, &v));
     }
-    if let Some(id) = v["task_id"].as_str().filter(|id| !id.is_empty()) {
+    if let Some(id) = crate::edge::non_empty(&v["task_id"]) {
         out.push(Output::Job(Job::new(
             format!("{PREFIX}{id}"),
             Status::Queued,
@@ -167,7 +167,7 @@ fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         return Ok(());
     }
     let task = v.get("task").unwrap_or(&v);
-    let id = task["id"].as_str().ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&task["id"]).ok_or_else(|| unreadable("has no id"))?;
     let state = task["status"].as_str();
     let status = match state {
         Some("queued") => Status::Queued,
@@ -302,10 +302,15 @@ mod tests {
         let status = refused.get::<respan_gateway_http_faults::Status>();
         assert_eq!(status.map(|s| s.0.as_u16()), Some(400));
         assert_eq!(refused.message(), "invalid params");
-        // Nor is an empty id a job.
-        let mut out = Vec::new();
-        assert!(read_job(Bytes::from(json!({ "task_id": "" }).to_string()), &mut out).is_err());
-        assert!(out.is_empty());
+        // Nor is an empty id a job, on creation or poll.
+        for empty in [
+            json!({ "task_id": "" }),
+            json!({ "task": { "id": "", "status": "succeeded" } }),
+        ] {
+            let mut out = Vec::new();
+            assert!(read_job(Bytes::from(empty.to_string()), &mut out).is_err());
+            assert!(out.is_empty());
+        }
     }
 
     #[test]
