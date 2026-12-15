@@ -1,8 +1,9 @@
-//! Fireworks: Chat Completions and embeddings, as OpenAI serves them, and
-//! decisions in both contracts: System One at `/systemone`, OpenAI's at
-//! `/decisions`.
+//! Fireworks: Chat Completions, Responses and embeddings, as OpenAI serves
+//! them, and decisions in both contracts: System One at `/systemone`, OpenAI's
+//! at `/decisions`.
 
 use respan_gateway_conversation_http::openai::OpenAiChat;
+use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_decision_http::{Decisions, OpenAiDecisions};
 use respan_gateway_media_http::openai::OpenAiEmbeddings;
 
@@ -18,6 +19,7 @@ pub const VENDOR: Vendor = Vendor {
     key_env: &["FIREWORKS_API_KEY"],
     formats: &[
         (&OpenAiChat, Some(BASE_URL)),
+        (&OpenAiResponses, Some(BASE_URL)),
         (&OpenAiEmbeddings, Some(BASE_URL)),
         (&Dialected::new(Decisions, SystemOne), Some(BASE_URL)),
         (&OpenAiDecisions::DEFAULT, Some(BASE_URL)),

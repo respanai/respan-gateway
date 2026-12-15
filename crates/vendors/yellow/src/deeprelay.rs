@@ -1,7 +1,8 @@
-//! DeepRelay: Chat Completions, embeddings and images as OpenAI
+//! DeepRelay: Chat Completions, Responses, embeddings and images as OpenAI
 //! serves them, and videos in its dialect.
 
 use respan_gateway_conversation_http::openai::OpenAiChat;
+use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_core::Fault;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::Request;
@@ -21,6 +22,7 @@ pub const VENDOR: Vendor = Vendor {
     key_env: &["DEEPRELAY_API_KEY"],
     formats: &[
         (&OpenAiChat, Some(BASE_URL)),
+        (&OpenAiResponses, Some(BASE_URL)),
         (&OpenAiEmbeddings, Some(BASE_URL)),
         (&OpenAiImages, Some(BASE_URL)),
         (&Dialected::new(OpenAiVideos, DeepRelay), Some(BASE_URL)),
