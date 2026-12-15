@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use super::{ROLES, SIGNATURE, SYNTHETIC};
 use crate::schema::{
     Own, arguments_object, base64_field, edit_native, effort_name, merge_fields, merge_missing,
-    parse_effort, remainder, required_str, sealed, set, untranslatable, write_search,
+    no_such_tool, parse_effort, remainder, required_str, sealed, set, untranslatable,
 };
 
 /// The id a call of Gemini's without one is given: its position, so that its
@@ -342,20 +342,36 @@ pub fn needs_signatures(model: Option<&str>) -> bool {
     !(model.starts_with("gemini-1") || model.starts_with("gemini-2"))
 }
 
-/// The first call of each `model` content in request `v` signed with the
-/// placeholder, unless it has a signature of its own.
+/// Request `v` with the placeholder on each call Gemini checks that has no
+/// signature of its own: in the current turn (from the last `user` content
+/// that answers no call), the first call of each run of calls in a `model`
+/// content, as Gemini signs only the first of parallel calls but again each
+/// call after text.
 pub(super) fn sign_calls(v: &mut Map<String, Value>) {
     let Some(Value::Array(contents)) = v.get_mut("contents") else {
         return;
     };
-    for content in contents.iter_mut().filter(|c| c["role"] == "model") {
+    let answers = |c: &Value| {
+        c["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()))
+    };
+    let turn = contents
+        .iter()
+        .rposition(|c| c["role"] == "user" && !answers(c))
+        .unwrap_or(0);
+    for content in contents[turn..].iter_mut().filter(|c| c["role"] == "model") {
         let Some(parts) = content["parts"].as_array_mut() else {
             continue;
         };
-        let first = parts.iter_mut().find(|p| p.get("functionCall").is_some());
-        if let Some(Value::Object(call)) = first {
-            call.entry("thoughtSignature")
-                .or_insert_with(|| super::SIGNATURE_PLACEHOLDER.into());
+        let mut after_call = false;
+        for part in parts.iter_mut() {
+            let call = part.get("functionCall").is_some();
+            if let (true, false, Value::Object(part)) = (call, after_call, part) {
+                part.entry("thoughtSignature")
+                    .or_insert_with(|| super::SIGNATURE_PLACEHOLDER.into());
+            }
+            after_call = call;
         }
     }
 }
@@ -519,8 +535,9 @@ pub(super) fn json_schema(schema: &Value) -> Value {
     }
 }
 
-/// The function declarations of `tools` and its empty `googleSearch`es, and
-/// whether that is all of it.
+/// The function declarations of `tools` and the tools Google runs that it
+/// names without options (`googleSearch`, `codeExecution`, `urlContext`),
+/// and whether that is all of it.
 fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
     let mut out = (Vec::new(), Vec::new(), true);
     for tool in tools.as_array()? {
@@ -531,6 +548,16 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
                 user_location: None,
                 native: Native::default(),
             });
+            continue;
+        }
+        if *tool == json!({ "codeExecution": {} }) {
+            let native = Native::default();
+            out.1.push(ProviderTool::CodeExecution { native });
+            continue;
+        }
+        if *tool == json!({ "urlContext": {} }) {
+            let native = Native::default();
+            out.1.push(ProviderTool::UrlFetch { native });
             continue;
         }
         let clean = tool
@@ -665,8 +692,13 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
         tools.push(json!({ "functionDeclarations": declarations }));
     }
     for provided in &chat.provider_tools {
-        write_search::<GeminiGenerate>(provided)?;
-        tools.push(json!({ "googleSearch": {} }));
+        let name = match provided {
+            ProviderTool::WebSearch { .. } => "googleSearch",
+            ProviderTool::CodeExecution { .. } => "codeExecution",
+            ProviderTool::UrlFetch { .. } => "urlContext",
+            _ => return Err(no_such_tool()),
+        };
+        tools.push(json!({ name: {} }));
     }
     // A request of this format keeps its whole list, the kind's part of it
     // too, then any function the list does not name, such as a plugin's.
@@ -893,8 +925,9 @@ fn gemini_version(model: &str) -> Option<u32> {
 /// A call whose `thinkingConfig` is an effort the kind wrote, its level or
 /// a budget of 0 for none, as a client of another format names it: on
 /// Gemini 3 and later, the level the model has for it (the flash line has
-/// `minimal` and `medium`, Gemini 3.1 Pro `medium`; others round to `low` or
-/// `high`, and none is the least level without thoughts); on Gemini 2.5 a
+/// `minimal` and `medium`, Gemini 3.1 Pro `medium`, Gemini 4 Neon `xhigh`;
+/// others round to `low` or `high`, and none is the least level without
+/// thoughts); on Gemini 2.5 a
 /// thinking budget for it (none is 0); before 2.5, which does not think,
 /// none. Thoughts are included but for none.
 pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
@@ -929,6 +962,7 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
             "minimal" | "none" => floor,
             "low" => "low",
             "medium" if medium => "medium",
+            "xhigh" if model.contains("gemini-4-neon") => "xhigh",
             _ => "high",
         };
         thinking.shift_remove("thinkingBudget");
@@ -956,17 +990,43 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     }
 }
 
+/// The call `v` to `model` of a client of another format, as Gemini takes
+/// it: at most five stop sequences, and, on Gemini 3 and later, the tools
+/// Google runs allowed beside function declarations.
+pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
+    let stops = v
+        .get_mut("generationConfig")
+        .and_then(|c| c.get_mut("stopSequences"));
+    if let Some(stops) = stops.and_then(Value::as_array_mut) {
+        // WARN: Gemini takes five stop sequences; the rest are dropped.
+        stops.truncate(5);
+    }
+    let tools = v.get("tools").and_then(Value::as_array);
+    let tools = tools.map(Vec::as_slice).unwrap_or_default();
+    let functions = |t: &&Value| t.get("functionDeclarations").is_some();
+    let both = tools.iter().any(|t| functions(&t)) && !tools.iter().all(|t| functions(&t));
+    if both && gemini_version(&model.to_ascii_lowercase()).is_some_and(|v| v >= 3) {
+        let config = v.entry("toolConfig").or_insert_with(|| json!({}));
+        if let Some(config) = config.as_object_mut() {
+            config
+                .entry("includeServerSideToolInvocations")
+                .or_insert(true.into());
+        }
+    }
+}
+
 /// Gemini's `thinkingLevel` of a named `effort`, which has none for `Off`
-/// (a budget of 0) or above `high`.
+/// (a budget of 0) and whose highest is `xhigh`.
 fn level_name(effort: Effort) -> Option<&'static str> {
     match effort {
-        Effort::Minimal | Effort::Low | Effort::Medium | Effort::High => effort_name(effort).ok(),
-        _ => None,
+        Effort::Off => None,
+        Effort::Max => Some("xhigh"),
+        effort => effort_name(effort).ok(),
     }
 }
 
 /// `thinkingConfig` of `config` with the kind's reasoning over its own: an
-/// effort above Gemini's levels is its highest, `high`.
+/// effort above Gemini's levels is its highest, `xhigh`.
 fn write_thinking(r: &Reasoning, config: &mut Value) {
     let Some(config) = config.as_object_mut() else {
         return;
