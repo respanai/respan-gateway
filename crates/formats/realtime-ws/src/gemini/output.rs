@@ -10,10 +10,11 @@
 use respan_gateway_http::native::Json;
 use std::sync::atomic::Ordering;
 
-use respan_gateway_core::{Fault, Native};
+use respan_gateway_core::{ErrorCode, Fault, Native};
+use respan_gateway_http::Decoder;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, Purpose, Status, Usage};
-use respan_gateway_ws::CloseCode;
+use respan_gateway_ws::{CloseCode, ProviderClose};
 use serde_json::{Map, Value, json};
 
 use super::{Answering, Key, NAME, Shared, State};
@@ -30,6 +31,10 @@ const CANCELLED: &[&[&str]] = &[
     &["serverContent", "turnCompleteReason"],
     &["toolCall"],
 ];
+
+/// A canonical transcript already carried by a native model-turn frame.
+#[derive(Debug)]
+struct InModelTurn;
 
 /// A provider's messages as events.
 #[derive(Debug)]
@@ -50,6 +55,8 @@ pub(super) struct Provider {
     /// Whether the model answers the user's turn, in a transcription,
     /// whose answer is dropped.
     answered: bool,
+    /// Whether the provider announced the end of the session (`goAway`).
+    going_away: bool,
 }
 
 impl Provider {
@@ -61,16 +68,17 @@ impl Provider {
             told: false,
             heard: String::new(),
             answered: false,
+            going_away: false,
         }
     }
 
     pub(super) fn read(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
-        let mut v: Value = serde_json::from_slice(&raw)
-            .map_err(|_| Fault::upstream("a provider's message is not JSON"))?;
+        let mut v = json::provider_event(&raw)?;
         if !v.is_object() {
             out.push(Output::Native(Native::json::<Key>(v)));
             return Ok(());
         }
+        self.going_away |= v.get("goAway").is_some();
         // A model that only transcribes ends its generation, never a turn.
         let generated = v["serverContent"]["generationComplete"] == true;
         let used = usage(&mut v);
@@ -233,6 +241,7 @@ impl Provider {
             });
         }
         let path = ["serverContent", "modelTurn", "parts"];
+        let model_turn = events.len();
         let parts = at(v, &path).and_then(Value::as_array);
         if let Some(parts) = parts.and_then(|p| p.iter().map(part).collect::<Option<Vec<_>>>()) {
             self.told = false;
@@ -240,13 +249,19 @@ impl Provider {
             events.extend(parts);
             json::remove(v, &path);
         }
-        let path = ["serverContent", "outputTranscription", "text"];
-        if let Some(said) = take(v, &path, string, text) {
+        let path = ["serverContent", "outputTranscription"];
+        if let Some(said) = at(v, &path).and_then(|v| string(&v["text"])) {
             start(&mut state.open, &mut self.ended);
-            events.push(Output::Transcript {
-                text: said,
-                native: Native::default(),
-            });
+            let native = if let Some(part) = events.get_mut(model_turn) {
+                let value = json::remove(v, &path);
+                let fields = json!({"serverContent": {"outputTranscription": value}});
+                keep(part, fields.as_object());
+                Native::new(InModelTurn)
+            } else {
+                json::remove(v, &["serverContent", "outputTranscription", "text"]);
+                Native::default()
+            };
+            events.push(Output::Transcript { text: said, native });
         }
         let path = ["toolCall", "functionCalls"];
         let calls = at(v, &path).and_then(Value::as_array);
@@ -280,6 +295,28 @@ impl Provider {
             self.ended = false;
         }
         starts
+    }
+}
+
+/// The provider's messages, and its Close explained: one after its
+/// `goAway` is the end of the session it announced, not a failure.
+impl Decoder<Output> for Provider {
+    fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+        self.read(raw, out)
+    }
+
+    fn end(&mut self, end: Result<(), Fault>, _: &mut Vec<Output>) -> Result<(), Fault> {
+        match end {
+            Err(closed) if self.going_away && closed.get::<ProviderClose>().is_some() => {
+                let ended = Fault::upstream(
+                    "the provider ended the session at the time limit it announced",
+                )
+                .with(ErrorCode("session_limit".into()))
+                .with(CloseCode(1001));
+                Err(crate::session::carry(ended, &closed))
+            }
+            end => end,
+        }
     }
 }
 
@@ -531,10 +568,7 @@ impl Client {
             Output::ResponseDone { .. } => self.answering.store(false, Ordering::Relaxed),
             _ => {}
         }
-        for v in self.encode(&event)? {
-            out.push(json::frame(&v)?);
-        }
-        Ok(())
+        json::frames(self.encode(&event)?, out)
     }
 
     fn encode(&mut self, event: &Output) -> Result<Vec<Value>, Fault> {
@@ -593,6 +627,9 @@ impl Client {
                 content("modelTurn", json!({"parts": [{"text": text}]})),
                 native,
             ),
+            Output::Transcript { native, .. } if native.get::<InModelTurn>().is_some() => {
+                return Ok(Vec::new());
+            }
             Output::Transcript { text, native } => (
                 content("outputTranscription", json!({"text": text})),
                 native,

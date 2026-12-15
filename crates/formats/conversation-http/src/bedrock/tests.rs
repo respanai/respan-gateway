@@ -113,6 +113,53 @@ fn media_is_bytes_and_a_url_is_dropped() {
 }
 
 #[test]
+fn without_tools_a_call_and_its_result_are_text() {
+    let mut call = assistant("looking");
+    call.content
+        .push(Content::tool_call("t1", "lookup", "{\"id\":7}"));
+    call.content.push(Content::tool_call("t2", "now", ""));
+    let mut answer = user("");
+    answer.content = vec![
+        Content::tool_result("t1", vec!["found".into()], false),
+        Content::tool_result("t2", vec![], true),
+    ];
+    let history = [user("find 7"), call, answer, user("thanks")];
+    let as_text = json!([
+        { "role": "user", "content": [{ "text": "find 7" }] },
+        { "role": "assistant", "content": [
+            { "text": "looking" },
+            { "text": "[tool call t1: lookup {\"id\":7}]" },
+            { "text": "[tool call t2: now {}]" },
+        ] },
+        { "role": "user", "content": [
+            { "text": "[tool result t1]\nfound" },
+            { "text": "[tool result t2, failed]" },
+            { "text": "thanks" },
+        ] },
+    ]);
+    // No tools: Converse refuses toolUse and toolResult without a toolConfig.
+    let v = written(&chat(history.clone()));
+    assert!(v.get("toolConfig").is_none());
+    assert_eq!(v["messages"], as_text);
+    // A tool choice of none writes no toolConfig either, as a tool loop's
+    // last step does.
+    let mut c = chat(history.clone());
+    c.tools = vec![Tool::new("lookup", json!({ "type": "object" }))];
+    c.options.tool_choice = Some(ToolChoice::None);
+    let v = written(&c);
+    assert!(v.get("toolConfig").is_none());
+    assert_eq!(v["messages"], as_text);
+    // With tools offered they stay blocks.
+    c.options.tool_choice = None;
+    let v = written(&c);
+    assert!(v["toolConfig"].is_object());
+    assert_eq!(
+        v["messages"][1]["content"][1],
+        json!({ "toolUse": { "toolUseId": "t1", "name": "lookup", "input": { "id": 7 } } })
+    );
+}
+
+#[test]
 fn tools_a_call_and_its_result_are_blocks() {
     let mut call = assistant("");
     call.content = vec![Content::tool_call("t1", "lookup", "{\"id\":7}")];
@@ -425,6 +472,37 @@ fn an_exception_in_the_stream_is_an_upstream_fault() {
 }
 
 #[test]
+fn the_events_before_a_damaged_message_come_before_its_fault() {
+    let stream = text_stream();
+    let mut damaged = stream[5].to_vec();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    // One chunk: the end of the message, then a damaged metadata event.
+    let mut chunk = stream[4].to_vec();
+    chunk.extend_from_slice(&damaged);
+    let mut decoder = ConverseDecoder::default();
+    let mut out = Vec::new();
+    for frame in &stream[..4] {
+        decoder
+            .decode(frame.clone(), &mut out)
+            .expect("whole events");
+    }
+    let before = out.len();
+    let fault = decoder
+        .decode(Bytes::from(chunk), &mut out)
+        .expect_err("a damaged message");
+    assert!(
+        fault.is(respan_gateway_core::FaultKind::Provider),
+        "{fault:?}"
+    );
+    assert!(
+        out[before..].iter().any(|o| matches!(o, Output::Finish(_))),
+        "the stop is lost with the damaged message: {:?}",
+        &out[before..]
+    );
+}
+
+#[test]
 fn a_whole_body_is_the_same_events() {
     let body = json!({
         "output": { "message": { "role": "assistant", "content": [
@@ -508,5 +586,5 @@ fn a_response_is_read_by_its_media_type() {
     let events = answer("application/json", body.to_string().into_bytes()).expect("a body");
     assert!(events.contains(&Output::text(0, "hi")));
     let refused = answer("application/json", b"{\"message\":\"no\"}".to_vec());
-    assert!(refused.is_err_and(|f| f.message().contains("success is not a response")));
+    assert!(refused.is_err_and(|f| f.message().contains("JSON that is not a response")));
 }

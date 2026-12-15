@@ -9,21 +9,30 @@ use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_decision_http::{Decisions, GeminiDecisions, OpenAiDecisions};
 use respan_gateway_media_http::bedrock::{BedrockEmbeddings, BedrockImages};
+use respan_gateway_media_http::bfl::{BflImages, BflVideos};
 use respan_gateway_media_http::dashscope::{
-    DashScopeSpeech, DashScopeTranscriptions, DashScopeVideos,
+    DashScopeImages, DashScopeSpeech, DashScopeTranscriptions, DashScopeVideos,
 };
+use respan_gateway_media_http::elevenlabs::{ElevenLabsSpeech, ElevenLabsTranscriptions};
 use respan_gateway_media_http::empiriolabs::EmpirioLabsVideos;
-use respan_gateway_media_http::gemini::{GeminiEmbeddings, GeminiImages, GeminiSpeech, GeminiVeo};
+use respan_gateway_media_http::gemini::{
+    GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
+};
+use respan_gateway_media_http::ideogram::IdeogramImages;
+use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
 };
 use respan_gateway_media_http::openrouter::OpenRouterVideos;
+use respan_gateway_media_http::runway::{RunwayImages, RunwayVideos};
 use respan_gateway_media_http::together::TogetherVideos;
+use respan_gateway_media_http::vidu::ViduVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
 use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_realtime_ws::{
-    GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta, PhonicSts,
+    DashScopeLive, GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta,
+    PhonicSts,
 };
 
 use crate::{Upstream, Vendor};
@@ -37,8 +46,9 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &GeminiGenerate,
     &BedrockConverse,
     &OpenAiRealtime,
-    &OpenAiRealtimeBeta,
+    &OpenAiRealtimeBeta::DEFAULT,
     &OpenAiLive,
+    &DashScopeLive::DEFAULT,
     &GeminiLive,
     &MistralRealtime,
     &PhonicSts,
@@ -47,24 +57,36 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &OpenAiSpeech,
     &OpenAiEmbeddings,
     &OpenAiVideos,
-    &GeminiVeo,
+    &GeminiOmni,
     &OpenRouterVideos,
     &TogetherVideos,
     &EmpirioLabsVideos,
     &ZaiVideos,
+    &MetaTranscriptions,
     &MiniMaxVideos,
     &MiniMaxSpeech,
+    &ElevenLabsSpeech,
+    &ElevenLabsTranscriptions,
     &GeminiImages,
     &BedrockEmbeddings,
     &BedrockImages,
     &GeminiEmbeddings,
     &GeminiSpeech,
+    &GeminiTranscriptions,
+    &DashScopeImages,
+    &BflImages,
+    &BflVideos,
+    &ViduVideos,
+    &RunwayImages,
+    &RunwayVideos,
+    &IdeogramImages,
     &DashScopeSpeech,
     &DashScopeTranscriptions,
     &DashScopeVideos,
     &Decisions,
     &OpenAiDecisions::DEFAULT,
     &GeminiDecisions,
+    &MetaSegmentations,
     &Passthrough,
 ];
 

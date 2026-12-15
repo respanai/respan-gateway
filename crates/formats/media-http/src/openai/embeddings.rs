@@ -2,8 +2,8 @@
 
 use super::{
     Fields, Form, as_usage_extras, b64, bind_client, bind_provider, invalid, json_bytes,
-    merge_missing, missing, post_to, rest_of, sends, set, take_count, take_string, unb64,
-    unreadable, whole_json,
+    merge_missing, missing, post_to, rest_of, sends, sent_fields, set, take_count, take_string,
+    unb64, unreadable, whole_json,
 };
 use crate::edge::floats;
 use respan_gateway_conversation::{Media, MediaSource, Usage};
@@ -15,9 +15,11 @@ use respan_gateway_http::path::path_ends_with;
 use respan_gateway_http::{All, ClientIo, Decoder, Encoder, ProviderIo, Whole, native::Json};
 use respan_gateway_http::{Connect, Upstream};
 use respan_gateway_media::embedding::{
-    Embedding, Input, Item, Modality, Output, Part, Parts, Start,
+    Embedding, Input, InputType, Item, Modality, Output, Part, Parts, Start,
 };
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 const NAME: &str = "openai-embeddings";
 
@@ -34,13 +36,23 @@ const EMBEDDINGS: &str = "/embeddings";
 /// as it was read; any other list is relayed as written. Parts of another
 /// format are written as `{"content": [..]}`, or as a text if they are one.
 ///
+/// A request's `input_type` of `query`, `document`, `classification` or
+/// `clustering`, as compatible vendors take it, is the kind's; any other
+/// stays native.
+///
 /// A usage's `prompt_tokens_details` are the input tokens of each
 /// [`Modality`], as `text_tokens`, `image_tokens`, `audio_tokens`,
 /// `video_tokens` and `file_tokens`. A vector is decoded from a list of
-/// numbers or from base64 (little-endian `f32`s), whichever the provider
-/// answers, and written as the client's `encoding_format` asks, `float`
-/// unless it says `base64`. The field is relayed to the provider as the
-/// client wrote it.
+/// numbers or from base64 (little-endian `f32`s), refusing non-finite
+/// components rather than writing them as JSON nulls, whichever the
+/// provider answers, and written as the client's `encoding_format` asks,
+/// `float` unless it says `base64`. The field is relayed to the provider
+/// as the client wrote it.
+///
+/// An answer holds one vector for each item asked, each at its own
+/// `index`, in any order; a list relayed as written gets one or more. An
+/// answer with another count, an index twice or one past the inputs is a
+/// provider fault: a caller would pair its vectors with the wrong inputs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenAiEmbeddings;
 
@@ -81,7 +93,19 @@ impl Format<ProviderIo, Output, Input> for OpenAiEmbeddings {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(bind_provider(io, NAME, post, |_, _| Some(read_response())))
+        // How many vectors the call asks for, from the input it was made of.
+        let owned = io.owns("provider");
+        let asked = Arc::new(OnceLock::new());
+        let seen = Arc::clone(&asked);
+        Ok(bind_provider(
+            io,
+            NAME,
+            move |head, input: &Input| {
+                _ = seen.set(vectors_for(&input.items));
+                post(head, input, owned)
+            },
+            move |_, _| Some(read_response(asked.get().copied().flatten())),
+        ))
     }
 }
 
@@ -95,6 +119,11 @@ fn decode_request(_: &RequestHead, form: &Form) -> Result<Input, Fault> {
     let mut input = Input::new(read_items(&items)?);
     input.model = take_string(&mut map, "model")?;
     input.dimensions = take_count(&mut map, "dimensions")?;
+    let named = map.get("input_type").and_then(Value::as_str);
+    input.input_type = named.and_then(InputType::named);
+    if input.input_type.is_some() {
+        map.remove("input_type");
+    }
     input.native = Native::json::<Key>(map);
     Ok(input)
 }
@@ -197,14 +226,24 @@ fn text_of(item: &Item) -> Option<&str> {
 }
 
 /// The call of `input`, in JSON.
-fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn post(
+    head: &mut RequestHead,
+    input: &Input,
+    owned: bool,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, EMBEDDINGS, "application/json")?;
+    Ok(sends(json_bytes(&fields(input, owned)?)?))
+}
+
+/// The fields of a call of `input`: its typed fields, then its native ones.
+fn fields(input: &Input, owned: bool) -> Result<Map<String, Value>, Fault> {
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("input".into(), items_json(&input.items)?);
     set(&mut v, "dimensions", input.dimensions);
-    merge_missing(&mut v, input.native.fields::<Key>());
-    Ok(sends(json_bytes(&v)?))
+    set(&mut v, "input_type", input.input_type.map(InputType::name));
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
+    Ok(v)
 }
 
 /// The `input` of items: one as it is, several as a list of one kind; with
@@ -244,21 +283,63 @@ fn items_json(items: &[Item]) -> Result<Value, Fault> {
     }
 }
 
-/// The decoder of a provider's answer: one JSON body.
-fn read_response() -> Box<dyn Decoder<Output>> {
-    Box::new(Whole::new(decode_whole))
+/// How many vectors an answer to `items` holds: one for each, unless one
+/// is a list relayed as written, which the model answers with one or more.
+fn vectors_for(items: &[Item]) -> Option<usize> {
+    let counted = |item: &Item| match item {
+        Item::Native(n) => n
+            .value::<Key>()
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().all(Value::is_number)),
+        _ => true,
+    };
+    items.iter().all(counted).then_some(items.len())
 }
 
-/// The events of a whole JSON response.
-fn decode_whole(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+/// The decoder of a provider's answer: one JSON body, which holds `asked`
+/// vectors if that is known.
+fn read_response(asked: Option<usize>) -> Box<dyn Decoder<Output>> {
+    Box::new(Whole::new(move |raw: Bytes, out: &mut Vec<Output>| {
+        decode_whole(raw, asked, out)
+    }))
+}
+
+/// The events of a whole JSON response, which holds `asked` vectors, each
+/// at its own index among them, if that is known, else at least one.
+fn decode_whole(raw: Bytes, asked: Option<usize>, out: &mut Vec<Output>) -> Result<(), Fault> {
     let v = whole_json(NAME, raw, |v| v["data"].is_array())?;
+    let held = v["data"].as_array().map_or(0, Vec::len);
+    match asked {
+        Some(asked) if asked != held => {
+            let what = format!("holds a vector count of {held} for an input count of {asked}");
+            return Err(unreadable(NAME, &what));
+        }
+        None if held == 0 => return Err(unreadable(NAME, "holds no vectors")),
+        _ => {}
+    }
+    let mut indexes = HashSet::new();
     let mut start = Start::new(v["model"].as_str().map(Into::into));
     start.native = Native::json::<Key>(rest_of(&v, &["object", "data", "model", "usage"]));
     out.push(Output::Start(start));
     for (at, item) in v["data"].as_array().into_iter().flatten().enumerate() {
-        let index = item["index"].as_u64().and_then(|i| u32::try_from(i).ok());
+        let index = match &item["index"] {
+            Value::Null => {
+                u32::try_from(at).map_err(|_| unreadable(NAME, "holds too many vectors"))?
+            }
+            i => i
+                .as_u64()
+                .and_then(|i| u32::try_from(i).ok())
+                .ok_or_else(|| unreadable(NAME, "holds an index that is no count"))?,
+        };
+        if asked.is_some_and(|asked| index as usize >= asked) {
+            let what = format!("holds index {index} past the inputs");
+            return Err(unreadable(NAME, &what));
+        }
+        if !indexes.insert(index) {
+            return Err(unreadable(NAME, &format!("holds index {index} twice")));
+        }
         let vector = vector_of(&item["embedding"])?;
-        let mut embedding = Embedding::new(index.unwrap_or(at as u32), vector);
+        let mut embedding = Embedding::new(index, vector);
         embedding.native = Native::json::<Key>(rest_of(item, &["object", "index", "embedding"]));
         out.push(Output::Embedding(embedding));
     }
@@ -289,7 +370,7 @@ fn decode_whole(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
 
 /// A vector, as a list of numbers or as base64 of little-endian `f32`s.
 fn vector_of(v: &Value) -> Result<Vec<f32>, Fault> {
-    match v {
+    let vector: Vec<f32> = match v {
         Value::Array(numbers) => numbers
             .iter()
             .map(|n| n.as_f64().map(|n| n as f32))
@@ -303,7 +384,11 @@ fn vector_of(v: &Value) -> Result<Vec<f32>, Fault> {
             })
             .ok_or_else(|| unreadable(NAME, "holds a vector not in base64 of `f32`s")),
         _ => Err(unreadable(NAME, "holds an item with no vector")),
+    }?;
+    if vector.iter().any(|number| !number.is_finite()) {
+        return Err(unreadable(NAME, "holds a vector with non-finite numbers"));
     }
+    Ok(vector)
 }
 
 /// The encoder of a response to a client's `request`, with the vectors
@@ -410,6 +495,31 @@ mod tests {
         read_items(&input)
     }
 
+    fn request(body: Value) -> Input {
+        let head = http::Request::post(EMBEDDINGS).body(()).unwrap_or_default();
+        let (head, raw) = (head.into_parts().0, Bytes::from(body.to_string()));
+        let form = Form {
+            headers: &head.headers,
+            raw: &raw,
+            original: None,
+        };
+        decode_request(&head, &form).expect("a request")
+    }
+
+    #[test]
+    fn a_known_input_type_is_the_kinds_and_another_stays_native() {
+        let input = request(json!({"input": "a", "input_type": "query"}));
+        assert_eq!(input.input_type, Some(InputType::Query));
+        assert!(input.native.fields::<Key>().is_empty());
+        assert_eq!(
+            fields(&input, false).expect("fields")["input_type"],
+            "query"
+        );
+        let input = request(json!({"input": "a", "input_type": "search_query"}));
+        assert_eq!(input.input_type, None);
+        assert_eq!(input.native.fields::<Key>()["input_type"], "search_query");
+    }
+
     #[test]
     fn every_form_of_input_is_read_and_written_back() {
         let text = |t: &str| Item::Text(t.to_owned());
@@ -467,6 +577,106 @@ mod tests {
         assert!(vector_of(&json!("AAA=")).is_err());
     }
 
+    /// The events of `answer` to a call of `input`, as the format reads it.
+    fn answered(input: Value, answer: Value) -> Result<Vec<Output>, Fault> {
+        let asked = vectors_for(&items(input)?);
+        let mut decoder = read_response(asked);
+        let mut events = Vec::new();
+        decoder.decode(Bytes::from(answer.to_string()), &mut events)?;
+        decoder.end(Ok(()), &mut events)?;
+        Ok(events)
+    }
+
+    fn vectors(indexes: &[Value]) -> Value {
+        let data: Vec<_> = indexes
+            .iter()
+            .map(|index| json!({"index": index, "embedding": [1.5]}))
+            .collect();
+        json!({"data": data})
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_paired_with_its_inputs_is_refused() {
+        let cases = [
+            (json!(["a", "b"]), vectors(&[json!(0)])),
+            (json!(["a", "b"]), vectors(&[json!(0), json!(1), json!(2)])),
+            (json!("a"), vectors(&[])),
+            (json!([[1], [2]]), vectors(&[json!(0), json!(0)])),
+            (json!(["a", "b"]), vectors(&[json!(0), json!(2)])),
+            (json!(["a", "b"]), vectors(&[json!(1), Value::Null])),
+            (json!(["a"]), vectors(&[json!(-1)])),
+            (json!([{"type": "image"}]), vectors(&[])),
+            (json!([{"type": "image"}]), vectors(&[json!(3), json!(3)])),
+        ];
+        for (input, answer) in cases {
+            let refused = answered(input.clone(), answer.clone());
+            assert!(
+                refused.is_err_and(|f| f.is(FaultKind::Provider)),
+                "{input} {answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_in_any_order_or_of_several_vectors_for_parts_is_read() {
+        let indexes = |events: Vec<Output>| -> Vec<u32> {
+            let embedding = |e: Output| match e {
+                Output::Embedding(e) => Some(e.index),
+                _ => None,
+            };
+            events.into_iter().filter_map(embedding).collect()
+        };
+        let swapped = answered(json!(["a", "b"]), vectors(&[json!(1), json!(0)]));
+        assert_eq!(indexes(swapped.expect("events")), [1, 0]);
+        let unindexed = answered(json!(["a", "b"]), vectors(&[Value::Null, Value::Null]));
+        assert_eq!(indexes(unindexed.expect("events")), [0, 1]);
+        let parts = json!([{"type": "text", "text": "a"}, {"type": "image", "url": "u"}]);
+        let each = answered(parts, vectors(&[json!(0), json!(1)]));
+        assert_eq!(indexes(each.expect("events")), [0, 1]);
+    }
+
+    #[test]
+    fn non_finite_base64_vectors_are_refused_before_json_conversion() {
+        for number in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let raw = json!({"data": [{"index": 0,
+                "embedding": b64(&number.to_le_bytes())}]});
+            let result = decode_whole(Bytes::from(raw.to_string()), None, &mut Vec::new());
+            assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+    }
+
+    #[test]
+    fn json_vectors_outside_f32_range_are_refused() {
+        for number in [1e100, -1e100] {
+            let raw = json!({"data": [{"index": 0, "embedding": [number]}]});
+            let result = decode_whole(Bytes::from(raw.to_string()), None, &mut Vec::new());
+            assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+    }
+
+    #[test]
+    fn finite_f32_boundary_values_survive_either_encoding() {
+        let vector = [
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+        for base64 in [false, true] {
+            let raw = json!({"data": [{"index": 0,
+                "embedding": vector_json(&vector, base64)}]});
+            let mut events = Vec::new();
+            decode_whole(Bytes::from(raw.to_string()), None, &mut events).expect("finite vector");
+            let encoded = encode_whole(&events, base64).expect("JSON response");
+            let response: Value = serde_json::from_slice(&encoded).expect("JSON");
+            assert_eq!(
+                vector_of(&response["data"][0]["embedding"]).expect("vector"),
+                vector
+            );
+        }
+    }
+
     #[test]
     fn a_response_is_written_with_its_usage_and_extras() {
         let raw = json!({
@@ -477,7 +687,7 @@ mod tests {
             "w": true,
         });
         let mut events = Vec::new();
-        decode_whole(Bytes::from(raw.to_string()), &mut events).expect("events");
+        decode_whole(Bytes::from(raw.to_string()), Some(1), &mut events).expect("events");
         assert!(events.contains(&Output::Usage(Usage::new(3, 0))));
         let written = encode_whole(&events, false).expect("a body");
         let written: Value = serde_json::from_slice(&written).unwrap_or_default();
@@ -507,7 +717,7 @@ mod tests {
                 { "video_tokens": 1056, "text_tokens": 3, "cached_tokens": 1 } },
         });
         let mut events = Vec::new();
-        decode_whole(Bytes::from(raw.to_string()), &mut events).expect("events");
+        decode_whole(Bytes::from(raw.to_string()), Some(0), &mut events).expect("events");
         assert!(events.contains(&Output::InputTokens(Modality::Video, 1056)));
         let written = encode_whole(&events, false).expect("a body");
         let written: Value = serde_json::from_slice(&written).unwrap_or_default();

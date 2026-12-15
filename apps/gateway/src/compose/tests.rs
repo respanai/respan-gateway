@@ -1,4 +1,4 @@
-use mockllm::{Answer, FakeAnthropic, FakeOpenAi};
+use mockllm::{Answer, FakeAnthropic, FakeGemini, FakeOpenAi};
 use respan_gateway_http::Body;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::{self, StatusCode};
@@ -6,6 +6,8 @@ use respan_gateway_http::http_body_util::BodyExt;
 
 use super::*;
 use crate::App;
+
+mod gemini_wire;
 
 /// Hand `req` to `gateway` as an HTTP server does: whole.
 async fn serve(
@@ -141,7 +143,7 @@ async fn a_vendor_routes_its_models_with_its_key() {
 }
 
 #[tokio::test]
-async fn several_chat_choices_are_refused_before_calling_any_provider() {
+async fn several_chat_choices_are_supported_only_on_chat_completions() {
     let openai = FakeOpenAi::start().await;
     let anthropic = FakeAnthropic::start().await;
     let text = format!(
@@ -154,7 +156,6 @@ async fn several_chat_choices_are_refused_before_calling_any_provider() {
         ("anthropic/claude-sonnet-4-5", "2"),
         ("anthropic/claude-sonnet-4-5", "2.0"),
         ("anthropic/claude-sonnet-4-5", "2e0"),
-        ("openai/gpt-4.1-mini", "2"),
     ] {
         let body = format!(
             r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}],"n":{n}}}"#
@@ -187,6 +188,36 @@ async fn several_chat_choices_are_refused_before_calling_any_provider() {
             .get("n")
             .is_none()
     );
+
+    for stream in [false, true] {
+        openai.answer(Answer::text("hi"));
+        let request = serde_json::json!({"model":"openai/gpt-4.1-mini","messages":[{"role":"user","content":"hi"}],"n":2,"stream":stream});
+        let (response, _) =
+            serve(&gateway, post("/v1/chat/completions", request.to_string())).await;
+        let (status, _, body) = read_whole(response).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = body.expect("response body");
+        let text = std::str::from_utf8(&body).expect("UTF-8");
+        let events: Vec<serde_json::Value> = if stream {
+            assert!(text.contains("data: [DONE]"));
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        } else {
+            vec![serde_json::from_str(text).expect("OpenAI response")]
+        };
+        let indices: std::collections::BTreeSet<_> = events
+            .iter()
+            .flat_map(|event| event["choices"].as_array().into_iter().flatten())
+            .filter_map(|choice| choice["index"].as_u64())
+            .collect();
+        assert_eq!(indices, [0, 1].into());
+    }
+    gateway.idle().await;
+    for request in openai.requests() {
+        assert_eq!(request.object().expect("request JSON")["n"], 2);
+    }
 }
 
 #[tokio::test]
@@ -265,7 +296,7 @@ fn plan(text: &str) -> Result<Plan, String> {
 #[test]
 fn a_vendor_is_every_format_it_speaks() {
     let plan = plan(
-        "providers = { openai = { vendor = \"openai\", key = \"sk\" }, gemini = { vendor = \"gemini\", key = \"AIza\", formats = { gemini-generate = \"http://g.test/v1beta\", openai-chat = \"http://g.test/v1beta/openai\", gemini-live = \"http://g.test\", openai-images = \"http://g.test/v1beta/openai\", gemini-veo = \"http://g.test/v1beta\", openai-embeddings = \"http://g.test/v1beta/openai\" } } }\n",
+        "providers = { openai = { vendor = \"openai\", key = \"sk\" }, gemini = { vendor = \"gemini\", key = \"AIza\", formats = { gemini-generate = \"http://g.test/v1beta\", openai-chat = \"http://g.test/v1beta/openai\", gemini-live = \"http://g.test\", openai-images = \"http://g.test/v1beta/openai\", gemini-omni = \"http://g.test/v1beta\", openai-embeddings = \"http://g.test/v1beta/openai\" } } }\n",
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let entries = |i: usize| -> Vec<(String, String, String)> {
@@ -335,7 +366,7 @@ fn a_vendor_is_every_format_it_speaks() {
                 "gemini:openai-images",
                 "http://g.test/v1beta/openai"
             ),
-            entry("gemini-veo", "gemini:gemini-veo", "http://g.test/v1beta"),
+            entry("gemini-omni", "gemini:gemini-omni", "http://g.test/v1beta"),
             entry(
                 "openai-embeddings",
                 "gemini:openai-embeddings",
@@ -378,7 +409,7 @@ fn a_vendor_is_every_format_it_speaks() {
             "gemini-live",
             "mistral-realtime",
             "phonic-sts",
-            "gemini-veo",
+            "gemini-omni",
             "decisions",
             "openai-decisions",
             "gemini-decisions"
@@ -417,8 +448,7 @@ fn a_key_goes_where_its_own_vendor_takes_it() {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     };
-    assert_eq!(auth(0, "api-key").as_deref(), Some("a"));
-    assert_eq!(auth(0, "authorization"), None);
+    assert_eq!(auth(0, "authorization").as_deref(), Some("Bearer a"));
     assert_eq!(auth(1, "authorization").as_deref(), Some("Bearer o"));
     assert_eq!(auth(2, "authorization").as_deref(), Some("Bearer p"));
     // A vendor's dialect is no format of its own.
@@ -768,12 +798,55 @@ fn empiriolabs_is_called_at_each_of_its_apis() {
     );
 }
 
+/// The formats and base URLs a provider of `vendor` is planned with.
+fn planned(vendor: &str, more: &str) -> Vec<(String, String)> {
+    let text = format!("providers = {{ p = {{ vendor = \"{vendor}\", key = \"k\"{more} }} }}\n");
+    let plan = plan(&text).unwrap_or_else(|e| panic!("{e}"));
+    let entries = plan.upstreams[0].entries.iter();
+    entries
+        .map(|e| (e.format.clone(), e.base_url.clone()))
+        .collect()
+}
+
 #[test]
-fn veo_is_served_to_its_clients() {
+fn realtime_is_called_where_each_vendor_serves_it() {
+    let at = |vendor: &str, more: &str, format: &str| {
+        let entries = planned(vendor, more);
+        let entry = entries.into_iter().find(|(f, _)| f == format);
+        entry.map(|(_, base_url)| base_url)
+    };
+    let xai = at("xai", "", "openai-realtime");
+    assert_eq!(xai.as_deref(), Some("wss://api.x.ai/v1"));
+    // Azure's is at its resource, as its chat is, in the session's scheme.
+    let resource = ", base_url = \"https://r.test/openai/v1\"";
+    let azure = at("azure", resource, "openai-realtime");
+    assert_eq!(azure.as_deref(), Some("wss://r.test/openai/v1"));
+    let qwen = at("qwen", "", "openai-realtime-beta");
+    assert_eq!(
+        qwen.as_deref(),
+        Some("wss://dashscope-intl.aliyuncs.com/api-ws/v1")
+    );
+}
+
+#[test]
+fn azure_realtime_takes_its_key_in_api_key() {
+    let text = "providers = { az = { vendor = \"azure\", base_url = \"https://r.test/openai/v1\", key = \"a\", formats = [\"openai-realtime\"] } }\n";
+    let plan = plan(text).unwrap_or_else(|e| panic!("{e}"));
+    let parts = plan.upstreams[0].provider.parts().unwrap_or_default();
+    let headers = parts.first().map(|p| p.headers.clone()).unwrap_or_default();
+    assert_eq!(
+        headers.get("api-key").and_then(|v| v.to_str().ok()),
+        Some("a")
+    );
+    assert!(!headers.contains_key("authorization"));
+}
+
+#[test]
+fn omni_is_served_to_its_clients() {
     let text =
-        "providers = { g = { vendor = \"gemini\", key = \"k\" } }\nformats = [\"gemini-veo\"]\n";
+        "providers = { g = { vendor = \"gemini\", key = \"k\" } }\nformats = [\"gemini-omni\"]\n";
     let served = plan(text).map(|p| p.serve);
-    assert_eq!(served, Ok(vec!["gemini-veo".to_owned()]));
+    assert_eq!(served, Ok(vec!["gemini-omni".to_owned()]));
 }
 
 #[test]
@@ -906,6 +979,40 @@ async fn a_hedged_route_takes_whichever_candidate_answers() {
     let (gateway, _, b) = routed(route, Answer::error(503)).await;
     request(&gateway, "gpt-x").await;
     assert_eq!(b.requests().len(), 1);
+}
+
+#[test]
+fn duplicate_route_targets_are_refused_whatever_their_weights() {
+    for target in ["a", "a/model"] {
+        for pick in ["first", "weighted"] {
+            for (first, second) in [(1, 1), (1, 2), (2, 1), (2, 2), (2, 3)] {
+                let text = format!(
+                    "{TWO}[routes.smart]\npick = \"{pick}\"\nto = [{{ target = \"{target}\", weight = {first} }}, {{ target = \"{target}\", weight = {second} }}]\n"
+                );
+                assert_eq!(
+                    plan(&text).err(),
+                    Some(format!("routes: smart: to: '{target}' is listed twice")),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn distinct_route_targets_keep_their_weights() {
+    for (first, second) in [("a", "b"), ("a/one", "a/two"), ("a/one", "b/one")] {
+        let text = format!(
+            "{TWO}[routes.smart]\npick = \"weighted\"\nto = [{{ target = \"{first}\", weight = 2 }}, {{ target = \"{second}\", weight = 3 }}]\n"
+        );
+        let plan = plan(&text).unwrap_or_else(|e| panic!("{text}\n{e}"));
+        let targets: Vec<_> = plan.routes.rules()[0]
+            .to
+            .iter()
+            .map(|c| (c.to_string(), c.weight))
+            .collect();
+        assert_eq!(targets, [(first.to_owned(), 2), (second.to_owned(), 3)]);
+    }
 }
 
 #[test]
@@ -1279,6 +1386,59 @@ async fn fireworks_answers_each_decision_contract_in_its_own() {
         );
         assert_eq!(body["model"], "accounts/fireworks/models/rune");
         assert_eq!(body["questions"]["q1"]["criteria"]["true"], "yes");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
+    use axum::{Json, Router, extract::State, routing::post as route_post};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    type Captured = Arc<Mutex<Vec<Value>>>;
+    async fn fake(State(seen): State<Captured>, Json(body): Json<Value>) -> Json<Value> {
+        seen.lock().expect("capture").push(body);
+        let content = json!([{"type": "output_text", "text": "<0f>0<|box;x1=1|>"}]);
+        Json(json!({"object": "response", "status": "completed",
+            "output": [{"type": "message", "content": content}],
+            "usage": {"images_processed": 1}}))
+    }
+    let seen: Captured = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/v1/responses", route_post(fake))
+                .with_state(seen.clone()),
+        )
+        .into_future(),
+    );
+    let text = format!(
+        "providers = {{ meta = {{ formats = \"meta-segmentations\", base_url = \"http://{addr}/v1\", key = \"provider-secret\" }} }}\nformats = [\"meta-segmentations\", \"openai-responses\"]\n"
+    );
+    let gateway = resolve(&text).expect("gateway");
+    let image = json!({"type": "input_image", "image_url": "https://a.example/i.png"});
+    let content = json!([{"type": "input_text", "text": "dog"}, image]);
+    let body = json!({"model": "meta/sam-3.1", "metadata": {"mask_encoding": "one_bit"},
+        "input": [{"type": "message", "role": "user", "content": content}]});
+    let (resp, _) = serve(&gateway, post("/meta/v1/responses", body.to_string())).await;
+    let (status, _, answer) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{answer:?}");
+    let answer: Value = serde_json::from_slice(&answer.expect("response body")).expect("json");
+    assert_eq!(answer["usage"]["images_processed"], 1);
+    gateway.idle().await;
+    {
+        let captured = seen.lock().expect("capture");
+        let [call] = captured.as_slice() else {
+            panic!("one call: {captured:?}");
+        };
+        assert_eq!(call["model"], "sam-3.1");
+        assert_eq!(call["metadata"]["mask_encoding"], "one_bit");
+        assert_eq!(call["input"], body["input"]);
     }
     server.abort();
 }

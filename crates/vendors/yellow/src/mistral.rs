@@ -1,11 +1,13 @@
 //! Mistral: Chat Completions, embeddings, transcriptions and speech, as
-//! OpenAI serves them, speech in its dialect, and its own realtime
-//! transcription.
+//! OpenAI serves them, chat and speech each in its dialect, and its own
+//! realtime transcription.
 
 use base64::Engine as _;
+use respan_gateway_conversation::{Content, Input, Output};
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_core::{Fault, Filter};
 use respan_gateway_http::bytes::Bytes;
+use respan_gateway_http::http::Request;
 use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
 use respan_gateway_http::http::request::Parts as RequestHead;
 use respan_gateway_http::http::response::Parts as ResponseHead;
@@ -28,7 +30,7 @@ pub const VENDOR: Vendor = Vendor {
     id: "mistral",
     key_env: &["MISTRAL_API_KEY"],
     formats: &[
-        (&OpenAiChat, Some(BASE_URL)),
+        (&Dialected::new(OpenAiChat, MistralChat), Some(BASE_URL)),
         (&OpenAiEmbeddings, Some(BASE_URL)),
         (&OpenAiTranscriptions, Some(BASE_URL)),
         (&Dialected::new(OpenAiSpeech, Mistral), Some(BASE_URL)),
@@ -36,6 +38,37 @@ pub const VENDOR: Vendor = Vendor {
     ],
     ..Vendor::DEFAULT
 };
+
+/// Mistral's Chat Completions: it refuses (422) a text part's
+/// `prompt_cache_breakpoint`, so a cache mark is dropped.
+#[derive(Debug, Clone, Copy)]
+pub struct MistralChat;
+
+impl Dialect for MistralChat {
+    type Input = Input;
+    type Output = Output;
+
+    fn inputs(&self) -> Option<Box<dyn Filter<Input>>> {
+        Some(Box::new(unmarked))
+    }
+}
+
+/// `input` without the cache mark of any text.
+fn unmarked(input: &mut Input) -> Result<(), Fault> {
+    fn clear(parts: &mut [Content]) {
+        for part in parts {
+            match part {
+                Content::Text { cache, .. } => *cache = None,
+                Content::ToolResult { content, .. } => clear(content),
+                _ => {}
+            }
+        }
+    }
+    for message in &mut input.messages {
+        clear(&mut message.content);
+    }
+    Ok(())
+}
 
 /// Mistral's speech: it takes the voice as `voice_id`, and refuses (422)
 /// `instructions` and `speed`, which fail `bad_request` before sending. It
@@ -59,7 +92,7 @@ impl Dialect for Mistral {
         Ok(Some(Box::new(unstreamed)))
     }
 
-    fn response(&self, _: &RequestHead, head: &mut ResponseHead) -> Option<Rewrite> {
+    fn response(&self, _: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
         if !crate::json_answer(head) {
             return None;
         }
@@ -114,8 +147,8 @@ mod tests {
         answer.body(()).expect("head").into_parts().0
     }
 
-    fn sent() -> RequestHead {
-        http::Request::new(()).into_parts().0
+    fn sent() -> Request<Bytes> {
+        Request::new(Bytes::new())
     }
 
     #[test]

@@ -56,7 +56,13 @@ pub(crate) fn post<C: Schema>(
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     // The client's request, if of this format: its spec's headers and query
     // parameters go on, and it spells what the format spells two ways.
-    let own = own_request::<C>(original);
+    let own = own_request(&schema, original);
+    if own.is_none()
+        && let Some(n) =
+            input.and_then(|input| crate::openai::OpenAiChat::fields(&input.native).get("n"))
+    {
+        crate::openai::check_choice_count(n)?;
+    }
     if let Some(own) = own {
         for name in C::CARRIED {
             for value in own.headers().get_all(*name) {
@@ -98,12 +104,16 @@ pub(crate) fn post<C: Schema>(
     }))
 }
 
-/// The client's request, if of `C`'s format: one to a path ending in
-/// [`Schema::PATH`].
-pub(crate) fn own_request<C: Schema>(original: Option<&Original>) -> Option<&http::Request<Bytes>> {
+/// The client's request, if of `schema`'s format: one it accepts
+/// ([`Schema::accepts`]), as a [`Schema::PATH`] with a `{model}` in it is no
+/// suffix of any path.
+pub(crate) fn own_request<'a, C: Schema>(
+    schema: &C,
+    original: Option<&'a Original>,
+) -> Option<&'a http::Request<Bytes>> {
     original
         .and_then(Original::get)
-        .filter(|r| r.uri().path().ends_with(C::PATH))
+        .filter(|r| schema.accepts(r))
 }
 
 /// Writes a conversation as a request, asking for a stream if `stream`, in
@@ -293,7 +303,15 @@ fn unary_reply<C: Schema>(schema: C, status: StatusCode, raw: Bytes) -> Result<V
     }
     Err(match failure_json(&raw).filter(says_error) {
         Some(v) => said_error(status, raw, &v),
-        None => Fault::upstream("the provider's success is not a response of its format"),
+        None if v.is_none() => Fault::upstream(format!(
+            "the provider answered {} with a body that is not JSON",
+            status.as_u16()
+        )),
+        None => Fault::upstream(format!(
+            "the provider answered {} with JSON that is not a response of the {} format",
+            status.as_u16(),
+            C::NAME
+        )),
     })
 }
 
@@ -492,4 +510,13 @@ pub(crate) fn unreadable_event<C: Schema>(raw: &Bytes, out: &mut Vec<Output>) {
 pub(crate) fn error_event(raw: &[u8], v: &Value) -> Fault {
     let data = Bytes::from(event_data(raw).unwrap_or_default());
     said_error(StatusCode::OK, data, v)
+}
+
+/// Write a stream failure in the client schema, honoring an explicit relay.
+pub(crate) fn write_error<C: Schema>(name: Option<&str>, fault: &Fault, out: &mut BytesMut) {
+    let body = match fault.get::<RawReply>() {
+        Some(raw) => String::from_utf8_lossy(raw.0.body()).into_owned(),
+        None => C::error_body(fault).to_string(),
+    };
+    out.extend_from_slice(respan_gateway_sse::event(name, &body).as_bytes());
 }

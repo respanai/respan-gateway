@@ -9,6 +9,7 @@ export type Kind =
   | "speech"
   | "embedding"
   | "decision"
+  | "segmentation"
   | "video"
   | "mcp"
   | "passthrough";
