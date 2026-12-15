@@ -289,7 +289,17 @@ pub(crate) fn kind_of(id: &str) -> &'static str {
         _ if has(&["whisper", "transcribe"]) => kind::TRANSCRIPTION,
         _ if has(&["tts"]) => kind::SPEECH,
         _ if has(&["sora", "veo", "gemini-omni"]) => kind::VIDEO,
-        _ if has(&["jev", "clef", "span-02", "decision", "systemone"]) => kind::DECISION,
+        _ if has(&[
+            "jev",
+            "clef",
+            "span-02",
+            "subq-snap",
+            "decision",
+            "systemone",
+        ]) =>
+        {
+            kind::DECISION
+        }
         _ => kind::CHAT,
     }
 }
@@ -438,6 +448,8 @@ mod tests {
         assert_eq!(kind("gemini-embedding-001"), "embedding");
         assert_eq!(kind("jev-latest"), "decision");
         assert_eq!(kind("span-02"), "decision");
+        assert_eq!(kind("subq-snap-1.3"), "decision");
+        assert_eq!(kind("subq-savant-1.4"), "chat");
         assert_eq!(kind("gpt-6-luna-decisions"), "decision");
     }
 }

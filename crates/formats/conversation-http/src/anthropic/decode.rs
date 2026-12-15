@@ -225,7 +225,24 @@ impl AnthropicDecoder {
                     Some("input_json_delta") => {
                         out.push(Output::arguments(block, text("partial_json")))
                     }
-                    Some("thinking_delta") => out.push(Output::reasoning(block, text("thinking"))),
+                    Some("thinking_delta") => {
+                        let said = text("thinking");
+                        let more = delta.as_object().into_iter().flatten();
+                        let more =
+                            more.filter(|(k, _)| !["type", "thinking"].contains(&k.as_str()));
+                        if more.count() == 0 {
+                            out.push(Output::reasoning(block, said));
+                        } else {
+                            // What it says beside its text, as the count of
+                            // thinking that is not shown, is the event's own.
+                            let mut rest = v.clone();
+                            if !said.is_empty() {
+                                out.push(Output::reasoning(block, said));
+                                rest["delta"]["thinking"] = "".into();
+                            }
+                            self.other(rest, out);
+                        }
+                    }
                     // A signature may come in pieces; it is said whole at the end.
                     Some("signature_delta") => self.signature.push_str(text("signature")),
                     _ => self.other(v, out),
