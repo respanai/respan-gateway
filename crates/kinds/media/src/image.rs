@@ -22,6 +22,19 @@ pub struct Input {
     pub count: Option<u32>,
     /// Their size, as the provider names it, such as `1024x1024`.
     pub size: Option<String>,
+    /// Their shape alone, as a width to a height, such as `16:9`.
+    pub aspect_ratio: Option<String>,
+    /// Their size as the provider's named tier, such as `2K`.
+    pub resolution: Option<String>,
+    /// A number that makes a draw repeat.
+    pub seed: Option<i64>,
+    /// What to leave out of the image.
+    pub negative_prompt: Option<String>,
+    /// Where an edit may change the source image: an image of the same size,
+    /// whose transparent pixels are those to redraw.
+    pub mask: Option<Media>,
+    /// The images' file format, such as `png`.
+    pub output_format: Option<String>,
     /// The request's fields the kind has no place for, such as a quality.
     pub native: Native,
 }
