@@ -1612,7 +1612,7 @@ name = "respan-gateway"
 version = "0.4.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytesize",
  "chrono",
  "clap",
@@ -1683,7 +1683,7 @@ dependencies = [
 name = "respan-gateway-conversation-http"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "percent-encoding",
  "respan-gateway-conversation",
  "respan-gateway-core",
@@ -1742,7 +1742,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "http",
@@ -1860,7 +1860,7 @@ dependencies = [
 name = "respan-gateway-media-http"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "form_urlencoded",
  "futures",
  "multer",
@@ -2034,7 +2034,7 @@ dependencies = [
 name = "respan-gateway-realtime-ws"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "form_urlencoded",
  "parking_lot",
  "respan-gateway-conversation",
@@ -2092,7 +2092,7 @@ name = "respan-gateway-tool-vendor-kit"
 version = "0.2.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "http",
  "reqwest",
@@ -2185,7 +2185,7 @@ dependencies = [
 name = "respan-gateway-vendors-yellow"
 version = "0.4.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "form_urlencoded",
  "respan-gateway-conversation",
  "respan-gateway-conversation-http",
