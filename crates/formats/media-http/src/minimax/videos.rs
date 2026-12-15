@@ -2,9 +2,11 @@
 //! of the [`video`](respan_gateway_media::video) kind, [`MiniMaxVideos`].
 
 use crate::edge::{
-    bind_jobs, dimensions, ended_as, gets, job_error, job_of, nearest_ratio, posts, unsupported,
-    video_at,
+    bind_jobs, derived, dimensions, ended_as, gets, job_error, job_of, nearest_ratio, posts,
+    unsupported, video_at,
 };
+use crate::openai::OpenAiVideos;
+use crate::options::{Setting, pass};
 use respan_gateway_conversation_http::fields::{invalid, media_url, merge_missing, set};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
@@ -18,6 +20,9 @@ const NAME: &str = "minimax-videos";
 
 type Key = crate::Own<MiniMaxVideos>;
 
+/// What `provider.options.minimax` lets through, and where it goes.
+const OPTIONS: [Setting; 1] = [("extra", &[])];
+
 /// What starts the id of a job of MiniMax's: its own ids are bare numbers.
 pub(crate) const PREFIX: &str = "minimax_";
 
@@ -30,11 +35,11 @@ const RATIOS: [(u32, u32); 6] = [(21, 9), (16, 9), (4, 3), (1, 1), (3, 4), (9, 1
 ///
 /// A creation needs a model (`MiniMax-H3-Lite`); its `seconds` go as its
 /// `duration`, its prompt as a `text` of its `content`, its reference image
-/// as the `first_frame` image there, its `size` as a `ratio` and a
-/// `resolution` (`480P` or `768P` by its short side, the ratio the one of
-/// MiniMax's nearest, within 5%), and its native fields of this
-/// format, such as `resolution`, `ratio`, `generate_audio` or `extra`, as
-/// they are, where the `size` has not said them. Any other `size` is refused,
+/// as the `first_frame` image there, its `aspect_ratio` as a `ratio`, its
+/// `resolution` and `generate_audio` as they are, else its `size` as a
+/// `ratio` and a `resolution` (`480P` or `768P` by its short side, the ratio
+/// the one of MiniMax's nearest, within 5%), and its native fields of this
+/// format, such as `extra`, as they are, where nothing else has said them. Any other `size` is refused,
 /// 400, before any call; with none, MiniMax's own answer says what is missing.
 ///
 /// A job's id is MiniMax's after `minimax_`. It is `queued`, `running`,
@@ -44,6 +49,10 @@ const RATIOS: [(u32, u32); 6] = [(21, 9), (16, 9), (4, 3), (1, 1), (3, 4), (9, 1
 /// bills, the job's native `usage`. It serves the video only there, so
 /// content, like another format's operation, such as OpenAI's remix, delete,
 /// list or thumbnail, is refused, 400, before any call.
+///
+/// A client of OpenAI's endpoint may send the `provider.options.minimax`
+/// settings of this vendor (`extra`), which join the body; another key, or one
+/// a field the request already maps holds, is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MiniMaxVideos;
 
@@ -69,14 +78,21 @@ impl Format<ProviderIo, Output, Input> for MiniMaxVideos {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| call(head, input, vendor.as_deref());
         Ok(bind_jobs(io, NAME, call, read_job))
     }
 }
 
 /// The call of `input`: its method and path, and its body's encoder.
-fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn call(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     match input {
-        Input::Create(create) => posts(head, "/v2/video_generation", &create_body(create)?),
+        Input::Create(create) => posts(head, "/v2/video_generation", &create_body(create, vendor)?),
         Input::Retrieve { id } => {
             let id = job_of("MiniMax", PREFIX, id)?;
             gets(head, &format!("/v2/query/video_generation/{}", escape(id)))
@@ -86,7 +102,7 @@ fn call(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
 }
 
 /// A creation's JSON body.
-fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
+fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Value>, Fault> {
     let model = create.model.as_deref();
     let model = model
         .ok_or_else(|| Fault::bad_request("a video needs a model, such as MiniMax-H3-Lite"))?;
@@ -99,11 +115,15 @@ fn create_body(create: &Create) -> Result<Map<String, Value>, Fault> {
     v.insert("model".into(), model.into());
     v.insert("content".into(), content.into());
     set(&mut v, "duration", create.seconds);
-    if let Some(size) = &create.size {
-        let (ratio, resolution) = shape_of(size)?;
-        v.insert("ratio".into(), ratio.into());
-        v.insert("resolution".into(), resolution.into());
-    }
+    let said = (create.aspect_ratio.is_some(), create.resolution.is_some());
+    let shape = derived(create.size.as_deref(), said, shape_of)?;
+    let ratio = (create.aspect_ratio.clone()).or(shape.as_ref().map(|(r, _)| r.clone()));
+    let resolution = (create.resolution.as_ref()).map(|r| r.to_ascii_uppercase());
+    let resolution = resolution.or(shape.map(|(_, r)| r.to_owned()));
+    set(&mut v, "ratio", ratio);
+    set(&mut v, "resolution", resolution);
+    set(&mut v, "generate_audio", create.generate_audio);
+    pass::<OpenAiVideos>(&create.native, vendor, "MiniMax video", &OPTIONS, &mut v)?;
     merge_missing(&mut v, create.native.fields::<Key>());
     Ok(v)
 }
@@ -188,6 +208,25 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_shape_and_audio_are_written_as_given() {
+        let mut create = Create::new("a wave");
+        create.model = Some("MiniMax-H3-Lite".into());
+        create.size = Some("864x480".into());
+        create.aspect_ratio = Some("4:3".into());
+        create.resolution = Some("768p".into());
+        create.generate_audio = Some(false);
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        assert_eq!(body["ratio"], "4:3");
+        assert_eq!(body["resolution"], "768P");
+        assert_eq!(body["generate_audio"], false);
+        create.aspect_ratio = None;
+        create.resolution = None;
+        let body = Value::Object(create_body(&create, None).expect("written"));
+        assert_eq!(body["ratio"], "16:9");
+        assert_eq!(body["resolution"], "480P");
+    }
+
+    #[test]
     fn a_creation_is_a_prompt_a_duration_a_size_and_a_first_frame() {
         let mut create = Create::new("a wave");
         create.model = Some("MiniMax-H3-Lite".into());
@@ -196,7 +235,7 @@ mod tests {
             "image/png",
             MediaSource::Url("https://a.example/cat.png".into()),
         ));
-        let body = create_body(&create).expect("written");
+        let body = create_body(&create, None).expect("written");
         assert_eq!(
             Value::Object(body),
             json!({ "model": "MiniMax-H3-Lite", "duration": 4,
@@ -205,29 +244,32 @@ mod tests {
                         "image_url": { "url": "https://a.example/cat.png" } }] })
         );
         create.size = Some("864x480".into());
-        let body = create_body(&create).expect("written");
+        let body = create_body(&create, None).expect("written");
         assert_eq!(
             (&body["ratio"], &body["resolution"]),
             (&json!("16:9"), &json!("480P"))
         );
         for size in ["768x1024", "768x768"] {
             assert!(
-                create_body(&{
-                    let mut c = create.clone();
-                    c.size = Some(size.into());
-                    c
-                })
+                create_body(
+                    &{
+                        let mut c = create.clone();
+                        c.size = Some(size.into());
+                        c
+                    },
+                    None
+                )
                 .is_ok()
             );
         }
         // A size that is no combination of MiniMax's is refused, not snapped.
         for size in ["1280x720", "480x1000", "wide"] {
             create.size = Some(size.into());
-            assert!(create_body(&create).is_err(), "{size}");
+            assert!(create_body(&create, None).is_err(), "{size}");
         }
         create.size = None;
         create.model = None;
-        assert!(create_body(&create).is_err());
+        assert!(create_body(&create, None).is_err());
     }
 
     #[test]
@@ -236,14 +278,14 @@ mod tests {
         let retrieve = Input::Retrieve {
             id: "minimax_4240".into(),
         };
-        call(&mut head, &retrieve).expect("a call");
+        call(&mut head, &retrieve, None).expect("a call");
         assert_eq!(head.method, Method::GET);
         assert_eq!(head.uri.path(), "/v2/query/video_generation/4240");
         let content = Input::Content {
             id: "minimax_4240".into(),
             url: None,
         };
-        let refused = call(&mut head, &content).err().expect("refused");
+        let refused = call(&mut head, &content, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
     }
 
@@ -288,6 +330,33 @@ mod tests {
         assert_eq!(
             job.error,
             Some(JobError::new(Some("1026".into()), "sensitive content"))
+        );
+    }
+
+    #[test]
+    fn provider_options_of_this_vendor_join_the_body_and_a_mapped_one_is_refused() {
+        use crate::Natives;
+        use crate::openai::OpenAiVideos;
+        let options = |settings: Value| {
+            let provider = json!({ "options": { "minimax": settings, "other": { "x": 1 } } });
+            let mut create = Create::new("a cat");
+            create.model = Some("MiniMax-H3-Max".into());
+            create.native = OpenAiVideos::with_fields(&Native::default(), |f| {
+                f.insert("provider".into(), provider);
+            });
+            create
+        };
+        let create = options(json!({ "extra": json!({ "prompt_expansion_mode": "quality" }) }));
+        let body = create_body(&create, Some("minimax")).expect("written");
+        assert_eq!(body["extra"], json!({ "prompt_expansion_mode": "quality" }));
+        let body = create_body(&create, Some("other-vendor")).expect("written");
+        assert!(body.get("extra").is_none());
+        let create = options(json!({ "resolution": "x" }));
+        let fault = create_body(&create, Some("minimax")).expect_err("refused");
+        assert!(
+            fault
+                .message()
+                .contains("provider.options.minimax.resolution")
         );
     }
 }

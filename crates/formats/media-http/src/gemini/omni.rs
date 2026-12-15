@@ -2,7 +2,7 @@
 //! [`video`](respan_gateway_media::video) kind, [`GeminiOmni`].
 
 use super::{is_segment, refusal};
-use crate::edge::{bind_provider, content, dimensions, sends, unsupported};
+use crate::edge::{bind_provider, content, derived, dimensions, sends, unsupported};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use respan_gateway_conversation::{Media, MediaSource};
@@ -35,8 +35,9 @@ pub(crate) const LEGACY_PREFIX: &str = "veo_";
 /// video kind.
 ///
 /// A creation is `POST /interactions`, which needs a model (`gemini-omni-*`):
-/// its prompt and reference image the `input`, its `size` the
-/// `response_format`'s `aspect_ratio` and `resolution` (else its native
+/// its prompt and reference image the `input`, its `aspect_ratio` and
+/// `resolution` the `response_format`'s as they are, else its `size` those
+/// (else its native
 /// `aspectRatio` and `resolution`, as for 4k), its `seconds` the `duration`;
 /// its other native fields have no place and are dropped. Its video is a file
 /// of the Files API, which is its job: the file's name (`files/{id}`) as
@@ -236,10 +237,16 @@ fn omni_body(model: &str, create: &Create) -> Result<Bytes, Fault> {
         }
     };
     let mut format = json!({ "type": "video", "delivery": "uri" });
-    if let Some(size) = &create.size {
-        let (aspect, resolution) = aspect_of(size)?;
+    let said = (create.aspect_ratio.is_some(), create.resolution.is_some());
+    if let Some((aspect, resolution)) = derived(create.size.as_deref(), said, aspect_of)? {
         format["aspect_ratio"] = aspect.into();
         format["resolution"] = resolution.into();
+    }
+    if let Some(aspect) = &create.aspect_ratio {
+        format["aspect_ratio"] = aspect.clone().into();
+    }
+    if let Some(resolution) = &create.resolution {
+        format["resolution"] = resolution.to_ascii_lowercase().into();
     }
     let native = create.native.fields::<Key>();
     for (key, said) in [
@@ -491,8 +498,9 @@ fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
 }
 
 /// A creation: its one instance's prompt and image, its parameters'
-/// `aspectRatio` and `resolution` as a size and `durationSeconds` as
-/// seconds, and its other parameters as this format's native fields.
+/// `aspectRatio`, `resolution` and `negativePrompt` as they are, the first
+/// two also as a size if one can say them, `durationSeconds` as seconds,
+/// and its other parameters as this format's native fields.
 fn read_create(model: String, raw: &[u8]) -> Result<Create, Fault> {
     let invalid = |what: &str| Fault::bad_request(what.to_owned());
     let mut v: Map<String, Value> =
@@ -531,16 +539,18 @@ fn read_create(model: String, raw: &[u8]) -> Result<Create, Fault> {
     }
     let (aspect, resolution) = (parameters.get("aspectRatio"), parameters.get("resolution"));
     if aspect.is_some() || resolution.is_some() {
-        let size = size_of(
+        let (aspect, resolution) = (
             aspect.and_then(Value::as_str),
             resolution.and_then(Value::as_str),
         );
-        // A size the kind can say goes as one; another stays this format's own.
-        if let Some(size) = size {
-            create.size = Some(size);
-            parameters.remove("aspectRatio");
-            parameters.remove("resolution");
-        }
+        create.aspect_ratio = aspect.map(str::to_owned);
+        create.resolution = resolution.map(str::to_owned);
+        create.size = size_of(aspect, resolution);
+        parameters.remove("aspectRatio");
+        parameters.remove("resolution");
+    }
+    if let Some(Value::String(negative)) = parameters.remove("negativePrompt") {
+        create.negative_prompt = Some(negative);
     }
     create.seconds = match parameters.remove("durationSeconds") {
         None => None,
@@ -931,6 +941,39 @@ mod tests {
             Some("https://generativelanguage.googleapis.com/v1beta/files/f1x2:download?alt=media")
         );
         assert_eq!(file("FAILED").status, Status::Failed);
+    }
+
+    #[test]
+    fn an_explicit_aspect_ratio_and_resolution_are_written_as_given() {
+        let mut create = Create::new("a paper boat");
+        create.size = Some("1280x720".into());
+        create.aspect_ratio = Some("9:16".into());
+        create.resolution = Some("4K".into());
+        let body = omni_body("gemini-omni-1.1-flash", &create).unwrap_or_default();
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let format = &body["response_format"];
+        assert_eq!(format["aspect_ratio"], "9:16");
+        assert_eq!(format["resolution"], "4k");
+        create.aspect_ratio = None;
+        create.resolution = None;
+        let body = omni_body("gemini-omni-1.1-flash", &create).unwrap_or_default();
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(body["response_format"]["resolution"], "720p");
+    }
+
+    #[test]
+    fn a_clients_parameters_are_typed_and_a_size_too() {
+        let body = json!({ "instances": [{ "prompt": "p" }], "parameters": {
+            "aspectRatio": "9:16", "resolution": "1080p", "negativePrompt": "rain",
+            "personGeneration": "allow_all" } });
+        let create =
+            read_create("m".into(), body.to_string().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(create.aspect_ratio.as_deref(), Some("9:16"));
+        assert_eq!(create.resolution.as_deref(), Some("1080p"));
+        assert_eq!(create.size.as_deref(), Some("1080x1920"));
+        assert_eq!(create.negative_prompt.as_deref(), Some("rain"));
+        let native = Value::Object(create.native.fields::<Key>().clone());
+        assert_eq!(native, json!({ "personGeneration": "allow_all" }));
     }
 
     #[test]
