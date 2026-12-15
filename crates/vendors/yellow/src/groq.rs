@@ -1,8 +1,9 @@
-//! Groq: Chat Completions, transcriptions and speech.
+//! Groq: Chat Completions, Responses, transcriptions and speech.
 
 use respan_gateway_conversation::{Input, Output, Totals};
 use respan_gateway_conversation_http::Schema;
 use respan_gateway_conversation_http::openai::{self, OpenAiChat};
+use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_core::{Filter, Native, Result};
 use serde_json::{Map, Value, json};
 
@@ -19,6 +20,7 @@ pub const VENDOR: Vendor = Vendor {
     key_env: &["GROQ_API_KEY"],
     formats: &[
         (&Dialected::new(OpenAiChat, Groq), Some(BASE_URL)),
+        (&OpenAiResponses, Some(BASE_URL)),
         (&OpenAiTranscriptions, Some(BASE_URL)),
         (&OpenAiSpeech, Some(BASE_URL)),
     ],

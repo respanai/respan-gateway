@@ -1,10 +1,11 @@
 //! Qwen, on Alibaba Cloud Model Studio's international site: Chat
-//! Completions as OpenAI serves them, in its dialect, speech,
+//! Completions in its dialect and Responses as OpenAI serves them, speech,
 //! transcriptions, images and videos on DashScope's own API, and Realtime
 //! in OpenAI's beta protocol, which its Omni Realtime models speak.
 
 use respan_gateway_conversation::{Input, Output};
 use respan_gateway_conversation_http::openai::OpenAiChat;
+use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_core::{Fault, Filter};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::request::Parts as RequestHead;
@@ -35,6 +36,7 @@ pub const VENDOR: Vendor = Vendor {
     key_env: &["DASHSCOPE_API_KEY"],
     formats: &[
         (&Dialected::new(OpenAiChat, QwenChat), Some(BASE_URL)),
+        (&OpenAiResponses, Some(BASE_URL)),
         (&DashScopeSpeech, Some(DASHSCOPE_URL)),
         (&DashScopeTranscriptions, Some(DASHSCOPE_URL)),
         (&DashScopeImages, Some(DASHSCOPE_URL)),
