@@ -257,6 +257,19 @@ fn stream_usage_is_counted_once_and_thinking_is_reasoning() {
 }
 
 #[test]
+fn a_thinking_delta_of_progress_alone_is_written_as_it_was_read() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
+    let open = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
+    let progress = json!({ "type": "thinking_delta", "thinking": "", "estimated_tokens": 50 });
+    let event = json!({ "type": "content_block_delta", "index": 0, "delta": progress });
+    let said = format!("event: content_block_delta\ndata: {event}\n\n");
+    let out = decode(&[start, open, &said]);
+    assert!(!out.contains(&Output::reasoning(0, "")));
+    let stream = stream_of(&out).expect("writable");
+    assert!(stream_events(&stream).contains(&event));
+}
+
+#[test]
 fn an_event_it_cannot_read_is_content_filters_see() {
     let out = decode(&[
         "event: future\ndata: {\"type\":\"future\",\"text\":\"secret\"}\n\n",
@@ -311,6 +324,75 @@ fn a_system_message_goes_in_the_system_prompt_only_before_the_conversation() {
     assert_eq!(
         v.unwrap_or_default()["messages"][1],
         json!({ "role": "user", "content": "later" })
+    );
+}
+
+#[test]
+fn an_inline_system_message_keeps_its_place_in_openai_chat() {
+    let body = json!({
+        "model": "claude", "max_tokens": 10, "system": "be brief",
+        "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "system", "content": [{ "type": "text", "text": "use the repo" }] },
+            { "role": "assistant", "content": "hello" },
+        ],
+    });
+    let chat = AnthropicMessages
+        .decode_json(&body)
+        .expect("an inline system message can be read");
+    let translated = crate::openai::OpenAiChat
+        .encode_request(&chat)
+        .expect("an inline system message can be written as OpenAI Chat");
+    assert_eq!(
+        translated["messages"],
+        json!([
+            { "role": "system", "content": "be brief" },
+            { "role": "user", "content": "hi" },
+            { "role": "system", "content": "use the repo" },
+            { "role": "assistant", "content": "hello" },
+        ])
+    );
+}
+
+#[test]
+fn a_leading_inline_system_message_joins_the_system_prompt() {
+    let body = json!({
+        "model": "claude", "max_tokens": 10, "system": "be brief",
+        "messages": [
+            { "role": "system", "content": "use the repo" },
+            { "role": "user", "content": "hi" },
+        ],
+    });
+    let translated = written(body, |_| {}).expect("leading instructions form one system prompt");
+    assert_eq!(
+        translated["system"],
+        json!([
+            { "type": "text", "text": "be brief" },
+            { "type": "text", "text": "use the repo" },
+        ])
+    );
+    assert_eq!(
+        translated["messages"],
+        json!([{ "role": "user", "content": "hi" }])
+    );
+}
+
+#[test]
+fn a_later_inline_system_message_keeps_its_place_as_a_user_message() {
+    let body = json!({
+        "model": "claude", "max_tokens": 10,
+        "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "system", "content": "later" },
+        ],
+    });
+    let translated = written(body, |_| {}).expect("later instructions become user messages");
+    assert_eq!(
+        translated["messages"],
+        json!([
+            { "role": "user", "content": "hi" },
+            { "role": "user", "content": "later" },
+        ])
     );
 }
 
@@ -378,18 +460,56 @@ fn a_system_prompt_with_cache_markers_is_written_as_it_is() {
     // Edited elsewhere, it is as it was.
     let edited = written(body.clone(), |c| c.messages[1].content = vec!["HI".into()]);
     assert_eq!(edited.map(|v| v["system"].clone()).ok(), Some(system));
-    // A part with a marker is text, with the marker in its own native.
+    // A part with a marker is text, with the kind's cache mark.
     let chat = AnthropicMessages.decode_json(&body).expect("read");
     assert!(chat.messages[0].is_plain());
-    let Content::Text { text, native, .. } = &chat.messages[0].content[0] else {
+    let Content::Text { text, cache, .. } = &chat.messages[0].content[0] else {
         panic!("{:?}", chat.messages[0].content);
     };
     assert_eq!(text, "the repo");
     assert_eq!(
-        AnthropicMessages::fields(native).get("cache_control"),
-        Some(&json!({ "type": "ephemeral" }))
+        *cache,
+        Some(respan_gateway_conversation::CacheMark::Default)
+    );
+    // Which OpenAI's formats say as a breakpoint, and Gemini not at all.
+    let chat_sent = OpenAiChat.encode_request(&chat).expect("chat");
+    assert_eq!(
+        chat_sent["messages"][0]["content"][0]["prompt_cache_breakpoint"],
+        json!({ "mode": "explicit" })
     );
     assert_eq!(chat.messages[0].content[1], Content::from("be brief"));
+}
+
+#[test]
+fn a_cache_mark_reaches_only_a_gpt_that_takes_breakpoints() {
+    let mark = json!({ "mode": "explicit" });
+    let cases = [
+        ("gpt-5.6", true),
+        ("gpt-6.2-mini", true),
+        ("gpt-5.5", false),
+        ("gpt-5-mini", false),
+        ("gpt-4.1", false),
+        ("gpt-4o", false),
+        ("gpt-4o-mini", false),
+        ("m", true),
+    ];
+    for (model, kept) in cases {
+        let part = json!({ "type": "text", "text": "the repo",
+            "cache_control": { "type": "ephemeral" } });
+        let body = json!({ "max_tokens": 5,
+            "messages": [{ "role": "user", "content": [part] }] });
+        let mut chat = AnthropicMessages.decode_json(&body).expect("read");
+        chat.model = Some(model.into());
+        let mut sent = OpenAiChat.encode_request(&chat).expect("chat");
+        OpenAiChat::translated(&chat, &mut sent);
+        let said = &sent["messages"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+        let responses = crate::responses::OpenAiResponses;
+        let mut sent = responses.encode_request(&chat).expect("responses");
+        crate::responses::OpenAiResponses::translated(&chat, &mut sent);
+        let said = &sent["input"][0]["content"][0]["prompt_cache_breakpoint"];
+        assert_eq!(*said == mark, kept, "{model}: {said}");
+    }
 }
 
 #[test]
@@ -759,6 +879,25 @@ fn a_text_part_that_says_more_keeps_it_in_its_extra_and_is_still_plain() {
     assert_eq!(
         again.map(|v| v["messages"][0]["content"][0].clone()).ok(),
         Some(part)
+    );
+}
+
+#[test]
+fn a_tool_result_with_cited_text_is_a_result_in_any_format() {
+    let result = json!({ "type": "tool_result", "tool_use_id": "t1", "content": [
+        { "type": "text", "text": "hi", "citations": [{ "type": "c" }] }] });
+    let chat = AnthropicMessages
+        .decode_json(&json!({ "model": "m", "max_tokens": 1,
+            "messages": [{ "role": "user", "content": [result] }] }))
+        .expect("read");
+    let again = AnthropicMessages.encode_request(&chat).expect("written");
+    assert_eq!(again["messages"][0]["content"][0], result);
+    let other = crate::openai::OpenAiChat
+        .encode_request(&chat)
+        .expect("translated");
+    assert_eq!(
+        other["messages"][0],
+        json!({ "role": "tool", "tool_call_id": "t1", "content": "hi" })
     );
 }
 
@@ -1383,6 +1522,20 @@ fn a_dotted_claude_3_7_keeps_its_thinking_budget() {
         crate::anthropic::fit_thinking(&mut v);
         assert_eq!(v.get("thinking"), Some(&thinking), "{model}");
     }
+}
+
+#[test]
+fn a_jpg_image_is_sent_as_the_jpeg_anthropic_takes() {
+    let image =
+        json!({ "type": "image_url", "image_url": { "url": "data:image/jpg;base64,/9j/4AAQ" } });
+    let body = json!({ "model": "claude-sonnet-4-5",
+        "messages": [{ "role": "user", "content": [image] }] });
+    let chat = OpenAiChat
+        .decode_request(Bytes::from(body.to_string()))
+        .expect("read");
+    let v = Value::Object(AnthropicMessages.encode_request(&chat).expect("written"));
+    let source = &v["messages"][0]["content"][0]["source"];
+    assert_eq!(source["media_type"], "image/jpeg", "{v}");
 }
 
 /// A reply in which the gateway ran a call: text, the call (its input in

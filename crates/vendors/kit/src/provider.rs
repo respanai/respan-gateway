@@ -301,6 +301,7 @@ impl VendorProvider {
             (Key::Headers(headers), _) => return Ok(headers.clone()),
             (Key::Own(key), KeyIn::Bearer) => (AUTHORIZATION, format!("Bearer {key}")),
             (Key::Own(key), KeyIn::Header(name)) => (HeaderName::from_static(name), key.clone()),
+            (Key::Own(key), KeyIn::Scheme(scheme)) => (AUTHORIZATION, format!("{scheme} {key}")),
         };
         let mut value = HeaderValue::from_str(&value).map_err(|e| Fault::config(e.to_string()))?;
         value.set_sensitive(true);

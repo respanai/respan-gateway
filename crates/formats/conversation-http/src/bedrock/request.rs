@@ -11,7 +11,9 @@ use respan_gateway_core::Fault;
 use serde_json::{Map, Value, json};
 
 use super::{AUDIO, DOCUMENTS, IMAGES, ROLES, format_of};
-use crate::anthropic::{effort_name, effort_thinking, fit_sampling, fit_thinking, write_thinking};
+use crate::anthropic::{
+    effort_name, effort_thinking, fit_effort, fit_sampling, fit_thinking, write_thinking,
+};
 use crate::schema::{arguments_object, claude_sampling, sealed, set, stop_json, untranslatable};
 
 /// The leading system messages as `system` blocks, and the rest, where a
@@ -344,6 +346,7 @@ fn claude_call(chat: &Input, v: &mut Map<String, Value>) -> Map<String, Value> {
     }
     // An effort thinks to its budget before a temperature beside it is dropped.
     effort_thinking(v);
+    fit_effort(v);
     // Thinking adaptively is no budget, but takes no other sampling either.
     let thinking = v.get("thinking").filter(|t| t["type"] != "disabled");
     let budget = thinking.map(|t| t["budget_tokens"].as_u64().unwrap_or(0));
