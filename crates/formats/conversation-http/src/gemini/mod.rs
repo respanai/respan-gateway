@@ -40,11 +40,13 @@
 //! and a later system message is a user's; a request for several
 //! candidates is refused.
 //!
-//! A Gemini 3 model refuses a function call in the history that has no
-//! `thoughtSignature`, as a call made in another format has none: written
-//! for one, the first call of each `model` content without a signature of
-//! its own takes Google's placeholder ([`SIGNATURE_PLACEHOLDER`]), as Gemini
-//! signs only the first of a turn's parallel calls. A model before Gemini 3
+//! A Gemini 3 or later model refuses a function call in the current turn
+//! that has no `thoughtSignature`, as a call made in another format has
+//! none: written for one, the first call of each run of calls in a `model`
+//! content of the current turn, without a signature of its own, takes
+//! Google's placeholder ([`SIGNATURE_PLACEHOLDER`]). Gemini signs only the
+//! first of parallel calls, but again a call after text. Earlier turns go
+//! as they are, as the placeholder costs quality. A model before Gemini 3
 //! takes none.
 //!
 //! # Responses as events
@@ -101,7 +103,7 @@ use std::marker::PhantomData;
 use decode::GeminiDecoder;
 use encode::{EventStream, JsonArray, ResponseFields, part_of};
 use request::{
-    effort_thinking, read_config, read_messages, read_tools, sign_calls, split_system,
+    effort_thinking, fit_call, read_config, read_messages, read_tools, sign_calls, split_system,
     write_config, write_messages, write_tools,
 };
 pub use request::{media_part, needs_signatures};
@@ -466,9 +468,12 @@ impl Schema for GeminiGenerate {
     }
 
     /// A client of another format names its reasoning by an effort: Gemini
-    /// thinks as its model does for it (`effort_thinking`).
+    /// thinks as its model does for it (`effort_thinking`), and is sent only
+    /// what it takes (`fit_call`).
     fn translated(input: &Input, v: &mut Map<String, Value>) {
-        effort_thinking(input.model.as_deref().unwrap_or_default(), v);
+        let model = input.model.as_deref().unwrap_or_default();
+        effort_thinking(model, v);
+        fit_call(model, v);
     }
 
     fn error_body(fault: &Fault) -> Value {
