@@ -67,7 +67,9 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   answer too, to an `openai-videos` provider only.
 - Usage `{"type": "tokens"}` is `Usage`, `{"type": "duration"}` `Seconds`; a
   usage object's other fields, such as `input_token_details`, stay native.
-- A stream that ends before its end event fails `truncated`.
+- Speech and transcription streams stop at their `*.done` event, keeping
+  its usage and leaving later data unread. A stream that ends before its
+  end event fails `truncated`.
   OpenAI image streams stop after the requested number of completed images
   and are truncated if fewer arrive.
 - An embeddings answer must hold one vector for each item of the call (one
