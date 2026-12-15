@@ -469,6 +469,15 @@ pub(crate) fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fau
     }
 }
 
+/// A failed job may itself carry an error. Read it as a refusal only
+/// without a job: neither its id nor a state for the job polled.
+pub(crate) fn check_job(raw: Bytes, v: &Value, has_job: bool) -> Result<(), Fault> {
+    if !has_job && says_error(v) {
+        return Err(said_error(raw));
+    }
+    Ok(())
+}
+
 /// Whether a provider's JSON says an error: an `error` type, or an `error`
 /// that says something.
 fn says_error(v: &Value) -> bool {
@@ -511,6 +520,24 @@ pub(crate) fn whole_json(
 /// The string at `v`, if it is non-empty.
 pub(crate) fn non_empty(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.is_empty())
+}
+
+/// A refusal in a successful answer gives the provider's error and no job.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_job_refusal(
+    read: impl Fn(Bytes, &mut Vec<video::Output>) -> Result<(), Fault>,
+) {
+    let mut out = Vec::new();
+    let raw = r#"{"error":{"message":"bad prompt","code":"invalid"}}"#;
+    let err = read(raw.into(), &mut out).expect_err("refusal");
+    assert_eq!((err.code(), err.message()), ("invalid", "bad prompt"));
+    let status = err.get::<respan_gateway_http_faults::Status>();
+    assert_eq!(status.map(|s| s.0), Some(http::StatusCode::BAD_GATEWAY));
+    let empty = r#"{"id":"","task_id":"","job_id":"","error":"overloaded"}"#;
+    let err = read(empty.into(), &mut out).expect_err("refusal");
+    assert_eq!(err.message(), "overloaded");
+    assert!(out.is_empty());
 }
 
 /// Set a response's content type.

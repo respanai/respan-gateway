@@ -142,7 +142,9 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
 fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = crate::edge::non_empty(&v["id"]).ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&v["id"]);
+    crate::edge::check_job(raw, &v, id.is_some())?;
+    let id = id.ok_or_else(|| unreadable("has no id"))?;
     let state = v["status"].as_str();
     let status = match state {
         Some("queued") => Status::Queued,
@@ -253,6 +255,14 @@ mod tests {
         };
         let refused = call(&mut head, &remix, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
+    }
+
+    #[test]
+    fn an_error_without_a_job_reads_as_a_refusal() {
+        crate::edge::assert_job_refusal(read_job);
+        let mut out = Vec::new();
+        let err = read_job(r#"{"error":{}}"#.into(), &mut out).expect_err("missing id");
+        assert!(err.message().contains("has no id"));
     }
 
     #[test]

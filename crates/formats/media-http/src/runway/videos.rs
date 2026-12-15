@@ -165,8 +165,10 @@ fn read_job(
 ) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = crate::edge::non_empty(&v["id"]).or(asked);
-    let id = id.ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&v["id"]);
+    let has_job = id.is_some() || asked.is_some() && crate::edge::non_empty(&v["status"]).is_some();
+    crate::edge::check_job(raw, &v, has_job)?;
+    let id = id.or(asked).ok_or_else(|| unreadable("has no id"))?;
     let mut error = None;
     let status = match v["status"].as_str() {
         None | Some("PENDING" | "THROTTLED") => Status::Queued,
@@ -295,6 +297,19 @@ mod tests {
         };
         let refused = call(&mut head, &content, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
+    }
+
+    #[test]
+    fn an_error_without_a_job_reads_as_a_refusal() {
+        for asked in [None, Some("8868")] {
+            crate::edge::assert_job_refusal(|raw, out| read_job(raw, asked, None, out));
+        }
+        let failed = json!({"status": "FAILED", "error": "refused"});
+        let job = read(failed, Some("8868"), None);
+        assert_eq!(
+            (job.id.as_str(), job.status),
+            ("runway_8868", Status::Failed)
+        );
     }
 
     #[test]
