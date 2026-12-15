@@ -102,9 +102,9 @@ impl Dialect for EmpirioLabsImages {
 /// `input` as it takes an image call: waited for, as bytes, its images
 /// named in its `image`, and no mask.
 fn taken_image(input: &mut image::Input) -> Result<(), Fault> {
+    // WARN: EmpirioLabs AI edits take no mask; it is dropped.
+    input.mask = None;
     input.native = OpenAiImages::with_fields(&input.native, |fields| {
-        // WARN: EmpirioLabs AI edits take no mask; it is dropped.
-        fields.shift_remove("mask");
         fields.entry("sync").or_insert(true.into());
         fields.entry("response_format").or_insert("b64_json".into());
         if !input.images.is_empty() {
@@ -506,11 +506,11 @@ mod tests {
         assert_eq!(fields["response_format"], "url", "a request's own is kept");
 
         let mut masked = edit.clone();
-        let mask = json!({ "image_url": "https://x.test/m.png" });
-        masked.native =
-            OpenAiImages::with_fields(&masked.native, |f| _ = f.insert("mask".into(), mask));
+        masked.mask = Some(Media::new(
+            "image/png",
+            MediaSource::Url("https://x.test/m.png".into()),
+        ));
         taken_image(&mut masked).expect("taken");
-        let fields = OpenAiImages::fields(&masked.native);
-        assert!(!fields.contains_key("mask"), "a mask is dropped");
+        assert!(masked.mask.is_none(), "a mask is dropped");
     }
 }

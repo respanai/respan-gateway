@@ -5,8 +5,8 @@
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_core::{Fault, Filter};
 use respan_gateway_media::image;
+use respan_gateway_media_http::named_aspect;
 use respan_gateway_media_http::openai::OpenAiImages;
-use respan_gateway_media_http::{Natives, named_aspect};
 use respan_gateway_realtime_ws::OpenAiRealtime;
 
 use respan_gateway_vendor_kit::{Dialect, Dialected, Vendor};
@@ -47,8 +47,8 @@ const ASPECT_RATIOS: [(&str, u32, u32); 15] = [
 
 /// xAI's images, as they depart from OpenAI's: it takes no `size`, but an
 /// `aspect_ratio` and a `resolution` (`1k`, or `2k` above 1024 pixels on the
-/// long side), so a size is sent as those, the nearest ratio it draws within
-/// 5%, else refused, 400; `auto` sends none. It takes an edit as JSON alone,
+/// long side), so a size is sent as those unless the request says them, the
+/// nearest ratio it draws within 5%, else refused, 400; `auto` sends none. It takes an edit as JSON alone,
 /// refusing a form, so an edit's images are sent as data URLs of their bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct XaiImages;
@@ -62,18 +62,21 @@ impl Dialect for XaiImages {
     }
 }
 
-/// `input` as xAI takes it: its size as a ratio and a resolution, its
-/// images as URLs.
+/// `input` as xAI takes it: its size as a ratio and a resolution, each
+/// unless it says one, its images as URLs.
 fn drawn(input: &mut image::Input) -> Result<(), Fault> {
     crate::as_urls(&mut input.images);
     let size = input.size.take();
-    let Some((ratio, resolution)) = size.as_deref().map(sized).transpose()?.flatten() else {
-        return Ok(());
+    let derived = match (size.as_deref(), &input.aspect_ratio, &input.resolution) {
+        (Some(size), Some(_), Some(_)) => sized(size).ok().flatten(),
+        (Some(size), ..) => sized(size)?,
+        _ => None,
     };
-    input.native = OpenAiImages::with_fields(&input.native, |fields| {
-        fields.entry("aspect_ratio").or_insert(ratio.into());
-        fields.entry("resolution").or_insert(resolution.into());
-    });
+    if let Some((ratio, resolution)) = derived {
+        input.aspect_ratio.get_or_insert_with(|| ratio.into());
+        input.resolution.get_or_insert_with(|| resolution.into());
+    }
+    input.resolution = input.resolution.take().map(|r| r.to_ascii_lowercase());
     Ok(())
 }
 
@@ -88,7 +91,6 @@ mod tests {
     use super::*;
     use respan_gateway_conversation::{Media, MediaSource};
     use respan_gateway_http::bytes::Bytes;
-    use serde_json::{Value, json};
 
     #[test]
     fn a_size_is_an_aspect_ratio_and_a_resolution() {
@@ -96,15 +98,25 @@ mod tests {
         input.size = Some("1792x1024".into());
         drawn(&mut input).expect("taken");
         assert!(input.size.is_none());
-        let fields = Value::Object(OpenAiImages::fields(&input.native).clone());
-        assert_eq!(
-            fields,
-            json!({ "aspect_ratio": "16:9", "resolution": "2k" })
-        );
+        assert_eq!(input.aspect_ratio.as_deref(), Some("16:9"));
+        assert_eq!(input.resolution.as_deref(), Some("2k"));
         assert_eq!(sized("1024x1024").expect("drawn"), Some(("1:1", "1k")));
         assert_eq!(sized("1080x2340").expect("drawn"), Some(("9:19.5", "2k")));
         input.size = Some("1100x1000".into());
+        input.aspect_ratio = None;
         assert!(drawn(&mut input).is_err(), "no ratio xAI draws");
+    }
+
+    #[test]
+    fn a_ratio_and_a_resolution_are_sent_as_given() {
+        let mut input = image::Input::new("a fox");
+        input.size = Some("1100x1000".into());
+        input.aspect_ratio = Some("9:20".into());
+        input.resolution = Some("2K".into());
+        drawn(&mut input).expect("taken");
+        assert_eq!(input.aspect_ratio.as_deref(), Some("9:20"));
+        assert_eq!(input.resolution.as_deref(), Some("2k"));
+        assert!(input.size.is_none());
     }
 
     #[test]

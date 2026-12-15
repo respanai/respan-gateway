@@ -233,6 +233,14 @@ attempt. A transport prepares a call with `prepare_call` against a base URL
 that `base_url` checked; the binding has already stripped what a proxy must not
 pass on, so a custom transport cannot forward it by omission.
 
+A call's path extends its transport's base URL. A provider that names a
+location of its own, such as a job's polling URL at another host, is called
+there with `path::set_location`, which marks the call `Located`: `HttpTransport`
+sends a `GET` or `HEAD` so marked only to a location its format's redirects
+may go (`Reach::Http`), with the key at the base's origin and without it at
+another, and fails any other `upstream`. A transport that does not know the
+mark sends the call's path to its base.
+
 `Some(completion)` reports outgoing writing independently of the response:
 response headers and response EOF do not shorten that wait. `None` means the
 sender accepted the outgoing handoff; a retained byte reader may still pull live
