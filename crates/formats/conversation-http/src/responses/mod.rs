@@ -22,7 +22,9 @@
 //! before GPT-5, which has no reasoning and refuses the ask, for its
 //! reasoning encrypted (`include: ["reasoning.encrypted_content"]`), as that
 //! reasoning's signature, which its client sends back, is the only way it
-//! reaches a later call.
+//! reaches a later call. A call in this format to such a GPT is written
+//! that ask only if its client made it: one a plugin added to the call,
+//! before the model it is sent was chosen, is not.
 //!
 //! What the kind has no form for stays native to this format and is dropped
 //! in translation: `previous_response_id` and `conversation` (another
@@ -137,12 +139,16 @@ impl OpenAiResponses {
         serde_json::from_slice::<Instructions>(body)
             .is_ok_and(|b| crate::schema::says(&b.instructions))
     }
-    /// Whether a call to `model` may be asked for its reasoning encrypted
-    /// (`include: ["reasoning.encrypted_content"]`): any model but a GPT
-    /// before GPT-5, which has no reasoning and refuses the ask.
-    pub fn takes_encrypted_reasoning(model: &str) -> bool {
-        crate::openai::takes_encrypted_reasoning(model)
-    }
+}
+
+/// The `include` that asks a model for its reasoning encrypted.
+const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
+
+/// Whether the model of the call `v` may be asked for its reasoning
+/// encrypted; one that names none may.
+fn takes_encrypted_reasoning(v: &Map<String, Value>) -> bool {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    crate::openai::takes_encrypted_reasoning(model)
 }
 
 impl Format<ClientIo, Input, Output> for OpenAiResponses {
@@ -226,21 +232,42 @@ impl Schema for OpenAiResponses {
 
     /// A client of another format can name no response: none is stored,
     /// and its reasoning comes signed, for its client to send back, where its
-    /// model has any ([`OpenAiResponses::takes_encrypted_reasoning`]). It is
-    /// sent only the effort and sampling its model takes (`fit_gpt`).
+    /// model has any (`takes_encrypted_reasoning`). It is sent only the
+    /// effort and sampling its model takes (`fit_gpt`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         crate::openai::fit_gpt(v, true);
         v.entry("store").or_insert(false.into());
-        let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
-        if !crate::openai::takes_encrypted_reasoning(model) {
+        if !takes_encrypted_reasoning(v) {
             return;
         }
         let include = v.entry("include").or_insert_with(|| json!([]));
         if let Some(include) = include.as_array_mut() {
-            let encrypted = json!("reasoning.encrypted_content");
+            let encrypted = json!(ENCRYPTED_REASONING);
             if !include.contains(&encrypted) {
                 include.push(encrypted);
             }
+        }
+    }
+
+    /// A model with no reasoning (`takes_encrypted_reasoning`) is asked for
+    /// it encrypted only if the client's `original` request asked: what a
+    /// plugin added to the call, before the model it is sent was chosen, is
+    /// not written, as the model refuses the ask.
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        let encrypted = json!(ENCRYPTED_REASONING);
+        let original = original.get("include");
+        let asked = original
+            .and_then(Value::as_array)
+            .is_some_and(|include| include.contains(&encrypted));
+        if asked || takes_encrypted_reasoning(v) {
+            return;
+        }
+        let Some(include) = v.get_mut("include").and_then(Value::as_array_mut) else {
+            return;
+        };
+        include.retain(|i| *i != encrypted);
+        if include.is_empty() && original.is_none() {
+            v.remove("include");
         }
     }
 

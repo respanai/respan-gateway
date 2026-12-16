@@ -1739,16 +1739,51 @@ fn only_a_model_with_reasoning_is_asked_for_it_encrypted() {
         ("claude-sonnet-4-5", true),
         ("", true),
     ] {
-        assert_eq!(
-            OpenAiResponses::takes_encrypted_reasoning(model),
-            takes,
-            "{model}"
-        );
         let mut v = Map::new();
         v.insert("model".into(), model.into());
         OpenAiResponses::translated(&Input::default(), &mut v);
         let asked = v.get("include") == Some(&json!(["reasoning.encrypted_content"]));
         assert_eq!(asked, takes, "{model}: {v:?}");
         assert_eq!(v.get("store"), Some(&json!(false)), "{model}");
+    }
+}
+
+#[test]
+fn an_ask_for_encrypted_reasoning_a_plugin_added_is_written_only_to_a_model_with_reasoning() {
+    let encrypted = json!("reasoning.encrypted_content");
+    let written = |model: &str, original: Value, include: Value| {
+        let mut v = Map::new();
+        v.insert("model".into(), model.into());
+        v.insert("include".into(), include);
+        OpenAiResponses::respell(&original, &mut v);
+        v.remove("include")
+    };
+    let both = json!(["file_search_call.results", encrypted]);
+    // What a plugin added is not written to a model that refuses it.
+    assert_eq!(written("gpt-4o-mini", json!({}), json!([encrypted])), None);
+    assert_eq!(
+        written(
+            "gpt-4o-mini",
+            json!({"include": ["file_search_call.results"]}),
+            both.clone()
+        ),
+        Some(json!(["file_search_call.results"]))
+    );
+    assert_eq!(
+        written("gpt-4o-mini", json!({"include": []}), json!([encrypted])),
+        Some(json!([]))
+    );
+    // What the client asked is, whatever its model.
+    assert_eq!(
+        written("gpt-4o-mini", json!({"include": [encrypted]}), both.clone()),
+        Some(both)
+    );
+    // A model with reasoning is asked.
+    for model in ["gpt-5", "o4-mini", ""] {
+        assert_eq!(
+            written(model, json!({}), json!([encrypted])),
+            Some(json!([encrypted])),
+            "{model}"
+        );
     }
 }

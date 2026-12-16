@@ -316,6 +316,14 @@ later one unless its effort is `none`, which GPT-5.1 to 5.4 take an unnamed
 effort as. A GPT before 5.6 refuses a cache breakpoint, so its call is sent
 none.
 
+A client of another format, which can name no response, asks Responses to
+store nothing (`store: false`) and for its reasoning encrypted
+(`include: ["reasoning.encrypted_content"]`), whose signature the client
+sends back. A GPT before GPT-5 has no reasoning and refuses the ask, so its
+call is sent none: neither this one, nor one a plugin added to a Responses
+client's call, before the model it is sent was chosen. An ask the client
+made itself is written as it is.
+
 Gemini levels are read in either case and written in lower case. A client of
 another format sends a Gemini 3 or later the level its model has (only
 Gemini 4 Neon has `xhigh`; the others get `high`), at most five stop

@@ -316,10 +316,9 @@ impl Plugin for Responses {
                         added,
                         store: keeps(&input.native),
                     });
-                    let model = input.model.clone().unwrap_or_default();
                     input.native = OpenAiResponses::with_fields(&input.native, |f| {
                         f.shift_remove("conversation");
-                        include_encrypted(f, &model);
+                        include_encrypted(f);
                     });
                     let before = before.iter().cloned().map(|m| writable(m, &target));
                     input.messages.splice(at..at, before);
@@ -377,13 +376,11 @@ impl Plugin for Responses {
 }
 
 /// Asks OpenAI for its reasoning encrypted, as the conversation it is kept
-/// in sends it back to a call that may not reach it otherwise; not a `model`
-/// that has none and refuses the ask
-/// ([`OpenAiResponses::takes_encrypted_reasoning`]).
-fn include_encrypted(fields: &mut serde_json::Map<String, Value>, model: &str) {
-    if !OpenAiResponses::takes_encrypted_reasoning(model) {
-        return;
-    }
+/// in sends it back to a call that may not reach it otherwise. The format
+/// writes the ask only to a model that has reasoning, as a GPT before GPT-5
+/// refuses it; which model the call is sent is not known here, as a fallback
+/// of a route is sent another.
+fn include_encrypted(fields: &mut serde_json::Map<String, Value>) {
     let include = fields.entry("include").or_insert_with(|| json!([]));
     let encrypted = json!("reasoning.encrypted_content");
     if let Some(include) = include.as_array_mut()
