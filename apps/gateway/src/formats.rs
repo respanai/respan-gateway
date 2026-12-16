@@ -28,7 +28,7 @@ use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::ideogram::IdeogramImages;
-use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
+use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions, MetaVideos};
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
@@ -311,6 +311,7 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::provider_only(kind::VIDEO, &ZaiVideos),
         KnownFormat::provider_only(kind::VIDEO, &ViduVideos),
         KnownFormat::provider_only(kind::TRANSCRIPTION, &MetaTranscriptions),
+        KnownFormat::provider_only(kind::VIDEO, &MetaVideos),
         KnownFormat::provider_only(kind::VIDEO, &MiniMaxVideos),
         KnownFormat::provider_only(kind::SPEECH, &MiniMaxSpeech),
         KnownFormat::provider_only(kind::SPEECH, &ElevenLabsSpeech),
