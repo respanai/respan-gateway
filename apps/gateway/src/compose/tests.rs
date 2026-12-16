@@ -1442,3 +1442,46 @@ async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
     }
     server.abort();
 }
+
+/// Each call of a conversation's request asks for its reasoning encrypted
+/// only if the model it is sent has reasoning, as a GPT before GPT-5 refuses
+/// the ask: a route's fallback, sent another model than its first, is asked
+/// by its own model.
+#[tokio::test]
+async fn a_conversations_call_asks_only_a_model_with_reasoning_for_it_encrypted() {
+    use serde_json::{Value, json};
+    const ASK: &str = "reasoning.encrypted_content";
+    for (first, second) in [("gpt-5", "gpt-4o-mini"), ("gpt-4o-mini", "gpt-5")] {
+        let a = FakeOpenAi::start().await;
+        let b = FakeOpenAi::start().await;
+        let text = format!(
+            "providers = {{ a = {{ formats = \"openai-responses\", base_url = \"{}\", auth = {{ type = \"bearer\", key = \"sk-test\" }} }}, b = {{ formats = \"openai-responses\", base_url = \"{}\", auth = {{ type = \"bearer\", key = \"sk-test\" }} }} }}\n[routes.\"smart\"]\nto = [\"a/{first}\", \"b/{second}\"]\n",
+            a.base_url(),
+            b.base_url(),
+        );
+        let gateway = resolve(&text).unwrap_or_else(|e| panic!("gateway: {e}"));
+        let made = json!({"items": [{"role": "user", "content": "I am in Europe."}]});
+        let (response, _) = serve(&gateway, post("/v1/conversations", made.to_string())).await;
+        let (_, _, made) = read_whole(response).await;
+        let made: Value = serde_json::from_slice(&made.expect("a body")).expect("json");
+        a.answer(Answer::error(503).message("overloaded"));
+        b.answer(Answer::text("b"));
+        let asked = json!({"model": "smart", "input": "hi", "conversation": made["id"]});
+        let (response, _) = serve(&gateway, post("/v1/responses", asked.to_string())).await;
+        let (status, _, body) = read_whole(response).await;
+        assert_eq!(status, StatusCode::OK, "{first} then {second}: {body:?}");
+        gateway.idle().await;
+        for (mock, model) in [(&a, first), (&b, second)] {
+            let calls = mock.requests();
+            let call = calls.last().and_then(|r| r.object()).expect("a call");
+            assert_eq!(call["model"], json!(model));
+            let include = call.get("include").and_then(Value::as_array);
+            let is_asked = include.is_some_and(|i| i.contains(&json!(ASK)));
+            assert_eq!(
+                is_asked,
+                model == "gpt-5",
+                "{first} then {second}: {model} {call:?}"
+            );
+        }
+    }
+}

@@ -189,8 +189,10 @@ pub trait Schema: Copy + Send + Sync + 'static {
     /// Prepare a call of `input` whose client speaks another format: say
     /// what the format must for a client that can name nothing it keeps.
     fn translated(_input: &Input, _v: &mut Map<String, Value>) {}
-    /// Spell the fields of `v` as `original`, the client's request in this
-    /// format, did, where the format has two spellings of one field.
+    /// Finish a call `v` whose client sent `original` in this format: spell
+    /// a field the format spells two ways as the client did, and drop what
+    /// was added to the call that the client did not ask and its model
+    /// refuses.
     fn respell(_original: &Value, _v: &mut Map<String, Value>) {}
     /// The path and query of the call for `input`, if they depend on it or on
     /// whether a stream is asked, such as a model named in the path; `None`

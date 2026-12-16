@@ -78,7 +78,7 @@ use std::marker::PhantomData;
 
 use decode::OpenAiDecoder;
 use encode::{Chunks, call_json, envelope, merge_call, merge_choice};
-pub(crate) use request::fit_gpt;
+pub(crate) use request::{fit_gpt, takes_encrypted_reasoning};
 use request::{
     read_openai_message, read_openai_tools, read_response_format, write_openai_message,
     write_openai_tools, write_reasoning, write_response_format,
