@@ -18,10 +18,11 @@
 //! and a `summary` of `auto`) are the kind's.
 //!
 //! A call whose client speaks another format, which can name no response,
-//! asks to store nothing (`store: false`) and for its reasoning encrypted
-//! (`include: ["reasoning.encrypted_content"]`), as that reasoning's
-//! signature, which its client sends back, is the only way it reaches a
-//! later call.
+//! asks to store nothing (`store: false`) and, unless its model is a GPT
+//! before GPT-5, which has no reasoning and refuses the ask, for its
+//! reasoning encrypted (`include: ["reasoning.encrypted_content"]`), as that
+//! reasoning's signature, which its client sends back, is the only way it
+//! reaches a later call.
 //!
 //! What the kind has no form for stays native to this format and is dropped
 //! in translation: `previous_response_id` and `conversation` (another
@@ -136,6 +137,12 @@ impl OpenAiResponses {
         serde_json::from_slice::<Instructions>(body)
             .is_ok_and(|b| crate::schema::says(&b.instructions))
     }
+    /// Whether a call to `model` may be asked for its reasoning encrypted
+    /// (`include: ["reasoning.encrypted_content"]`): any model but a GPT
+    /// before GPT-5, which has no reasoning and refuses the ask.
+    pub fn takes_encrypted_reasoning(model: &str) -> bool {
+        crate::openai::takes_encrypted_reasoning(model)
+    }
 }
 
 impl Format<ClientIo, Input, Output> for OpenAiResponses {
@@ -218,11 +225,16 @@ impl Schema for OpenAiResponses {
     }
 
     /// A client of another format can name no response: none is stored,
-    /// and its reasoning comes signed, for its client to send back. It is
+    /// and its reasoning comes signed, for its client to send back, where its
+    /// model has any ([`OpenAiResponses::takes_encrypted_reasoning`]). It is
     /// sent only the effort and sampling its model takes (`fit_gpt`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         crate::openai::fit_gpt(v, true);
         v.entry("store").or_insert(false.into());
+        let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+        if !crate::openai::takes_encrypted_reasoning(model) {
+            return;
+        }
         let include = v.entry("include").or_insert_with(|| json!([]));
         if let Some(include) = include.as_array_mut() {
             let encrypted = json!("reasoning.encrypted_content");

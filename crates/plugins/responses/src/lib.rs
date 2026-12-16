@@ -316,9 +316,10 @@ impl Plugin for Responses {
                         added,
                         store: keeps(&input.native),
                     });
+                    let model = input.model.clone().unwrap_or_default();
                     input.native = OpenAiResponses::with_fields(&input.native, |f| {
                         f.shift_remove("conversation");
-                        include_encrypted(f);
+                        include_encrypted(f, &model);
                     });
                     let before = before.iter().cloned().map(|m| writable(m, &target));
                     input.messages.splice(at..at, before);
@@ -376,8 +377,13 @@ impl Plugin for Responses {
 }
 
 /// Asks OpenAI for its reasoning encrypted, as the conversation it is kept
-/// in sends it back to a call that may not reach it otherwise.
-fn include_encrypted(fields: &mut serde_json::Map<String, Value>) {
+/// in sends it back to a call that may not reach it otherwise; not a `model`
+/// that has none and refuses the ask
+/// ([`OpenAiResponses::takes_encrypted_reasoning`]).
+fn include_encrypted(fields: &mut serde_json::Map<String, Value>, model: &str) {
+    if !OpenAiResponses::takes_encrypted_reasoning(model) {
+        return;
+    }
     let include = fields.entry("include").or_insert_with(|| json!([]));
     let encrypted = json!("reasoning.encrypted_content");
     if let Some(include) = include.as_array_mut()
@@ -633,6 +639,48 @@ mod tests {
         let path = format!("/v1/conversations/{id}/items/msg_openai");
         let (status, item) = send(&gateway, http::Method::GET, &path, None).await;
         assert_eq!(status, http::StatusCode::OK, "{item}");
+    }
+
+    /// A GPT before GPT-5 has no reasoning and refuses to be asked for it
+    /// encrypted, so a conversation sent to it does not ask.
+    #[tokio::test]
+    async fn a_gpt_without_reasoning_is_sent_a_conversation_without_asking_for_it() {
+        let reply = serde_json::json!({
+            "id": "resp_openai", "object": "response", "created_at": 1, "model": "gpt-4o-mini", "status": "completed",
+            "output": [{"id": "msg_openai", "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "Paris", "annotations": []}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        });
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let connect = answering(reply, Arc::clone(&sent));
+        let gateway = Gateway::new()
+            .client::<Input, Output, _>(OpenAiResponses)
+            .and_then(|g| g.provider(Provider::new("openai", OpenAiResponses, connect)))
+            .and_then(|g| g.target("openai"))
+            .map(|g| g.plugin(Responses::new(Duration::from_secs(60))))
+            .expect("a gateway");
+        let made = serde_json::json!({"items": [{"role": "user", "content": "I am in Europe."}]});
+        let (_, made) = send(
+            &gateway,
+            http::Method::POST,
+            "/v1/conversations",
+            Some(made),
+        )
+        .await;
+        let id = made["id"].as_str().expect("an id");
+        let asked = serde_json::json!(
+            {"model": "gpt-4o-mini", "input": "capital of France?", "conversation": id}
+        );
+        let answer = respond(&gateway, asked).await;
+        assert_eq!(answer["id"], serde_json::json!("resp_openai"), "{answer}");
+        let call = sent.lock()[0].clone();
+        assert_eq!(call["model"], serde_json::json!("gpt-4o-mini"), "{call}");
+        assert_eq!(call.get("conversation"), None, "{call}");
+        assert_eq!(call.get("include"), None, "{call}");
+        let texts: Vec<&str> = (call["input"].as_array().expect("input").iter())
+            .filter_map(|i| i["content"].as_str())
+            .collect();
+        assert_eq!(texts, ["I am in Europe.", "capital of France?"]);
     }
 
     async fn respond(gateway: &Gateway, body: Value) -> Value {

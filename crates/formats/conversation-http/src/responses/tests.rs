@@ -1722,3 +1722,33 @@ fn an_already_namespaced_tool_call_keeps_its_namespace() {
     let body: Value = serde_json::from_slice(&answer(&request, &replies)).expect("a body");
     assert_eq!(named(&body["output"][0]), (&json!("a__b"), &json!("mcp")));
 }
+
+#[test]
+fn only_a_model_with_reasoning_is_asked_for_it_encrypted() {
+    for (model, takes) in [
+        ("gpt-3.5-turbo", false),
+        ("gpt-4o-mini", false),
+        ("GPT-4o", false),
+        ("gpt-4.1-mini", false),
+        ("gpt-4.1-nano-2025-04-14", false),
+        ("gpt-5", true),
+        ("gpt-5-mini", true),
+        ("gpt-5.4-mini", true),
+        ("o4-mini", true),
+        ("o3", true),
+        ("claude-sonnet-4-5", true),
+        ("", true),
+    ] {
+        assert_eq!(
+            OpenAiResponses::takes_encrypted_reasoning(model),
+            takes,
+            "{model}"
+        );
+        let mut v = Map::new();
+        v.insert("model".into(), model.into());
+        OpenAiResponses::translated(&Input::default(), &mut v);
+        let asked = v.get("include") == Some(&json!(["reasoning.encrypted_content"]));
+        assert_eq!(asked, takes, "{model}: {v:?}");
+        assert_eq!(v.get("store"), Some(&json!(false)), "{model}");
+    }
+}
