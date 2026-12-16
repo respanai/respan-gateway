@@ -87,9 +87,10 @@ such as `https://api.anthropic.com`, and `anthropic-version: 2023-06-01` is
 sent if the request names none.
 
 An inline `system` message is read as instructions at that point in the
-conversation. Targets keep their placement rules: Anthropic takes leading
-instructions in its system prompt and writes later instructions in place
-as user messages.
+conversation. Written back to Anthropic it stays an inline `system`
+message with its fields intact; other formats apply their own placement
+rules, and a non-leading `system` message translated from another format
+becomes a `user` message.
 
 Thinking is the kind's reasoning; its signature, and what else the kind has
 no form for, stays native to this format. Reasoning without its signature,

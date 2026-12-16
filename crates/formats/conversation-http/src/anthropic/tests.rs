@@ -355,43 +355,102 @@ fn an_inline_system_message_keeps_its_place_in_openai_chat() {
 }
 
 #[test]
-fn a_leading_inline_system_message_joins_the_system_prompt() {
+fn an_inline_system_message_keeps_its_role_and_fields_in_anthropic() {
     let body = json!({
         "model": "claude", "max_tokens": 10, "system": "be brief",
         "messages": [
+            { "role": "user", "content": "hi" },
+            {
+                "role": "system",
+                "content": [{ "type": "text", "text": "use the repo" }],
+                "output_config": { "effort": "high" }
+            },
+            { "role": "assistant", "content": "hello" },
+        ],
+    });
+    let translated = written(body.clone(), |_| {}).expect("inline system stays in messages");
+    assert_eq!(translated["system"], json!("be brief"));
+    assert_eq!(
+        translated["messages"],
+        json!([
+            { "role": "user", "content": "hi" },
+            {
+                "role": "system",
+                "content": "use the repo",
+                "output_config": { "effort": "high" }
+            },
+            { "role": "assistant", "content": "hello" },
+        ])
+    );
+
+    let chat = AnthropicMessages
+        .decode_json(&body)
+        .expect("inline system message can be read");
+    let openai = OpenAiChat
+        .encode_request(&chat)
+        .expect("inline system message translates to OpenAI Chat");
+    assert_eq!(
+        openai["messages"],
+        json!([
+            { "role": "system", "content": "be brief" },
+            { "role": "user", "content": "hi" },
             { "role": "system", "content": "use the repo" },
+            { "role": "assistant", "content": "hello" },
+        ])
+    );
+
+    let leading = json!({
+        "model": "claude", "max_tokens": 10, "system": "be brief",
+        "messages": [
+            {
+                "role": "system",
+                "content": "use the repo",
+                "output_config": { "effort": "medium" }
+            },
             { "role": "user", "content": "hi" },
         ],
     });
-    let translated = written(body, |_| {}).expect("leading instructions form one system prompt");
+    let written_leading =
+        written(leading, |_| {}).expect("leading inline system stays in messages");
+    assert_eq!(written_leading["system"], json!("be brief"));
     assert_eq!(
-        translated["system"],
+        written_leading["messages"],
         json!([
-            { "type": "text", "text": "be brief" },
-            { "type": "text", "text": "use the repo" },
+            {
+                "role": "system",
+                "content": "use the repo",
+                "output_config": { "effort": "medium" }
+            },
+            { "role": "user", "content": "hi" },
         ])
-    );
-    assert_eq!(
-        translated["messages"],
-        json!([{ "role": "user", "content": "hi" }])
     );
 }
 
 #[test]
-fn a_later_inline_system_message_keeps_its_place_as_a_user_message() {
+fn a_directive_only_inline_system_message_keeps_empty_content_and_fields() {
     let body = json!({
         "model": "claude", "max_tokens": 10,
         "messages": [
             { "role": "user", "content": "hi" },
-            { "role": "system", "content": "later" },
+            {
+                "role": "system",
+                "content": [],
+                "output_config": { "effort": "low" }
+            },
+            { "role": "assistant", "content": "hello" },
         ],
     });
-    let translated = written(body, |_| {}).expect("later instructions become user messages");
+    let translated = written(body, |_| {}).expect("directive-only inline system stays intact");
     assert_eq!(
         translated["messages"],
         json!([
             { "role": "user", "content": "hi" },
-            { "role": "user", "content": "later" },
+            {
+                "role": "system",
+                "content": [],
+                "output_config": { "effort": "low" }
+            },
+            { "role": "assistant", "content": "hello" },
         ])
     );
 }
