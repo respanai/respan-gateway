@@ -28,8 +28,8 @@ A Responses request naming a `conversation` (its id, or `{"id": ..}`) is
 sent its items before its input, whatever the provider, OpenAI's own
 included, which is sent the items rather than the id and asked for its
 reasoning encrypted (unless its model is a GPT before GPT-5, which has no
-reasoning and refuses the ask); once its response ended well, its input and output
-items are added to the conversation, unless it says `store: false`, which
+reasoning and refuses the ask); once its response ended well, its input and
+output items are added to the conversation, unless it says `store: false`, which
 reads the conversation and adds nothing, as OpenAI's does. A request naming
 a `previous_response_id` too is refused, as OpenAI refuses it. What it is
 told is read, and refused, as OpenAI reads it: each item's id is the

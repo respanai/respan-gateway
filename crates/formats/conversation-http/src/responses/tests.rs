@@ -1771,7 +1771,7 @@ fn an_ask_for_encrypted_reasoning_a_plugin_added_is_written_only_to_a_model_with
     );
     assert_eq!(
         written("gpt-4o-mini", json!({"include": []}), json!([encrypted])),
-        Some(json!([]))
+        None
     );
     // What the client asked is, whatever its model.
     assert_eq!(

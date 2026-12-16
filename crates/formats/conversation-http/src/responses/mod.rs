@@ -23,8 +23,10 @@
 //! reasoning encrypted (`include: ["reasoning.encrypted_content"]`), as that
 //! reasoning's signature, which its client sends back, is the only way it
 //! reaches a later call. A call in this format to such a GPT is written
-//! that ask only if its client made it: one a plugin added to the call,
-//! before the model it is sent was chosen, is not.
+//! that ask only if the request it came as made it: one a plugin added to
+//! the call, before the model it is sent was chosen, is not. (Responses over
+//! WebSocket adds the ask to a `store: false` turn before it is a request,
+//! so there it reads as the client's own.)
 //!
 //! What the kind has no form for stays native to this format and is dropped
 //! in translation: `previous_response_id` and `conversation` (another
@@ -141,9 +143,6 @@ impl OpenAiResponses {
     }
 }
 
-/// The `include` that asks a model for its reasoning encrypted.
-const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
-
 /// Whether the model of the call `v` may be asked for its reasoning
 /// encrypted; one that names none may.
 fn takes_encrypted_reasoning(v: &Map<String, Value>) -> bool {
@@ -237,14 +236,15 @@ impl Schema for OpenAiResponses {
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         crate::openai::fit_gpt(v, true);
         v.entry("store").or_insert(false.into());
-        if !takes_encrypted_reasoning(v) {
-            return;
-        }
-        let include = v.entry("include").or_insert_with(|| json!([]));
-        if let Some(include) = include.as_array_mut() {
-            let encrypted = json!(ENCRYPTED_REASONING);
-            if !include.contains(&encrypted) {
-                include.push(encrypted);
+        // WARN: a GPT that refuses the ask for its reasoning encrypted is
+        // not asked.
+        if takes_encrypted_reasoning(v) {
+            let include = v.entry("include").or_insert_with(|| json!([]));
+            if let Some(include) = include.as_array_mut() {
+                let encrypted = json!(conversations::ENCRYPTED);
+                if !include.contains(&encrypted) {
+                    include.push(encrypted);
+                }
             }
         }
     }
@@ -254,7 +254,7 @@ impl Schema for OpenAiResponses {
     /// plugin added to the call, before the model it is sent was chosen, is
     /// not written, as the model refuses the ask.
     fn respell(original: &Value, v: &mut Map<String, Value>) {
-        let encrypted = json!(ENCRYPTED_REASONING);
+        let encrypted = json!(conversations::ENCRYPTED);
         let original = original.get("include");
         let asked = original
             .and_then(Value::as_array)
@@ -265,8 +265,10 @@ impl Schema for OpenAiResponses {
         let Some(include) = v.get_mut("include").and_then(Value::as_array_mut) else {
             return;
         };
+        // WARN: an ask for encrypted reasoning this GPT refuses is dropped,
+        // and with it an `include` it leaves empty.
         include.retain(|i| *i != encrypted);
-        if include.is_empty() && original.is_none() {
+        if include.is_empty() {
             v.remove("include");
         }
     }

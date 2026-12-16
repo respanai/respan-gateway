@@ -1443,11 +1443,12 @@ async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
     server.abort();
 }
 
-/// A conversation's call asks for reasoning encrypted only the model it is
-/// sent, as a GPT before GPT-5 refuses the ask: a route's fallback, sent
-/// another model than its first, is asked by its own.
+/// Each call of a conversation's request asks for its reasoning encrypted
+/// only if the model it is sent has reasoning, as a GPT before GPT-5 refuses
+/// the ask: a route's fallback, sent another model than its first, is asked
+/// by its own model.
 #[tokio::test]
-async fn a_conversation_asks_for_reasoning_encrypted_only_a_model_with_reasoning() {
+async fn a_conversations_call_asks_only_a_model_with_reasoning_for_it_encrypted() {
     use serde_json::{Value, json};
     const ASK: &str = "reasoning.encrypted_content";
     for (first, second) in [("gpt-5", "gpt-4o-mini"), ("gpt-4o-mini", "gpt-5")] {
