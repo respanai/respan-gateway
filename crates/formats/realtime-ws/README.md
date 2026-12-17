@@ -11,6 +11,11 @@ a format per spec:
   `/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
   after `wss://generativelanguage.googleapis.com`. Its server sends JSON in
   binary frames, which its transport takes as text.
+- `GeminiLiveInteractions`, `gemini-live-interactions`: at
+  `/interactions/live` after `wss://generativelanguage.googleapis.com/v1beta`,
+  the Live Interactions API spoken by `gemini-live-duplex-1` and
+  `gemini-live-1`. Its server sends JSON in binary frames, which its
+  transport takes as text.
 - `OpenAiRealtimeBeta`, `openai-realtime-beta`: OpenAI Realtime's beta
   protocol, which providers that adopted it before GA still speak, sent to
   `/realtime` after the provider's base URL. It is no client's format: GA
@@ -85,6 +90,17 @@ ways, both transcripts and errors. Its usage, the session's seconds so far,
 is `Seconds` beyond the last, beside the event, which stays native, as
 delegation and the rest do. It is full duplex: no turns or responses.
 
+`GeminiLiveInteractions` does the same for Google's Live Interactions API:
+`interaction.create` (its model, `store: false`, instructions, function tools,
+voice and input audio rate), `interaction.update`, audio both ways (16 kHz
+PCM in, 24 kHz PCM out), `output.transcript.*`, `function_call` /
+`function_result`, `output.interrupted`, token deltas (`usage_update` and
+cumulative fields on `interaction.status_update` / `interaction.completed` /
+`interaction.cancelled`), billed seconds (`Output::Seconds` from
+`total_audio_seconds` and `total_audio_video_seconds`), and errors.
+Video frames (`input.video.append`), `step.*`, `interaction.requires_reconnection`,
+and session lifecycle events stay native.
+
 `PhonicSts` does the same for Phonic's speech-to-speech: its `config` (its
 model, system prompt, voice and both audio formats), audio both ways, its
 tools' calls (`tool_call`) and answers (`tool_call_output`), the
@@ -101,7 +117,7 @@ Phonic did not say is made up, and not written to its own client. A
 `config`'s own tools and push to talk, `say`, `generate_reply` and the rest
 stay native.
 
-`OpenAiRealtime`, `GeminiLive`, `OpenAiLive` and `PhonicSts` write each other's events
+`OpenAiRealtime`, `GeminiLive`, `GeminiLiveInteractions`, `OpenAiLive` and `PhonicSts` write each other's events
 too: see [Translation](#translation).
 
 Plugins filter events with `cx.filter(|e: &mut Output| ..)` (client edge)
@@ -164,6 +180,25 @@ What one spec has and the other has not is emulated, dropped or refused:
   turns, responses, token usage and whole transcripts are not written;
   text and tools' calls are refused. OpenAI sends a session with a Live
   model (`gpt-live-` and a version) to its Live API, any other to Realtime.
+- To Gemini Live Interactions: the session is created before its
+  `interaction.create`. Of a later session only its tools are sent, as a
+  duplex model takes no other change, and it is acknowledged with the session
+  as it then is; a Live Interactions client's own update is sent whole. The
+  user's audio is converted to 16 kHz PCM, unless it is 24 kHz PCM for a model
+  that is not duplex. A voice is kept only from a Live Interactions client. A commit and a `response.create` are
+  dropped, as it answers by its own voice detection. `response.cancel` ends
+  the response at once and drops the rest of it, until the user's next turn,
+  as the API's own cancel ends the whole interaction. A tool's answer that is
+  no JSON object is the object `{"output": ..}`. A transcription, text output and,
+  to a duplex model, turns the client ends and messages are refused. Its audio
+  never pauses: silence between responses is not written to another format's
+  client.
+- From Gemini Live Interactions: the first session told of is its
+  `interaction.created`; transcripts are told in `output.transcript.*`, an
+  interrupted response as `output.interrupted`, and usage, responses' starts
+  and whole transcripts of the user's are not written; text is refused. Gemini
+  sends a session with a duplex model (`gemini-live-duplex-`) to this API, any
+  other to the Live API unless its client speaks this one to `gemini-live-1`.
 - To Phonic: the session is fixed at its `config`, each audio format the
   client's if it takes it, else 44.1 kHz PCM; a later session is
   acknowledged, what it changes dropped. Audio is sent in chunks of at most 40 ms, the

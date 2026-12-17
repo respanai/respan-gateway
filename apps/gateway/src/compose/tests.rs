@@ -407,6 +407,7 @@ fn a_vendor_is_every_format_it_speaks() {
             "gemini-embeddings",
             "gemini-images",
             "gemini-live",
+            "gemini-live-interactions",
             "mistral-realtime",
             "phonic-sts",
             "gemini-omni",
@@ -1441,6 +1442,37 @@ async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
         assert_eq!(call["input"], body["input"]);
     }
     server.abort();
+}
+
+#[test]
+fn gemini_routes_duplex_models_to_live_interactions() {
+    let plan = plan("providers = { gemini = { vendor = \"gemini\", key = \"AIza\" } }\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let route = |format, model| plan.routes.route(kind::REALTIME, format, Some(model));
+    assert_eq!(
+        route("openai-realtime", "gemini-live-duplex-1")
+            .expect("duplex route")
+            .internal,
+        "gemini:gemini-live-interactions"
+    );
+    assert_eq!(
+        route("gemini-live-interactions", "gemini-live-1")
+            .expect("interactions route")
+            .internal,
+        "gemini:gemini-live-interactions"
+    );
+    assert_eq!(
+        route("openai-realtime", "gemini-live-1")
+            .expect("bidi route")
+            .internal,
+        "gemini:gemini-live"
+    );
+    assert_eq!(
+        route("openai-realtime", "gemini-4-live")
+            .expect("gemini-4-live route")
+            .internal,
+        "gemini:gemini-live"
+    );
 }
 
 /// Each call of a conversation's request asks for its reasoning encrypted

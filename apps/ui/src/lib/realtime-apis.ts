@@ -8,7 +8,13 @@ import type { Json } from "@/lib/playground-apis";
 import type { ServerEvent } from "@/lib/realtime";
 import { REALTIME_RATE } from "@/lib/realtime-audio";
 
-export type RealtimeApiId = "openai-realtime" | "openai-live" | "gemini-live" | "mistral-realtime" | "phonic-sts";
+export type RealtimeApiId =
+  | "openai-realtime"
+  | "openai-live"
+  | "gemini-live"
+  | "gemini-live-interactions"
+  | "mistral-realtime"
+  | "phonic-sts";
 
 /** A message a client sends, as the API has it. */
 export type ClientMessage = Record<string, unknown>;
@@ -275,6 +281,112 @@ export const geminiLive: RealtimeApi = {
   },
 };
 
+const GEMINI_INTERACTIONS_PATH = "/v1/interactions/live";
+
+/**
+ * Gemini Live Interactions, at `/v1/interactions/live`, its model on
+ * `?model=` and the gateway key on `?key=`. Streams continuous audio with
+ * `output.transcript.*` and `interaction.status_update`.
+ */
+export const geminiLiveInteractions: RealtimeApi = {
+  id: "gemini-live-interactions",
+  label: "Gemini Live Interactions",
+  path: GEMINI_INTERACTIONS_PATH,
+  endpoint: GEMINI_INTERACTIONS_PATH,
+  url: (model, key, location) => {
+    const query = new URLSearchParams({ model });
+    if (key) query.set("key", key);
+    return socketUrl(location, `${GEMINI_INTERACTIONS_PATH}?${query}`);
+  },
+  protocols: () => [],
+  modes: ["conversation"],
+  opening: (model) => [
+    {
+      event_type: "interaction.create",
+      model,
+      store: false,
+      generation_config: {
+        audio_config: { input_stream: `audio/pcm;rate=${REALTIME_RATE}` },
+      },
+    },
+  ],
+  audio: (data) => ({ event_type: "input.audio.append", data }),
+  reader: () => {
+    let turn = 0;
+    let speaking: "user" | "model" | null = null;
+    const sources = new Map<string, "user" | "model">();
+    return (message) => {
+      const m = message as Json;
+      const out: ServerEvent[] = [];
+      const speaks = (who: "user" | "model") => {
+        if (speaking === who) return;
+        if (who === "user" && speaking === "model") {
+          out.push({ type: "response.done", response: { status: "completed" } });
+          turn += 1;
+        }
+        if (who === "model") out.push({ type: "input_audio_buffer.speech_stopped" });
+        out.push({
+          type: "conversation.item.created",
+          item: { id: `${who}-${turn}`, role: who === "user" ? "user" : "assistant" },
+        });
+        speaking = who;
+      };
+      switch (m.event_type) {
+        case "output.transcript.start":
+          sources.set(String(m.transcript_id ?? ""), m.source === "user" ? "user" : "model");
+          break;
+        case "output.transcript.delta": {
+          if (m.transcription_type === "interim") break;
+          const text = String(m.text ?? "");
+          if (!text) break;
+          const source = sources.get(String(m.transcript_id ?? "")) ?? (m.source === "user" ? "user" : "model");
+          speaks(source);
+          if (source === "user") {
+            out.push({
+              type: "conversation.item.input_audio_transcription.delta",
+              item_id: `user-${turn}`,
+              delta: text,
+            });
+          } else {
+            out.push({
+              type: "response.output_audio_transcript.delta",
+              item_id: `model-${turn}`,
+              delta: text,
+            });
+          }
+          break;
+        }
+        case "output.transcript.stop":
+          sources.delete(String(m.transcript_id ?? ""));
+          break;
+        case "output.audio.append": {
+          const data = String(m.data ?? "");
+          if (!data || /^A*=*$/.test(data)) break;
+          speaks("model");
+          out.push({
+            type: "response.output_audio.delta",
+            item_id: `model-${turn}`,
+            content_index: 0,
+            delta: data,
+          });
+          break;
+        }
+        case "interaction.status_update":
+          if (m.status === "idle" && speaking === "model") {
+            out.push({ type: "response.done", response: { status: "completed" } });
+            turn += 1;
+            speaking = null;
+          }
+          break;
+        case "error":
+          out.push({ type: "error", error: { message: String(m.error?.message ?? "") } });
+          break;
+      }
+      return out;
+    };
+  },
+};
+
 const MISTRAL_PATH = "/v1/audio/transcriptions/realtime";
 
 /**
@@ -397,4 +509,11 @@ export const phonicSts: RealtimeApi = {
   },
 };
 
-export const realtimeApis: RealtimeApi[] = [openaiRealtime, openaiLive, geminiLive, mistralRealtime, phonicSts];
+export const realtimeApis: RealtimeApi[] = [
+  openaiRealtime,
+  openaiLive,
+  geminiLive,
+  geminiLiveInteractions,
+  mistralRealtime,
+  phonicSts,
+];
