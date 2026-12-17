@@ -415,7 +415,10 @@ impl Client {
             Output::Opened(_) => {}
             Output::Updated(s) => {
                 self.output = s.output_audio.unwrap_or(self.output);
-                if let Some(native) = s.native.value::<Key>() {
+                // The client's own session, which another format's provider
+                // acknowledges an update with, is no event.
+                let event = s.native.value::<Key>();
+                if let Some(native) = event.filter(|v| v.get("event_type").is_some()) {
                     self.created = true;
                     out.push(native.clone());
                 } else if !std::mem::replace(&mut self.created, true) {
