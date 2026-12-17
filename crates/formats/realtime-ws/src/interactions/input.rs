@@ -6,7 +6,7 @@ use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::native::Json;
 use respan_gateway_realtime::{
-    Audio, AudioFormat, Input, Modality, Output, Purpose, Session, ToolResult, Turns,
+    Audio, AudioFormat, Input, Modality, Output, Purpose, Session, Status, ToolResult, Turns,
 };
 use serde_json::{Value, json};
 
@@ -139,9 +139,14 @@ impl Provider {
             }
             Input::ToolResult(result) => {
                 let stored_name = self.shared.lock().calls.remove(&result.id);
+                // Told bare text, the model calls the tool again and again, so
+                // another format's is an object's `output`.
+                let own = result.native.value::<Key>().is_some();
                 let result_json = match serde_json::from_str::<Value>(&result.output) {
-                    Ok(v) => v,
-                    Err(_) => Value::String(result.output.clone()),
+                    Ok(object @ Value::Object(_)) => object,
+                    Ok(parts @ Value::Array(_)) if own => parts,
+                    _ if own => Value::String(result.output.clone()),
+                    _ => json!({"output": result.output}),
                 };
                 let mut v = json!({
                     "event_type": "function_result",
@@ -160,9 +165,13 @@ impl Provider {
                 Ok(Some(v))
             }
             Input::Message { message, native } => self.encode_message(message, native),
-            // Under automatic VAD, commit/respond/cancel from turn-based clients are no-ops;
-            // explicit interaction.cancel comes through Input::Native.
-            Input::Commit { .. } | Input::Respond { .. } | Input::Cancel { .. } => Ok(None),
+            // WARN: it answers by its own voice detection, so another
+            // format's commit, or response asked for, is dropped.
+            Input::Commit { .. } | Input::Respond { .. } => Ok(None),
+            Input::Cancel { .. } => {
+                self.cancel();
+                Ok(None)
+            }
             Input::Native(native) => match native.value::<Key>() {
                 Some(value) => Ok(Some(value.clone())),
                 None => refuse("this event"),
@@ -222,9 +231,33 @@ impl Provider {
             }
             return Ok(Some(session::encode_update(s)));
         }
-        let applied = self.shared.lock().applied.clone().unwrap_or_default();
-        let _ = self.say.unbounded_send(Output::Updated(applied));
-        Ok(None)
+        // WARN: of what another format's later session changes, only its
+        // tools are sent, as a duplex model takes no other change.
+        let mut state = self.shared.lock();
+        let applied = state.applied.get_or_insert_default();
+        let mut change = Session::default();
+        if s.tools.is_some() && s.tools != applied.tools {
+            applied.tools = s.tools.clone();
+            change.tools = s.tools.clone();
+        }
+        let _ = self.say.unbounded_send(Output::Updated(applied.clone()));
+        Ok(change
+            .tools
+            .is_some()
+            .then(|| session::encode_update(&change)))
+    }
+
+    /// Another format's cancel. The API's own ends the whole interaction,
+    /// so the response ends here, and the rest of it is dropped.
+    fn cancel(&self) {
+        let mut state = self.shared.lock();
+        if std::mem::take(&mut state.open) {
+            state.cancelled = true;
+            let _ = self.say.unbounded_send(Output::ResponseDone {
+                status: Status::Cancelled,
+                native: Native::default(),
+            });
+        }
     }
 
     fn encode_message(&self, message: &Message, native: &Native) -> Result<Option<Value>, Fault> {

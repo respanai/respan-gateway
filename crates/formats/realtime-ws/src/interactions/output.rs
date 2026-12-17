@@ -27,8 +27,6 @@ pub(super) struct Provider {
     billed_seconds: Option<u64>,
     /// Cumulative token usage already emitted via `Output::Usage`.
     seen_tokens: Usage,
-    /// Whether a response is currently open on the kind stream.
-    response_open: bool,
 }
 
 impl Provider {
@@ -39,7 +37,6 @@ impl Provider {
             transcripts: HashMap::new(),
             billed_seconds: None,
             seen_tokens: Usage::default(),
-            response_open: false,
         }
     }
 
@@ -84,16 +81,15 @@ impl Provider {
                     .unwrap_or(DEFAULT_OUTPUT);
                 // Its audio never pauses: quiet between responses is part of
                 // none, so it stays the Live Interactions API's.
-                if !self.response_open && !audible(&data) {
+                let (open, cancelled) = {
+                    let state = self.shared.lock();
+                    (state.open, state.cancelled)
+                };
+                if cancelled || (!open && !audible(&data)) {
                     out.push(Output::Native(Native::json::<Key>(v)));
                     return;
                 }
-                if !self.response_open {
-                    self.response_open = true;
-                    out.push(Output::ResponseStart {
-                        native: Native::own::<Key>(),
-                    });
-                }
+                self.respond(out);
                 out.push(Output::Audio {
                     audio: Audio { data, format },
                     native: Native::json::<Key>(rest),
@@ -120,6 +116,7 @@ impl Provider {
                 let is_interim =
                     v.get("transcription_type").and_then(Value::as_str) == Some("interim");
                 let text_val = take(&mut rest, &["text"], string, text);
+                let cancelled = self.shared.lock().cancelled;
                 let source = rest
                     .get("transcript_id")
                     .and_then(Value::as_str)
@@ -129,19 +126,16 @@ impl Provider {
                     .unwrap_or("model");
                 match (is_interim, text_val) {
                     (false, Some(text_str)) if source == "user" => {
+                        // The user's next turn, whose answer is another.
+                        self.shared.lock().cancelled = false;
                         out.push(Output::InputTranscript {
                             text: text_str,
                             complete: false,
                             native: Native::json::<Key>(rest),
                         });
                     }
-                    (false, Some(text_str)) => {
-                        if !self.response_open {
-                            self.response_open = true;
-                            out.push(Output::ResponseStart {
-                                native: Native::own::<Key>(),
-                            });
-                        }
+                    (false, Some(text_str)) if !cancelled => {
+                        self.respond(out);
                         out.push(Output::Transcript {
                             text: text_str,
                             native: Native::json::<Key>(rest),
@@ -157,13 +151,7 @@ impl Provider {
                 out.push(Output::Native(Native::json::<Key>(v)));
             }
             "output.interrupted" => {
-                if self.response_open {
-                    self.response_open = false;
-                    out.push(Output::ResponseDone {
-                        status: Status::Interrupted,
-                        native: Native::own::<Key>(),
-                    });
-                }
+                self.done(Status::Interrupted, out);
                 out.push(Output::SpeechStarted {
                     at_ms: None,
                     native: Native::json::<Key>(rest),
@@ -182,13 +170,14 @@ impl Provider {
                     out.push(Output::Native(Native::json::<Key>(v)));
                     return;
                 };
-                self.shared.lock().calls.insert(id.clone(), name.clone());
-                if !self.response_open {
-                    self.response_open = true;
-                    out.push(Output::ResponseStart {
-                        native: Native::own::<Key>(),
-                    });
+                {
+                    // A call is told even after a cancel: the model waits
+                    // for its answer.
+                    let mut state = self.shared.lock();
+                    state.calls.insert(id.clone(), name.clone());
+                    state.cancelled = false;
                 }
+                self.respond(out);
                 out.push(Output::ToolCall {
                     id,
                     name,
@@ -208,21 +197,9 @@ impl Provider {
                 if let Some(u) = v.get("usage") {
                     self.emit_cumulative_usage(u, out);
                 }
-                let status = v.get("status").and_then(Value::as_str);
-                match status {
-                    Some("in_progress") if !self.response_open => {
-                        self.response_open = true;
-                        out.push(Output::ResponseStart {
-                            native: Native::own::<Key>(),
-                        });
-                    }
-                    Some("idle" | "requires_action") if self.response_open => {
-                        self.response_open = false;
-                        out.push(Output::ResponseDone {
-                            status: Status::Completed,
-                            native: Native::own::<Key>(),
-                        });
-                    }
+                match v.get("status").and_then(Value::as_str) {
+                    Some("in_progress") if !self.shared.lock().cancelled => self.respond(out),
+                    Some("idle" | "requires_action") => self.done(Status::Completed, out),
                     _ => {}
                 }
                 out.push(Output::Native(Native::json::<Key>(v)));
@@ -231,18 +208,11 @@ impl Provider {
                 if let Some(u) = v.get("usage") {
                     self.emit_cumulative_usage(u, out);
                 }
-                if self.response_open {
-                    self.response_open = false;
-                    let status = if kind == "interaction.cancelled" {
-                        Status::Cancelled
-                    } else {
-                        Status::Completed
-                    };
-                    out.push(Output::ResponseDone {
-                        status,
-                        native: Native::own::<Key>(),
-                    });
-                }
+                let status = match kind.as_str() {
+                    "interaction.cancelled" => Status::Cancelled,
+                    _ => Status::Completed,
+                };
+                self.done(status, out);
                 out.push(Output::Native(Native::json::<Key>(v)));
             }
             "error" => {
@@ -263,6 +233,27 @@ impl Provider {
                 });
             }
             _ => out.push(Output::Native(Native::json::<Key>(v))),
+        }
+    }
+
+    /// Begin a response, unless one is being made.
+    fn respond(&self, out: &mut Vec<Output>) {
+        if !std::mem::replace(&mut self.shared.lock().open, true) {
+            out.push(Output::ResponseStart {
+                native: Native::own::<Key>(),
+            });
+        }
+    }
+
+    /// End the response being made, if any, and with it what a cancel drops.
+    fn done(&self, status: Status, out: &mut Vec<Output>) {
+        let mut state = self.shared.lock();
+        state.cancelled = false;
+        if std::mem::take(&mut state.open) {
+            out.push(Output::ResponseDone {
+                status,
+                native: Native::own::<Key>(),
+            });
         }
     }
 

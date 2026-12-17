@@ -181,12 +181,15 @@ What one spec has and the other has not is emulated, dropped or refused:
   text and tools' calls are refused. OpenAI sends a session with a Live
   model (`gpt-live-` and a version) to its Live API, any other to Realtime.
 - To Gemini Live Interactions: the session is created before its
-  `interaction.create`, which fixes it: a later session is acknowledged, what
-  it changes dropped, but a Live Interactions client's own update. The
+  `interaction.create`. Of a later session only its tools are sent, as a
+  duplex model takes no other change, and it is acknowledged with the session
+  as it then is; a Live Interactions client's own update is sent whole. The
   user's audio is converted to 16 kHz PCM, unless it is 24 kHz PCM for a model
-  that is not duplex. A voice is kept only from a Live Interactions client. A commit, a `response.create` and a
-  `response.cancel` are dropped, as it answers by its own voice detection and
-  its one cancel ends the whole interaction. A transcription, text output and,
+  that is not duplex. A voice is kept only from a Live Interactions client. A commit and a `response.create` are
+  dropped, as it answers by its own voice detection. `response.cancel` ends
+  the response at once and drops the rest of it, until the user's next turn,
+  as the API's own cancel ends the whole interaction. A tool's answer that is
+  no JSON object is the object `{"output": ..}`. A transcription, text output and,
   to a duplex model, turns the client ends and messages are refused. Its audio
   never pauses: silence between responses is not written to another format's
   client.

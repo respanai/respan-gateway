@@ -28,6 +28,11 @@ struct State {
     applied: Option<Session>,
     /// Tool names keyed by `call_id`, for matching `function_result`.
     calls: HashMap<String, String>,
+    /// Whether a response is being made.
+    open: bool,
+    /// Whether the client cancelled the response the model still says, the
+    /// rest of which is dropped.
+    cancelled: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
