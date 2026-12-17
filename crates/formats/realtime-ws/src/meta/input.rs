@@ -33,7 +33,8 @@ pub(super) fn unwrap_envelope(v: &Value) -> Option<(String, Value)> {
     Some((kind, Value::Object(body)))
 }
 
-/// Wraps `body` in a Meta envelope (`{"event_id", "type", "message": {"type", ...}}`).
+/// Wraps `body` in a Meta envelope (`{"event_id", "type", "message": {"type", ...}}`),
+/// its `event_id` the one `native` kept, else one made up.
 pub(super) fn wrap_envelope(
     kind: &str,
     mut body: Value,
@@ -41,28 +42,12 @@ pub(super) fn wrap_envelope(
     next_id: &mut u64,
 ) -> Value {
     merge(&mut body, native);
-    let event_id = body
-        .as_object_mut()
-        .and_then(|o| match o.get("event_id").and_then(Value::as_str) {
-            Some(id) => {
-                let id = id.to_owned();
-                o.shift_remove("event_id");
-                Some(id)
-            }
-            None => None,
-        })
-        .unwrap_or_else(|| {
-            *next_id += 1;
-            format!("evt_gw{next_id}")
-        });
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("type".into(), kind.into());
-    }
-    json!({
-        "event_id": event_id,
-        "type": kind,
-        "message": body,
-    })
+    let event_id = json::remove(&mut body, &["event_id"]).unwrap_or_else(|| {
+        *next_id += 1;
+        format!("evt_gw{next_id}").into()
+    });
+    json::set(&mut body, &["type"], kind.into());
+    json!({"event_id": event_id, "type": kind, "message": body})
 }
 
 /// A client's frames as events: its first frame is the handshake, and
@@ -180,6 +165,9 @@ pub(super) struct Provider {
     convert: Convert,
     /// Whether the client ends the user's turns (`manual_endpointing`).
     manual: bool,
+    /// Whether the event before was another format's commit, which Meta
+    /// answers itself.
+    answered: bool,
     /// Sequence counter for generated `event_id`s.
     next_id: u64,
 }
@@ -194,6 +182,7 @@ impl Provider {
             say,
             convert: Convert::default(),
             manual: false,
+            answered: false,
             next_id: 0,
         }
     }
@@ -208,6 +197,7 @@ impl Provider {
     fn encode(&mut self, event: &Input) -> Result<Option<Value>, Fault> {
         let refuse = |what: &str| Err(untranslatable_input(NAME, what));
         let started = self.started;
+        let answered = std::mem::take(&mut self.answered);
         match event {
             Input::Session(s) if !started => self.start(s).map(Some),
             Input::Session(_) => {
@@ -229,13 +219,23 @@ impl Provider {
                     &mut self.next_id,
                 )))
             }
-            Input::Commit { native } if self.manual => Ok(Some(wrap_envelope(
-                "input_audio_buffer.commit",
-                json!({}),
-                native.fields::<Key>(),
-                &mut self.next_id,
-            ))),
-            Input::Commit { .. } => refuse("a commit under the provider's voice detection"),
+            // Meta refuses its own client's commit under its voice detection
+            // with an error the session outlives.
+            Input::Commit { native } if self.manual || self.voiced => {
+                self.answered = !self.voiced;
+                Ok(Some(wrap_envelope(
+                    "input_audio_buffer.commit",
+                    json!({}),
+                    native.fields::<Key>(),
+                    &mut self.next_id,
+                )))
+            }
+            // WARN: Meta's voice detection ends the user's turns, so another
+            // format's commit under it is dropped.
+            Input::Commit { .. } => Ok(None),
+            // Meta ignores a response asked for before it says the commit is
+            // done, as another format's client asks: the commit is answered.
+            Input::Respond { .. } if answered => Ok(None),
             Input::Respond { native } => Ok(Some(wrap_envelope(
                 "response.create",
                 json!({}),
@@ -318,8 +318,11 @@ impl Provider {
         Ok(v)
     }
 
-    /// Acknowledges a later session update from another format with the fixed session.
+    /// A later session, which another format's client may send:
+    /// acknowledged with the session as its handshake started it.
     fn update(&mut self) {
+        // WARN: Meta fixes a session at its handshake, so what a later one
+        // changes is dropped.
         let applied = self.applied.lock().clone().unwrap_or_default();
         let _ = self.say.unbounded_send(Output::Updated(applied));
     }

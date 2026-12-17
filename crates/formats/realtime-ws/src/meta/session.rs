@@ -3,11 +3,11 @@
 
 use respan_gateway_core::Native;
 use respan_gateway_http::native::Json;
-use respan_gateway_realtime::{AudioFormat, Encoding, Session, Turns, Vad};
+use respan_gateway_realtime::{AudioFormat, Session, Turns, Vad};
 use serde_json::{Value, json};
 
 use super::{DEFAULT_FORMAT, Key};
-use crate::json::{at, merge, number, remove, set, string, take, text};
+use crate::json::{at, merge, number, put, remove, set, string, take, text};
 
 const MODEL: &[&str] = &["model"];
 const SESSION_MODEL: &[&str] = &["session", "model"];
@@ -15,33 +15,33 @@ const INSTRUCTIONS: &[&str] = &["session", "instructions"];
 const VOICE: &[&str] = &["session", "audio", "output", "voice"];
 const INPUT_FORMAT: &[&str] = &["session", "audio", "input", "format"];
 const OUTPUT_FORMAT: &[&str] = &["session", "audio", "output", "format"];
-const TURN_DETECTION: &[&str] = &["session", "audio", "input", "turn_detection"];
+const VAD: &[&str] = &[
+    "session",
+    "audio",
+    "input",
+    "turn_detection",
+    "vad_settings",
+];
 
-/// Allowed `endpointing_delay_ms` values for Meta's `native_vad`.
+/// The `endpointing_delay_ms` values Meta's `native_vad` takes.
 const VAD_DELAYS_MS: [u32; 5] = [200, 400, 600, 800, 1_000];
-const DEFAULT_VAD_DELAY_MS: u32 = 600;
 
-/// Decodes a Meta handshake (`{"model", "authorization", "session"}`) into a
-/// [`Session`], stripping `authorization` so credentials never enter native.
+/// A handshake (`{"model", "authorization", "session"}`), without its
+/// `authorization`: a client's key never enters the session's native.
 pub(super) fn decode_handshake(mut v: Value) -> Session {
     remove(&mut v, &["authorization"]);
-    let model = take(&mut v, MODEL, string, text);
-    let mut s = decode_session(v);
-    s.model = model.or(s.model);
-    s
+    decode(v, MODEL)
 }
 
-/// Decodes a `session.created` message body (`{"session": {...}}`) into a [`Session`].
-pub(super) fn decode_created(mut v: Value) -> Session {
-    let model = take(&mut v, SESSION_MODEL, string, text);
-    let mut s = decode_session(v);
-    s.model = model.or(s.model);
-    s
+/// A `session.created` event's body (`{"session": {..}}`).
+pub(super) fn decode_created(v: Value) -> Session {
+    decode(v, SESSION_MODEL)
 }
 
-fn decode_session(mut v: Value) -> Session {
+fn decode(mut v: Value, model: &[&str]) -> Session {
     let v = &mut v;
     let mut s = Session::default();
+    s.model = take(v, model, string, text);
     s.instructions = take(v, INSTRUCTIONS, string, text);
     s.voice = take(v, VOICE, string, text);
     s.input_audio = take_format(v, INPUT_FORMAT);
@@ -52,264 +52,79 @@ fn decode_session(mut v: Value) -> Session {
     s
 }
 
-/// Encodes `s` into a Meta handshake JSON frame (`{"model", "session"}`).
+/// `s` as a handshake (`{"model", "session"}`).
 pub(super) fn encode_handshake(s: &Session) -> Value {
-    let mut v = json!({});
-    if let Some(model) = s.model.as_deref() {
-        set(&mut v, MODEL, model.into());
-    }
-    merge(&mut v, s.native.fields::<Key>());
-    remove(&mut v, &["authorization"]);
-    merge_session(&mut v, s);
-    apply_turn_detection(&mut v, s.turns.as_ref());
-    v
+    encode(s, MODEL)
 }
 
-/// Encodes `s` into a `session.created` message body (`{"session": {...}}`).
+/// `s` as a `session.created` event's body (`{"session": {..}}`).
 pub(super) fn encode_created(s: &Session) -> Value {
+    encode(s, SESSION_MODEL)
+}
+
+fn encode(s: &Session, model: &[&str]) -> Value {
     let mut v = json!({});
-    merge(&mut v, s.native.fields::<Key>());
-    remove(&mut v, &["authorization"]);
-    merge_session(&mut v, s);
-    if let Some(model) = s.model.as_deref() {
-        set(&mut v, SESSION_MODEL, model.into());
+    put(&mut v, model, s.model.as_ref().and_then(text));
+    put(&mut v, INSTRUCTIONS, s.instructions.as_ref().and_then(text));
+    put(&mut v, VOICE, s.voice.as_ref().and_then(text));
+    for format in [INPUT_FORMAT, OUTPUT_FORMAT] {
+        let pcm = json!({"type": "audio/pcm", "rate": DEFAULT_FORMAT.rate});
+        set(&mut v, format, pcm);
     }
-    apply_turn_detection(&mut v, s.turns.as_ref());
-    v
-}
-
-fn merge_session(v: &mut Value, s: &Session) {
-    let Some(obj) = v.as_object_mut() else {
-        return;
-    };
-    let slot = obj.entry("session").or_insert_with(|| json!({}));
-    merge_value(slot, encode_session(s));
-}
-
-fn merge_value(dst: &mut Value, src: Value) {
-    match (dst, src) {
-        (Value::Object(d), Value::Object(s)) => {
-            for (k, val) in s {
-                merge_value(d.entry(k).or_insert(Value::Null), val);
-            }
-        }
-        (d, val) => *d = val,
-    }
-}
-
-fn encode_session(s: &Session) -> Value {
-    let mut session = json!({
-        "audio": {
-            "input": { "format": pcm_json() },
-            "output": { "format": pcm_json() },
-        }
-    });
-    if let Some(instructions) = s.instructions.as_deref() {
-        set(&mut session, &["instructions"], instructions.into());
-    }
-    if let Some(voice) = s.voice.as_deref() {
-        set(&mut session, &["audio", "output", "voice"], voice.into());
-    }
-    session
-}
-
-fn apply_turn_detection(v: &mut Value, turns: Option<&Turns>) {
-    let Some(turns) = turns else {
-        if at(v, TURN_DETECTION).is_none() {
-            set(
-                v,
-                TURN_DETECTION,
-                json!({
-                    "create_response": true,
-                    "vad_settings": {
-                        "type": "native_vad",
-                        "endpointing_delay_ms": DEFAULT_VAD_DELAY_MS,
-                    }
-                }),
-            );
-        }
-        return;
-    };
-    let mut td = at(v, TURN_DETECTION)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    match turns {
-        Turns::Manual => {
-            td.entry("create_response")
-                .or_insert_with(|| Value::Bool(false));
-            let mut vad_settings = td
-                .get("vad_settings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            vad_settings.insert("type".into(), "manual_endpointing".into());
-            td.insert("vad_settings".into(), Value::Object(vad_settings));
-        }
-        Turns::Server(vad) => {
-            td.entry("create_response")
-                .or_insert_with(|| Value::Bool(true));
-            let mut vad_settings = td
-                .get("vad_settings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            vad_settings.insert("type".into(), "native_vad".into());
-            if let Some(delay) = vad.silence_ms {
-                vad_settings.insert("endpointing_delay_ms".into(), snap_delay(delay).into());
-            } else {
-                vad_settings
-                    .entry("endpointing_delay_ms")
-                    .or_insert_with(|| DEFAULT_VAD_DELAY_MS.into());
-            }
-            let mut vad_val = Value::Object(vad_settings);
-            merge(&mut vad_val, vad.native.fields::<Key>());
-            td.insert("vad_settings".into(), vad_val);
+    match &s.turns {
+        Some(Turns::Manual) => set(&mut v, VAD, json!({"type": "manual_endpointing"})),
+        Some(Turns::Server(vad)) => {
+            let mut settings = json!({"type": "native_vad"});
+            let delay = vad.silence_ms.map(Value::from);
+            put(&mut settings, &["endpointing_delay_ms"], delay);
+            merge(&mut settings, vad.native.fields::<Key>());
+            set(&mut v, VAD, settings);
         }
         _ => {}
     }
-    set(v, TURN_DETECTION, Value::Object(td));
-}
-
-fn pcm_json() -> Value {
-    json!({"type": "audio/pcm", "rate": DEFAULT_FORMAT.rate})
+    merge(&mut v, s.native.fields::<Key>());
+    v
 }
 
 fn take_format(v: &mut Value, path: &[&str]) -> Option<AudioFormat> {
-    let f = at(v, path)?;
-    if f.get("type").and_then(Value::as_str) != Some("audio/pcm") {
-        return None;
-    }
-    let rate: u32 = f.get("rate")?.as_u64()?.try_into().ok()?;
-    let format = AudioFormat::pcm16(rate);
-    if format.encoding != Encoding::Pcm16 {
-        return None;
-    }
-    take(v, &[path, &["type"]].concat(), string, text);
-    take(v, &[path, &["rate"]].concat(), |r| r.as_u64(), number);
-    Some(format)
+    let read = |f: &Value| {
+        let rate = f.get("rate")?.as_u64()?.try_into().ok()?;
+        (f.get("type")? == "audio/pcm").then(|| AudioFormat::pcm16(rate))
+    };
+    take(v, path, read, |f| {
+        Some(json!({"type": "audio/pcm", "rate": f.rate}))
+    })
 }
 
+/// Who ends the user's turns, if `v` says; `create_response` stays native.
 fn take_turns(v: &mut Value) -> Option<Turns> {
-    let td = at(v, TURN_DETECTION)?.as_object()?;
-    let vad_type = td.get("vad_settings")?.get("type")?.as_str()?;
-    match vad_type {
+    let kind = string(at(v, VAD)?.get("type")?)?;
+    let path = |field| [VAD, &[field]].concat();
+    match kind.as_str() {
         "manual_endpointing" => {
-            take(
-                v,
-                &[
-                    "session",
-                    "audio",
-                    "input",
-                    "turn_detection",
-                    "vad_settings",
-                    "type",
-                ],
-                string,
-                text,
-            );
-            if at(
-                v,
-                &[
-                    "session",
-                    "audio",
-                    "input",
-                    "turn_detection",
-                    "create_response",
-                ],
-            ) == Some(&Value::Bool(false))
-            {
-                remove(
-                    v,
-                    &[
-                        "session",
-                        "audio",
-                        "input",
-                        "turn_detection",
-                        "create_response",
-                    ],
-                );
-            }
+            remove(v, &path("type"));
             Some(Turns::Manual)
         }
         "native_vad" => {
-            take(
-                v,
-                &[
-                    "session",
-                    "audio",
-                    "input",
-                    "turn_detection",
-                    "vad_settings",
-                    "type",
-                ],
-                string,
-                text,
-            );
-            if at(
-                v,
-                &[
-                    "session",
-                    "audio",
-                    "input",
-                    "turn_detection",
-                    "create_response",
-                ],
-            ) == Some(&Value::Bool(true))
-            {
-                remove(
-                    v,
-                    &[
-                        "session",
-                        "audio",
-                        "input",
-                        "turn_detection",
-                        "create_response",
-                    ],
-                );
-            }
-            let delay = take(
-                v,
-                &[
-                    "session",
-                    "audio",
-                    "input",
-                    "turn_detection",
-                    "vad_settings",
-                    "endpointing_delay_ms",
-                ],
-                |n| n.as_u64().and_then(|v| u32::try_from(v).ok()),
-                |n| Some((*n).into()),
-            );
-            let native_map = remove(
-                v,
-                &[
-                    "session",
-                    "audio",
-                    "input",
-                    "turn_detection",
-                    "vad_settings",
-                ],
-            )
-            .and_then(|val| val.as_object().cloned())
-            .unwrap_or_default();
+            remove(v, &path("type"));
             let mut vad = Vad::default();
-            vad.silence_ms = delay;
-            vad.native = if native_map.is_empty() {
-                Native::default()
-            } else {
-                Native::json::<Key>(Value::Object(native_map))
-            };
+            vad.silence_ms = take(
+                v,
+                &path("endpointing_delay_ms"),
+                |ms| ms.as_u64()?.try_into().ok(),
+                |ms: &u32| number(&u64::from(*ms)),
+            );
+            vad.native = Native::json::<Key>(remove(v, VAD).unwrap_or_default());
             Some(Turns::Server(vad))
         }
         _ => None,
     }
 }
 
-/// Snaps `ms` to the nearest allowed Meta `endpointing_delay_ms` value.
+/// The `endpointing_delay_ms` Meta takes that is nearest to `ms`.
 pub(super) fn snap_delay(ms: u32) -> u32 {
     VAD_DELAYS_MS
         .into_iter()
-        .min_by_key(|d| d.abs_diff(ms))
-        .unwrap_or(DEFAULT_VAD_DELAY_MS)
+        .min_by_key(|delay| delay.abs_diff(ms))
+        .unwrap_or(ms)
 }

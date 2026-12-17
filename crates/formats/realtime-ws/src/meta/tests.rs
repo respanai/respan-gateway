@@ -8,7 +8,8 @@ use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::Request;
 use respan_gateway_http::{Body, ClientIo, Decoder};
 use respan_gateway_realtime::{
-    Audio, AudioFormat, Input, Modality, Output, Purpose, Session, Tool, ToolResult, Turns, Vad,
+    Audio, AudioFormat, Cause, Input, Modality, Output, Purpose, Session, Tool, ToolResult, Turns,
+    Vad,
 };
 use serde_json::{Value, json};
 
@@ -143,19 +144,16 @@ fn vad_delay_snaps_and_manual_turns_allow_commit() {
         600
     );
 
-    // Commit under native_vad is refused.
-    let err = encode_provider(
-        &[
-            Input::Session(s),
-            Input::Commit {
-                native: Native::default(),
-            },
-        ],
-        true,
-        None,
-    )
-    .expect_err("commit under native_vad must fail");
-    assert!(err.contains("cannot be translated"));
+    // A commit under native_vad is Meta's to refuse from its own client,
+    // and dropped from another's.
+    let commit = Input::Commit {
+        native: Native::default(),
+    };
+    let events = [Input::Session(s), commit];
+    for (voiced, sent) in [(true, 2), (false, 1)] {
+        let frames = encode_provider(&events, voiced, None).expect("encode");
+        assert_eq!(frames.len(), sent, "voiced: {voiced}");
+    }
 
     // Manual turns allow commit.
     let mut manual = Session::default();
@@ -173,8 +171,11 @@ fn vad_delay_snaps_and_manual_turns_allow_commit() {
             Input::Cancel {
                 native: Native::default(),
             },
+            Input::Respond {
+                native: Native::default(),
+            },
         ],
-        true,
+        false,
         None,
     )
     .expect("manual commit");
@@ -182,13 +183,60 @@ fn vad_delay_snaps_and_manual_turns_allow_commit() {
         frames[0]["session"]["audio"]["input"]["turn_detection"]["vad_settings"]["type"],
         "manual_endpointing"
     );
+    // Meta answers the commit, so the response asked for after it is dropped,
+    // and the next is not.
+    let sent: Vec<_> = frames[1..].iter().map(|v| &v["type"]).collect();
     assert_eq!(
-        frames[0]["session"]["audio"]["input"]["turn_detection"]["create_response"],
-        false
+        sent,
+        [
+            "input_audio_buffer.commit",
+            "response.cancel",
+            "response.create"
+        ]
     );
-    assert_eq!(frames[1]["type"], "input_audio_buffer.commit");
-    assert_eq!(frames[2]["type"], "response.create");
-    assert_eq!(frames[3]["type"], "response.cancel");
+}
+
+#[test]
+fn a_meta_clients_turn_detection_is_sent_as_it_came() {
+    for turn_detection in [
+        json!(null),
+        json!({"vad_settings": {"type": "manual_endpointing"}}),
+        json!({"create_response": true, "vad_settings": {"type": "manual_endpointing"}}),
+        json!({"vad_settings": {"type": "native_vad"}}),
+        json!({"create_response": false,
+            "vad_settings": {"type": "native_vad", "endpointing_delay_ms": 200}}),
+    ] {
+        let format = json!({"type": "audio/pcm", "rate": 24000});
+        let mut handshake = json!({"model": "muse-realtime-voice-1.0",
+            "session": {"audio": {"input": {"format": format}, "output": {"format": format}}}});
+        if !turn_detection.is_null() {
+            handshake["session"]["audio"]["input"]["turn_detection"] = turn_detection;
+        }
+        let events = decode_client(None, std::slice::from_ref(&handshake));
+        let frames = encode_provider(&events, true, None).expect("encode");
+        assert_eq!(frames, [handshake]);
+    }
+}
+
+#[test]
+fn a_refused_key_is_the_providers_error_and_a_refused_event_the_clients() {
+    for (param, expected) in [
+        (json!("authorization.access_token"), Cause::Provider),
+        (json!("session.instructions"), Cause::Invalid),
+        (json!(null), Cause::Invalid),
+    ] {
+        let error = json!({"event_id": "evt_1", "type": "error", "message": {"type": "error",
+            "error": {"type": "invalid_request_error", "message": "no", "param": param}}});
+        let mut reader = output::Provider::new(Applied::default(), true, Box::new(Instant::now));
+        let mut out = Vec::new();
+        reader
+            .decode(Bytes::from(error.to_string()), &mut out)
+            .expect("error");
+        assert!(
+            matches!(out.as_slice(), [Output::Error { cause, .. }] if *cause == expected),
+            "{param}: {out:?}"
+        );
+    }
 }
 
 #[test]
@@ -456,6 +504,43 @@ fn invalid_json_frame_fails_with_client_or_provider_fault() {
         .decode(Bytes::from_static(b"{bad"), &mut out_ev)
         .expect_err("bad provider json");
     assert!(err.is(FaultKind::Provider));
+}
+
+#[test]
+fn a_whole_transcript_after_its_answer_began_is_not_told_twice() {
+    let event = |kind: &str, body: Value| {
+        let mut message = body;
+        message["type"] = kind.into();
+        Bytes::from(json!({"event_id": "evt_1", "type": kind, "message": message}).to_string())
+    };
+    let kind = "conversation.item.input_audio_transcription";
+    let delta = |id: &str| {
+        event(
+            &format!("{kind}.delta"),
+            json!({"item_id": id, "delta": "Hi"}),
+        )
+    };
+    let whole = |id: &str| {
+        let body = json!({"item_id": id, "transcript": "Hi"});
+        event(&format!("{kind}.completed"), body)
+    };
+    let answer = || event("response.created", json!({}));
+    // The user's second turn begins before the first's whole transcript.
+    let late = [delta("a"), answer(), delta("b"), whole("a"), whole("b")];
+    let unheard = [answer(), whole("a")];
+    for (voiced, frames, told) in [
+        (false, &late[..], 1),
+        (true, &late[..], 2),
+        (false, &unheard[..], 1),
+    ] {
+        let mut reader = output::Provider::new(Applied::default(), voiced, Box::new(Instant::now));
+        let mut out = Vec::new();
+        for frame in frames {
+            reader.decode(frame.clone(), &mut out).expect("decode");
+        }
+        let whole = |e: &&Output| matches!(e, Output::InputTranscript { complete: true, .. });
+        assert_eq!(out.iter().filter(whole).count(), told, "voiced: {voiced}");
+    }
 }
 
 #[test]

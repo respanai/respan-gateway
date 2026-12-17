@@ -16,6 +16,9 @@ use crate::audio::Convert;
 use crate::foreign;
 use crate::json::{self, at, number, string, take, text, untranslatable_output};
 
+/// Where an event names its item.
+const ITEM: &[&str] = &["item_id"];
+
 /// Reads Meta Realtime server frames into [`Output`] events and meters
 /// connected wall-clock duration as [`Output::Seconds`].
 pub(super) struct Provider {
@@ -28,6 +31,10 @@ pub(super) struct Provider {
     billed: Option<Instant>,
     /// The format of the model's audio, as `session.created` says.
     output: AudioFormat,
+    /// The item of the user's turn heard last, until a response answers it.
+    heard: Option<Value>,
+    /// The item of the user's turn the last response answered.
+    answered: Option<Value>,
 }
 
 impl Provider {
@@ -38,6 +45,8 @@ impl Provider {
             clock,
             billed: None,
             output: DEFAULT_FORMAT,
+            heard: None,
+            answered: None,
         }
     }
 
@@ -78,19 +87,34 @@ impl Provider {
                 at_ms: take(v, &["audio_end_ms"], |n| n.as_u64(), number),
                 native: Native::json::<Key>(rest),
             },
-            "conversation.item.input_audio_transcription.delta" => Output::InputTranscript {
-                text: delta(v)?,
-                complete: false,
-                native: Native::json::<Key>(rest),
-            },
+            "conversation.item.input_audio_transcription.delta" => {
+                self.heard = at(v, ITEM).cloned();
+                Output::InputTranscript {
+                    text: delta(v)?,
+                    complete: false,
+                    native: Native::json::<Key>(rest),
+                }
+            }
+            // Meta says a turn's whole transcript once its answer began,
+            // where another format's client was told what was heard of it.
+            "conversation.item.input_audio_transcription.completed"
+                if !self.voiced
+                    && self.answered.is_some()
+                    && self.answered.as_ref() == at(v, ITEM) =>
+            {
+                return None;
+            }
             "conversation.item.input_audio_transcription.completed" => Output::InputTranscript {
                 text: take(v, &["transcript"], string, text)?,
                 complete: true,
                 native: Native::json::<Key>(rest),
             },
-            "response.created" => Output::ResponseStart {
-                native: Native::json::<Key>(rest),
-            },
+            "response.created" => {
+                self.answered = self.heard.take().or(self.answered.take());
+                Output::ResponseStart {
+                    native: Native::json::<Key>(rest),
+                }
+            }
             "response.output_audio.delta" => Output::Audio {
                 audio: Audio {
                     data: json::take_audio(v, &["delta"])?,
@@ -110,8 +134,12 @@ impl Provider {
                 }
             }
             "error" => {
-                let cause = match at(v, &["error", "type"]).and_then(Value::as_str) {
-                    Some("invalid_request_error") => Cause::Invalid,
+                let said = |field| at(v, &["error", field]).and_then(Value::as_str);
+                let cause = match (said("type"), said("param")) {
+                    // The key in the handshake is the gateway's, not the
+                    // client's.
+                    (_, Some("authorization.access_token")) => Cause::Provider,
+                    (Some("invalid_request_error"), _) => Cause::Invalid,
                     _ => Cause::Provider,
                 };
                 Output::Error {
@@ -167,20 +195,14 @@ fn decode_status(v: &mut Value) -> Option<Status> {
     Some(status)
 }
 
-fn encode_status(status: &Status) -> &'static str {
+fn encode_status(status: &Status) -> &str {
     match status {
         Status::Completed => "completed",
         Status::Cancelled | Status::Interrupted => "cancelled",
         Status::Filtered => "incomplete",
-        Status::Failed => "failed",
         Status::Native { native, fallback } => {
-            match native.value::<Key>().and_then(Value::as_str) {
-                Some("incomplete") => "incomplete",
-                Some("completed") => "completed",
-                Some("cancelled") => "cancelled",
-                Some("failed") => "failed",
-                _ => encode_status(fallback),
-            }
+            let said = native.value::<Key>().and_then(Value::as_str);
+            said.unwrap_or_else(|| encode_status(fallback))
         }
         _ => "failed",
     }
@@ -338,8 +360,8 @@ impl Client {
             } => {
                 let mut body = json!({ "error": { "message": message } });
                 let fields = native.fields::<Key>();
-                crate::json::merge(&mut body, fields);
-                if body["error"]["type"].is_null() {
+                // Its own error keeps its fields; another's cause is its type.
+                if fields.is_empty() {
                     body["error"]["type"] = match cause {
                         Cause::Invalid | Cause::NothingToCancel => "invalid_request_error",
                         _ => "server_error",
