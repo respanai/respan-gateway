@@ -25,6 +25,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: None,
     binary_text: false,
     transcribes: true,
+    first_frame_auth: None,
 };
 
 /// Mistral's realtime transcription: a `GET` upgrade to a path ending in

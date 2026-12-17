@@ -29,6 +29,10 @@ a format per spec:
   converted to until a session names a format.
 - `MistralRealtime`, `mistral-realtime`: Mistral's realtime transcription, at
   `/audio/transcriptions/realtime` after `wss://api.mistral.ai/v1`.
+- `MetaRealtime`, `meta-realtime`: Meta's Muse Realtime Voice, at
+  `/voice/realtime` after `wss://api.meta.ai/v1`. Its provider ignores HTTP
+  `Authorization` and authenticates on the first JSON frame
+  (`authorization.access_token`), which its transport injects before sending.
 - `OpenAiLive`, `openai-live`: OpenAI's Live API, which its full-duplex
   Live models (`gpt-live-1`) speak, at `/live/sessions` after
   `wss://api.openai.com/v1`, with no query.
@@ -117,7 +121,7 @@ Phonic did not say is made up, and not written to its own client. A
 `config`'s own tools and push to talk, `say`, `generate_reply` and the rest
 stay native.
 
-`OpenAiRealtime`, `GeminiLive`, `GeminiLiveInteractions`, `OpenAiLive` and `PhonicSts` write each other's events
+`OpenAiRealtime`, `GeminiLive`, `GeminiLiveInteractions`, `MetaRealtime`, `OpenAiLive` and `PhonicSts` write each other's events
 too: see [Translation](#translation).
 
 Plugins filter events with `cx.filter(|e: &mut Output| ..)` (client edge)
@@ -199,6 +203,23 @@ What one spec has and the other has not is emulated, dropped or refused:
   and whole transcripts of the user's are not written; text is refused. Gemini
   sends a session with a duplex model (`gemini-live-duplex-`) to this API, any
   other to the Live API unless its client speaks this one to `gemini-live-1`.
+- To Meta: the session is created before its handshake, and Meta's
+  `session.created` acknowledges it; a later session is acknowledged, what it
+  changes dropped, as the handshake fixes the session. The user's audio is
+  converted to 24 kHz PCM, the one format Meta takes. A voice is kept only from
+  a Meta client, as another format's names another vendor's. A VAD's silence is
+  the nearest of the delays Meta takes (200 to 1000 ms, by 200). With turns the
+  client ends, Meta answers each commit, and the response asked for right
+  after it is dropped, as Meta ignores one that comes so soon. A system
+  message is a developer instruction. A commit under its voice detection, other
+  VAD tuning and a response's own settings are dropped. A transcription, text
+  output, tools and their answers, and any other message are refused.
+- From Meta: its wall-clock seconds since `session.created` are told at each
+  event but audio, and at its end; its delegations, and the whole transcript
+  of a user's turn it has begun to answer, are not told to another format's
+  client. An error of its key is the provider's, not the client's.
+  To a Meta client, the first session told of is its `session.created`, and
+  usage is not written; text and tools' calls are refused.
 - To Phonic: the session is fixed at its `config`, each audio format the
   client's if it takes it, else 44.1 kHz PCM; a later session is
   acknowledged, what it changes dropped. Audio is sent in chunks of at most 40 ms, the

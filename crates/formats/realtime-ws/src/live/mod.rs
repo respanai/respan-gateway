@@ -28,6 +28,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: None,
     binary_text: false,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// OpenAI's Live API, which its full-duplex Live models (`gpt-live-1`)

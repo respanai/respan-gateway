@@ -47,6 +47,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: Some("realtime"),
     binary_text: false,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// OpenAI Realtime: a `GET` upgrade to a path ending in `/realtime`, and a
