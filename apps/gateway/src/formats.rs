@@ -16,9 +16,10 @@ use respan_gateway_core::{Fault, Format, Gateway};
 use respan_gateway_decision as decision;
 use respan_gateway_decision_http::{Decisions, GeminiDecisions, OpenAiDecisions};
 use respan_gateway_http::{ClientIo, ProviderIo, raw::Original};
-use respan_gateway_media::{embedding, image, segmentation, speech, transcription, video};
+use respan_gateway_media::{embedding, image, rerank, segmentation, speech, transcription, video};
 use respan_gateway_media_http::bedrock::{BedrockEmbeddings, BedrockImages};
 use respan_gateway_media_http::bfl::{BflImages, BflVideos};
+use respan_gateway_media_http::cohere::CohereRerank;
 use respan_gateway_media_http::dashscope::{
     DashScopeImages, DashScopeSpeech, DashScopeTranscriptions, DashScopeVideos,
 };
@@ -57,6 +58,7 @@ pub mod kind {
     pub const SPEECH: &str = "speech";
     pub const VIDEO: &str = "video";
     pub const EMBEDDING: &str = "embedding";
+    pub const RERANK: &str = "rerank";
     pub const DECISION: &str = "decision";
     pub const SEGMENTATION: &str = "segmentation";
     /// MCP: tools and resources over streamable HTTP, served by the `mcp`
@@ -64,12 +66,13 @@ pub mod kind {
     pub const MCP: &str = "mcp";
     /// The kinds of one request and its answer, whose client formats are
     /// served by default once a provider speaks the kind.
-    pub const ONE_SHOT: [&str; 7] = [
+    pub const ONE_SHOT: [&str; 8] = [
         IMAGE,
         TRANSCRIPTION,
         SPEECH,
         VIDEO,
         EMBEDDING,
+        RERANK,
         DECISION,
         SEGMENTATION,
     ];
@@ -230,6 +233,7 @@ mod endpoints {
     ];
     pub const SPEECH: &[&str] = &["POST /v1/audio/speech"];
     pub const EMBEDDINGS: &[&str] = &["POST /v1/embeddings"];
+    pub const RERANK: &[&str] = &["POST /v1/rerank", "POST /v2/rerank"];
     pub const EMBED_CONTENT: &[&str] = &[
         "POST /v1beta/models/{model}:embedContent",
         "POST /v1beta/models/{model}:batchEmbedContents",
@@ -286,6 +290,8 @@ pub fn formats() -> Vec<KnownFormat> {
             embedding::Input::model,
             embedding::Input::set_model,
         )),
+        KnownFormat::of(kind::RERANK, endpoints::RERANK, CohereRerank)
+            .model(Model::of(rerank::Input::model, rerank::Input::set_model)),
         KnownFormat::of(kind::CHAT, endpoints::MESSAGES, AnthropicMessages).model(chat()),
         KnownFormat::of(kind::CHAT, endpoints::GENERATE_CONTENT, GeminiGenerate).model(chat()),
         KnownFormat::provider_only(kind::CHAT, &BedrockConverse),

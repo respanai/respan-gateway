@@ -3,6 +3,7 @@
 //! an `Output` out, in a module of its name.
 //!
 //! - [`embedding`]: vectors for texts and media.
+//! - [`rerank`]: documents ordered by how relevant each is to a query.
 //! - [`image`]: images generated from a prompt, or edits of source images.
 //! - [`segmentation`]: the objects of an image or a video, each a box and a
 //!   mask.
@@ -24,6 +25,7 @@
 
 pub mod embedding;
 pub mod image;
+pub mod rerank;
 pub mod segmentation;
 pub mod speech;
 pub mod transcription;
