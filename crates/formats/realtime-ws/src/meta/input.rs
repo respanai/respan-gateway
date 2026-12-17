@@ -312,7 +312,12 @@ impl Provider {
         if let Some(Turns::Server(vad)) = &mut s.turns {
             vad.silence_ms = vad.silence_ms.map(session::snap_delay);
         }
-        let v = session::encode_handshake(&s);
+        let mut v = session::encode_handshake(&s);
+        // The response another format's client asks for after its commit is
+        // dropped, so Meta must answer the commit.
+        if self.manual && !self.voiced {
+            json::set(&mut v, session::CREATE_RESPONSE, true.into());
+        }
         self.started = true;
         *self.applied.lock() = Some(s);
         Ok(v)

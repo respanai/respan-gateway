@@ -183,6 +183,10 @@ fn vad_delay_snaps_and_manual_turns_allow_commit() {
         frames[0]["session"]["audio"]["input"]["turn_detection"]["vad_settings"]["type"],
         "manual_endpointing"
     );
+    assert_eq!(
+        frames[0]["session"]["audio"]["input"]["turn_detection"]["create_response"],
+        true
+    );
     // Meta answers the commit, so the response asked for after it is dropped,
     // and the next is not.
     let sent: Vec<_> = frames[1..].iter().map(|v| &v["type"]).collect();

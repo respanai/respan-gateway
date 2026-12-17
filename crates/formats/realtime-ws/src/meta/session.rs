@@ -15,6 +15,14 @@ const INSTRUCTIONS: &[&str] = &["session", "instructions"];
 const VOICE: &[&str] = &["session", "audio", "output", "voice"];
 const INPUT_FORMAT: &[&str] = &["session", "audio", "input", "format"];
 const OUTPUT_FORMAT: &[&str] = &["session", "audio", "output", "format"];
+/// Whether Meta answers each turn itself, or waits for `response.create`.
+pub(super) const CREATE_RESPONSE: &[&str] = &[
+    "session",
+    "audio",
+    "input",
+    "turn_detection",
+    "create_response",
+];
 const VAD: &[&str] = &[
     "session",
     "audio",

@@ -1446,7 +1446,7 @@ async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
 }
 
 #[tokio::test]
-async fn a_meta_realtime_session_injects_first_frame_auth_and_tracks_duration() {
+async fn a_meta_realtime_session_takes_its_key_in_its_first_frame() {
     use futures::{SinkExt, StreamExt};
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
