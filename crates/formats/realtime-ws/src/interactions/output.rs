@@ -82,8 +82,13 @@ impl Provider {
                     .and_then(Value::as_str)
                     .and_then(|id| self.streams.get(id).copied())
                     .unwrap_or(DEFAULT_OUTPUT);
-                let is_silence = data.iter().all(|b| *b == 0);
-                if !is_silence && !self.response_open {
+                // Its audio never pauses: quiet between responses is part of
+                // none, so it stays the Live Interactions API's.
+                if !self.response_open && !audible(&data) {
+                    out.push(Output::Native(Native::json::<Key>(v)));
+                    return;
+                }
+                if !self.response_open {
                     self.response_open = true;
                     out.push(Output::ResponseStart {
                         native: Native::own::<Key>(),
@@ -199,6 +204,10 @@ impl Provider {
                 out.push(Output::Native(Native::json::<Key>(v)));
             }
             "interaction.status_update" => {
+                // Before the response's end, which its client writes it in.
+                if let Some(u) = v.get("usage") {
+                    self.emit_cumulative_usage(u, out);
+                }
                 let status = v.get("status").and_then(Value::as_str);
                 match status {
                     Some("in_progress") if !self.response_open => {
@@ -215,9 +224,6 @@ impl Provider {
                         });
                     }
                     _ => {}
-                }
-                if let Some(u) = v.get("usage") {
-                    self.emit_cumulative_usage(u, out);
                 }
                 out.push(Output::Native(Native::json::<Key>(v)));
             }
@@ -281,6 +287,16 @@ impl Provider {
             }
         }
     }
+}
+
+/// The peak from which a sample is speech. A duplex model's quiet is noise,
+/// not zeros: peaks up to 194 were measured, and of thousands in speech.
+const AUDIBLE: u16 = 512;
+
+/// Whether 16-bit PCM `data` has speech in it.
+fn audible(data: &[u8]) -> bool {
+    let (samples, _) = data.as_chunks::<2>();
+    (samples.iter()).any(|s| i16::from_le_bytes(*s).unsigned_abs() >= AUDIBLE)
 }
 
 fn unpack(v: Value) -> Vec<Value> {
@@ -507,8 +523,13 @@ impl Client {
                     out.push(v);
                 }
             }
-            Output::ResponseDone { native, .. } => {
+            Output::ResponseDone { status, native } => {
                 if native.value::<Key>().is_none() {
+                    // Another format's interruption, at which the client
+                    // drops the audio it has yet to play.
+                    if *status == Status::Interrupted {
+                        out.push(json!({"event_type": "output.interrupted"}));
+                    }
                     if let Some(tid) = self.user_transcript_id.take() {
                         out.push(json!({
                             "event_type": "output.transcript.stop",

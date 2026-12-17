@@ -97,6 +97,9 @@ pub(super) fn encode_update(s: &Session) -> Value {
         v["system_instruction"] = instructions.as_str().into();
     }
     encode_tools(s, &mut v);
+    if v.get("tools").is_none() && s.tools.is_some() {
+        v["tools"] = json!([]);
+    }
     let mut own = s.native.fields::<Key>().clone();
     own.remove("tools");
     own.remove("event_type");
@@ -136,7 +139,7 @@ pub(super) fn parse_mime(mime: &str) -> Option<AudioFormat> {
 }
 
 fn format_string(f: &AudioFormat) -> Option<Value> {
-    matches!((f.encoding, f.rate), (Encoding::Pcm16, 16_000 | 24_000)).then(|| format_value(*f))
+    (f.encoding == Encoding::Pcm16).then(|| format_value(*f))
 }
 
 fn format_value(f: AudioFormat) -> Value {
@@ -144,9 +147,11 @@ fn format_value(f: AudioFormat) -> Value {
 }
 
 /// Extract custom function tools from `v["tools"]`, leaving non-function tools
-/// (e.g. `{"type": "google_search"}`) in `v["tools"]`.
+/// (e.g. `{"type": "google_search"}`) in `v["tools"]`. An empty list, which
+/// takes the tools away, is `Some` of none.
 fn extract_tools(v: &mut Value) -> Option<Vec<Tool>> {
     let arr = v.get_mut("tools")?.as_array_mut()?;
+    let cleared = arr.is_empty();
     let mut decoded = Vec::new();
     let mut kept = Vec::new();
     for item in arr.drain(..) {
@@ -163,7 +168,7 @@ fn extract_tools(v: &mut Value) -> Option<Vec<Tool>> {
     } else {
         *arr = kept;
     }
-    (!decoded.is_empty()).then_some(decoded)
+    (cleared || !decoded.is_empty()).then_some(decoded)
 }
 
 fn decode_tool(v: &Value) -> Option<Tool> {

@@ -123,7 +123,7 @@ impl Provider {
         match event {
             Input::Session(s) if !self.started => self.start(s).map(Some),
             Input::Session(s) => self.update(s),
-            _ if !self.started => Err(Fault::internal(
+            _ if !self.started => Err(Fault::bad_request(
                 "a Live Interactions session begins with its interaction.create",
             )),
             Input::Audio { audio, native } => {

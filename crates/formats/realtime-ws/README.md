@@ -180,6 +180,22 @@ What one spec has and the other has not is emulated, dropped or refused:
   turns, responses, token usage and whole transcripts are not written;
   text and tools' calls are refused. OpenAI sends a session with a Live
   model (`gpt-live-` and a version) to its Live API, any other to Realtime.
+- To Gemini Live Interactions: the session is created before its
+  `interaction.create`, which fixes it: a later session is acknowledged, what
+  it changes dropped, but a Live Interactions client's own update. The
+  user's audio is converted to 16 kHz PCM, unless it is 24 kHz PCM for a model
+  that is not duplex. A voice is kept only from a Live Interactions client. A commit, a `response.create` and a
+  `response.cancel` are dropped, as it answers by its own voice detection and
+  its one cancel ends the whole interaction. A transcription, text output and,
+  to a duplex model, turns the client ends and messages are refused. Its audio
+  never pauses: silence between responses is not written to another format's
+  client.
+- From Gemini Live Interactions: the first session told of is its
+  `interaction.created`; transcripts are told in `output.transcript.*`, an
+  interrupted response as `output.interrupted`, and usage, responses' starts
+  and whole transcripts of the user's are not written; text is refused. Gemini
+  sends a session with a duplex model (`gemini-live-duplex-`) to this API, any
+  other to the Live API unless its client speaks this one to `gemini-live-1`.
 - To Phonic: the session is fixed at its `config`, each audio format the
   client's if it takes it, else 44.1 kHz PCM; a later session is
   acknowledged, what it changes dropped. Audio is sent in chunks of at most 40 ms, the

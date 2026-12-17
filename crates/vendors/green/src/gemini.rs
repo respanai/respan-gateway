@@ -56,13 +56,13 @@ pub const VENDOR: Vendor = Vendor {
 
 /// Whether `model` runs exclusively on the Live Interactions API
 /// (`gemini-live-duplex-*`).
-pub fn is_live_interactions_only(model: &str) -> bool {
+fn is_live_interactions_only(model: &str) -> bool {
     model.starts_with("gemini-live-duplex-")
 }
 
 /// Whether `model` accepts Live Interactions sessions (`gemini-live-duplex-*`
 /// and `gemini-live-1`).
-pub fn supports_live_interactions(model: &str) -> bool {
+fn supports_live_interactions(model: &str) -> bool {
     is_live_interactions_only(model) || model == "gemini-live-1"
 }
 
