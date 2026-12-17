@@ -31,8 +31,8 @@ use respan_gateway_media_http::vidu::ViduVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
 use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_realtime_ws::{
-    DashScopeLive, GeminiLive, GeminiLiveInteractions, MistralRealtime, OpenAiLive, OpenAiRealtime,
-    OpenAiRealtimeBeta, PhonicSts,
+    DashScopeLive, GeminiLive, GeminiLiveInteractions, MetaRealtime, MistralRealtime, OpenAiLive,
+    OpenAiRealtime, OpenAiRealtimeBeta, PhonicSts,
 };
 
 use crate::{Upstream, Vendor};
@@ -52,6 +52,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &GeminiLive,
     &GeminiLiveInteractions,
     &MistralRealtime,
+    &MetaRealtime,
     &PhonicSts,
     &OpenAiImages,
     &OpenAiTranscriptions,

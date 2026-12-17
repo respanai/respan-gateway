@@ -14,6 +14,7 @@ export type RealtimeApiId =
   | "gemini-live"
   | "gemini-live-interactions"
   | "mistral-realtime"
+  | "meta-realtime"
   | "phonic-sts";
 
 /** A message a client sends, as the API has it. */
@@ -509,11 +510,115 @@ export const phonicSts: RealtimeApi = {
   },
 };
 
+const META_PATH = "/v1/voice/realtime";
+
+/**
+ * Meta Muse Realtime Voice, at `/v1/voice/realtime`, its model on `?model=`
+ * and the gateway key on `?key=`. Every frame after the opening handshake
+ * wraps its payload in `{ type, message }`.
+ */
+export const metaRealtime: RealtimeApi = {
+  id: "meta-realtime",
+  label: "Meta Realtime",
+  path: META_PATH,
+  endpoint: META_PATH,
+  url: (model, key, location) => {
+    const query = new URLSearchParams({ model });
+    if (key) query.set("key", key);
+    return socketUrl(location, `${META_PATH}?${query}`);
+  },
+  protocols: () => [],
+  modes: ["conversation"],
+  opening: (model) => [
+    {
+      model,
+      session: {
+        audio: {
+          input: { format: { type: "audio/pcm", rate: REALTIME_RATE } },
+          output: { format: { type: "audio/pcm", rate: REALTIME_RATE } },
+        },
+      },
+    },
+  ],
+  audio: (audio) => ({
+    type: "input_audio_buffer.append",
+    message: { type: "input_audio_buffer.append", audio },
+  }),
+  cancel: {
+    type: "response.cancel",
+    message: { type: "response.cancel" },
+  },
+  reader: () => {
+    let turn = 0;
+    return (message) => {
+      const outer = message as Json;
+      const m = ((outer.message as Json | undefined) ?? outer) as Json;
+      const kind = String(m.type ?? outer.type ?? "");
+      const itemId = (fallback: string) => (typeof m.item_id === "string" && m.item_id ? m.item_id : fallback);
+      switch (kind) {
+        case "input_audio_buffer.speech_started":
+          return [
+            { type: "input_audio_buffer.speech_started" },
+            { type: "conversation.item.created", item: { id: itemId(`user-${turn}`), role: "user" } },
+          ];
+        case "input_audio_buffer.speech_stopped":
+          return [{ type: "input_audio_buffer.speech_stopped" }];
+        case "conversation.item.input_audio_transcription.delta":
+          return [
+            {
+              type: "conversation.item.input_audio_transcription.delta",
+              item_id: itemId(`user-${turn}`),
+              delta: String(m.delta ?? ""),
+            },
+          ];
+        case "conversation.item.input_audio_transcription.completed":
+          return [
+            {
+              type: "conversation.item.input_audio_transcription.completed",
+              item_id: itemId(`user-${turn}`),
+              transcript: String(m.transcript ?? ""),
+            },
+          ];
+        case "response.output_item.added": {
+          const id = typeof m.item?.id === "string" && m.item.id ? m.item.id : `model-${turn}`;
+          return [{ type: "conversation.item.created", item: { id, role: "assistant" } }];
+        }
+        case "response.output_audio.delta":
+          return [
+            {
+              type: "response.output_audio.delta",
+              item_id: itemId(`model-${turn}`),
+              content_index: Number(m.content_index ?? 0),
+              delta: String(m.delta ?? ""),
+            },
+          ];
+        case "response.output_audio_transcript.delta":
+          return [
+            {
+              type: "response.output_audio_transcript.delta",
+              item_id: itemId(`model-${turn}`),
+              delta: String(m.delta ?? ""),
+            },
+          ];
+        case "response.done": {
+          turn += 1;
+          return [{ type: "response.done", response: { status: String(m.response?.status ?? "completed") } }];
+        }
+        case "error":
+          return [{ type: "error", error: { message: String(m.error?.message ?? "") } }];
+        default:
+          return [];
+      }
+    };
+  },
+};
+
 export const realtimeApis: RealtimeApi[] = [
   openaiRealtime,
   openaiLive,
   geminiLive,
   geminiLiveInteractions,
   mistralRealtime,
+  metaRealtime,
   phonicSts,
 ];

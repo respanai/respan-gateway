@@ -29,6 +29,10 @@ a format per spec:
   converted to until a session names a format.
 - `MistralRealtime`, `mistral-realtime`: Mistral's realtime transcription, at
   `/audio/transcriptions/realtime` after `wss://api.mistral.ai/v1`.
+- `MetaRealtime`, `meta-realtime`: Meta's Muse Realtime Voice, at
+  `/voice/realtime` after `wss://api.meta.ai/v1`. Its provider ignores HTTP
+  `Authorization` and authenticates on the first JSON frame
+  (`authorization.access_token`), which its transport injects before sending.
 - `OpenAiLive`, `openai-live`: OpenAI's Live API, which its full-duplex
   Live models (`gpt-live-1`) speak, at `/live/sessions` after
   `wss://api.openai.com/v1`, with no query.
@@ -117,7 +121,7 @@ Phonic did not say is made up, and not written to its own client. A
 `config`'s own tools and push to talk, `say`, `generate_reply` and the rest
 stay native.
 
-`OpenAiRealtime`, `GeminiLive`, `GeminiLiveInteractions`, `OpenAiLive` and `PhonicSts` write each other's events
+`OpenAiRealtime`, `GeminiLive`, `GeminiLiveInteractions`, `MetaRealtime`, `OpenAiLive` and `PhonicSts` write each other's events
 too: see [Translation](#translation).
 
 Plugins filter events with `cx.filter(|e: &mut Output| ..)` (client edge)
@@ -199,6 +203,22 @@ What one spec has and the other has not is emulated, dropped or refused:
   and whole transcripts of the user's are not written; text is refused. Gemini
   sends a session with a duplex model (`gemini-live-duplex-`) to this API, any
   other to the Live API unless its client speaks this one to `gemini-live-1`.
+- To Meta: for another format's client, the session is created before its
+  handshake (as an OpenAI client waits to hear) and Meta's `session.created`
+  acknowledges it as `session.updated`. The session's configuration is fixed at
+  its opening JSON frame (with `authorization.access_token`); a later session
+  is acknowledged, what it changes dropped. Its PCM is 24 kHz both ways, so another client's audio is resampled to
+  24 kHz and G.711 is decoded. `NativeVad` snaps `endpointing_delay_ms` to
+  `{200, 400, 600, 800, 1000}` ms (default `600`). A commit under server VAD
+  is dropped, and developer instructions map to `conversation.item.create`
+  (`type: "instruction", role: "developer"`). Transcriptions, text output,
+  tools, tool answers, non-system messages and a response override are refused.
+- From Meta: `session.created` opens the session; wall-clock elapsed seconds
+  from `session.created` are emitted as `Seconds` on each non-audio frame and at
+  close; `response.created`, `response.output_audio.delta`,
+  `response.output_audio_transcript.delta/done`, user/model speech turns and
+  `response.done` map to the kind, while `delegation` and `commentary` items
+  stay native.
 - To Phonic: the session is fixed at its `config`, each audio format the
   client's if it takes it, else 44.1 kHz PCM; a later session is
   acknowledged, what it changes dropped. Audio is sent in chunks of at most 40 ms, the

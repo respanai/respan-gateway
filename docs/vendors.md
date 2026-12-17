@@ -190,7 +190,9 @@ transcription, the key a bearer token and the model at `?model=`, which
 transcribes for an OpenAI Realtime transcription as its own clients
 transcribe with OpenAI's and Gemini's models; `wss://api.phonic.ai/v1` for `phonic-sts`:
 Phonic's speech-to-speech, which its models such as `phonic-1` speak, the
-key a bearer token and the model in its `config`.
+key a bearer token and the model in its `config`, and `wss://api.meta.ai/v1`
+for `meta-realtime`: Meta's Muse Realtime Voice at `/voice/realtime`, taking its
+key in the first frame's `authorization.access_token`.
 A provider that still speaks OpenAI Realtime's beta protocol takes
 `openai-realtime-beta` and its own `wss://` base URL, such as
 `wss://api.stepfun.ai/v1`: the key a bearer token and the model at
@@ -270,7 +272,10 @@ not OpenAI's string, and end `cancelled` or `expired`, read as `failed`.
 Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`),
 `meta-videos` (video generation at `/videos`), and `meta-segmentations`
 (its Segment Anything models at `/responses`) take its API with the
-version, `https://api.meta.ai/v1`, the key a bearer token.
+version, `https://api.meta.ai/v1`, the key a bearer token. Its
+`meta-realtime` (Muse Realtime Voice at `/voice/realtime`) uses
+`wss://api.meta.ai/v1`, ignores HTTP `Authorization`, and sends the key in the
+opening JSON frame's `authorization.access_token`.
 
 Respan's formats sit under one API, `https://api.respan.ai/api`:
 `openai-chat` and `openai-responses` at it, `anthropic-messages` at

@@ -43,6 +43,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: None,
     binary_text: true,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// Gemini Live Interactions API (`gemini-live-duplex-1` and `gemini-live-1`):
