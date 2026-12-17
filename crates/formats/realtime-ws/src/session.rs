@@ -31,9 +31,10 @@ pub(crate) fn say() -> (Say, Said) {
 
 /// Every spec of the crate: what a client's upgrade request is matched
 /// against.
-pub(crate) const SPECS: [&Spec; 5] = [
+pub(crate) const SPECS: [&Spec; 6] = [
     &crate::openai::SPEC,
     &crate::gemini::SPEC,
+    &crate::interactions::SPEC,
     &crate::mistral::SPEC,
     &crate::live::SPEC,
     &crate::phonic::SPEC,

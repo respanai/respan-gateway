@@ -11,6 +11,11 @@ a format per spec:
   `/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
   after `wss://generativelanguage.googleapis.com`. Its server sends JSON in
   binary frames, which its transport takes as text.
+- `GeminiLiveInteractions`, `gemini-live-interactions`: at
+  `/interactions/live` after `wss://generativelanguage.googleapis.com/v1beta`,
+  the Live Interactions API spoken by `gemini-live-duplex-1` and
+  `gemini-live-1`. Its server sends JSON in binary frames, which its
+  transport takes as text.
 - `OpenAiRealtimeBeta`, `openai-realtime-beta`: OpenAI Realtime's beta
   protocol, which providers that adopted it before GA still speak, sent to
   `/realtime` after the provider's base URL. It is no client's format: GA
@@ -85,6 +90,17 @@ ways, both transcripts and errors. Its usage, the session's seconds so far,
 is `Seconds` beyond the last, beside the event, which stays native, as
 delegation and the rest do. It is full duplex: no turns or responses.
 
+`GeminiLiveInteractions` does the same for Google's Live Interactions API:
+`interaction.create` (its model, `store: false`, instructions, function tools,
+voice and input audio rate), `interaction.update`, audio both ways (16 kHz
+PCM in, 24 kHz PCM out), `output.transcript.*`, `function_call` /
+`function_result`, `output.interrupted`, token deltas (`usage_update` and
+cumulative fields on `interaction.status_update` / `interaction.completed` /
+`interaction.cancelled`), billed seconds (`Output::Seconds` from
+`total_audio_seconds` and `total_audio_video_seconds`), and errors.
+Video frames (`input.video.append`), `step.*`, `interaction.requires_reconnection`,
+and session lifecycle events stay native.
+
 `PhonicSts` does the same for Phonic's speech-to-speech: its `config` (its
 model, system prompt, voice and both audio formats), audio both ways, its
 tools' calls (`tool_call`) and answers (`tool_call_output`), the
@@ -101,7 +117,7 @@ Phonic did not say is made up, and not written to its own client. A
 `config`'s own tools and push to talk, `say`, `generate_reply` and the rest
 stay native.
 
-`OpenAiRealtime`, `GeminiLive`, `OpenAiLive` and `PhonicSts` write each other's events
+`OpenAiRealtime`, `GeminiLive`, `GeminiLiveInteractions`, `OpenAiLive` and `PhonicSts` write each other's events
 too: see [Translation](#translation).
 
 Plugins filter events with `cx.filter(|e: &mut Output| ..)` (client edge)

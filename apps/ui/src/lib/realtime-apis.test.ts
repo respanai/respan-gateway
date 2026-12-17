@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 import { initialRealtime, realtimeReducer, type RealtimeState } from "./realtime";
 import type { ServedFormat } from "./api";
 import { servedApis } from "./playground-apis";
-import { geminiLive, mistralRealtime, openaiLive, phonicSts, realtimeApis } from "./realtime-apis";
+import {
+  geminiLive,
+  geminiLiveInteractions,
+  mistralRealtime,
+  openaiLive,
+  phonicSts,
+  realtimeApis,
+} from "./realtime-apis";
 
 /** The state a session reaches from Gemini Live's `messages`, as the page reads them. */
 function geminiSession(...messages: unknown[]): RealtimeState {
@@ -99,6 +106,53 @@ describe("Gemini Live", () => {
     expect(read({ usageMetadata: { totalTokenCount: 3 } })).toEqual([]);
     const thought = read({ serverContent: { modelTurn: { parts: [{ text: "planning", thought: true }] } } });
     expect(thought.some((e) => e.type === "response.output_text.delta")).toBe(false);
+  });
+});
+
+describe("Gemini Live Interactions", () => {
+  it("opens with interaction.create and streams input.audio.append", () => {
+    const url = new URL(
+      geminiLiveInteractions.url("gemini-live-duplex-1", "sk-1", { protocol: "https:", host: "gw.test" }, "conversation"),
+    );
+    expect([url.pathname, url.searchParams.get("model"), url.searchParams.get("key")]).toEqual([
+      "/v1/interactions/live",
+      "gemini-live-duplex-1",
+      "sk-1",
+    ]);
+    expect(geminiLiveInteractions.opening("gemini-live-duplex-1", "conversation")).toEqual([
+      {
+        event_type: "interaction.create",
+        model: "gemini-live-duplex-1",
+        store: false,
+        generation_config: { audio_config: { input_stream: "audio/pcm;rate=24000" } },
+      },
+    ]);
+    expect(geminiLiveInteractions.audio("AAAA")).toEqual({
+      event_type: "input.audio.append",
+      data: "AAAA",
+    });
+  });
+
+  it("reads transcripts and non-silent audio into lines", () => {
+    const read = geminiLiveInteractions.reader();
+    const state = [
+      { event_type: "output.audio.append", data: "AAAA" },
+      { event_type: "output.transcript.start", transcript_id: "t0", source: "user" },
+      { event_type: "output.transcript.delta", transcript_id: "t0", transcription_type: "final", text: "Hello" },
+      { event_type: "output.transcript.start", transcript_id: "t1", source: "model" },
+      { event_type: "output.transcript.delta", transcript_id: "t1", transcription_type: "interim", text: "Hi" },
+      { event_type: "output.transcript.delta", transcript_id: "t1", transcription_type: "final", text: "Hi there!" },
+      { event_type: "interaction.status_update", status: "idle" },
+    ]
+      .flatMap((m) => read(m))
+      .reduce<RealtimeState>((s, event) => realtimeReducer(s, { type: "event", event }), {
+        ...initialRealtime,
+        phase: "live",
+      });
+    expect(lines(state)).toEqual([
+      { role: "user", text: "Hello", done: false, interrupted: false },
+      { role: "assistant", text: "Hi there!", done: true, interrupted: false },
+    ]);
   });
 });
 
