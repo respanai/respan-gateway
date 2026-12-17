@@ -279,7 +279,7 @@ each one is in one place, so you don't have to dig through each tool's docs.
 <tr><td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/vendors/elevenlabs-dark.svg"><img src="docs/assets/vendors/elevenlabs.svg" width="20" height="20" align="absmiddle" alt=""></picture>&nbsp;ElevenLabs</td></tr>
 <tr><td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/vendors/vidu-dark.svg"><img src="docs/assets/vendors/vidu.svg" width="20" height="20" align="absmiddle" alt=""></picture>&nbsp;Vidu</td></tr>
 <tr><td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/vendors/runway-dark.svg"><img src="docs/assets/vendors/runway.svg" width="20" height="20" align="absmiddle" alt=""></picture>&nbsp;Runway</td></tr>
-<tr><td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/vendors/ideogram-dark.svg"><img src="docs/assets/vendors/ideogram.svg" width="20" height="20" align="absmiddle" alt=""></picture>&nbsp;Ideogram</td><td>Subquadratic</td></tr>
+<tr><td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/vendors/ideogram-dark.svg"><img src="docs/assets/vendors/ideogram.svg" width="20" height="20" align="absmiddle" alt=""></picture>&nbsp;Ideogram</td><td>Subquadratic</td><td>IteraCompute</td></tr>
 </table>
 
 **Tools**: any MCP server, plus 14 built-in tool vendors any model can use. [All tools →](docs/tool-vendors.md)
