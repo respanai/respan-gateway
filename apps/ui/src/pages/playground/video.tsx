@@ -31,14 +31,15 @@ interface Created {
   answer: Json;
 }
 
-/** The job `created` made, polled until done, and its video once it is. */
+/** A created job, polled while unfinished, and its video once complete. */
 function useVideoJob(created: Created | undefined) {
   const api = created?.api;
   const first = created && created.api.read(created.answer);
+  const pending = done(first) ? undefined : first;
   const job = useQuery({
-    queryKey: ["video", api?.id, first?.id],
-    queryFn: ({ signal }) => getJson<Json>(api!.poll(first!, created!.answer), signal),
-    enabled: !!first,
+    queryKey: ["video", api?.id, pending?.id],
+    queryFn: ({ signal }) => getJson<Json>(api!.poll(pending!, created!.answer), signal),
+    enabled: !!pending,
     // A failing poll (a 404 after a restart, say) is final: stop asking.
     refetchInterval: (q) =>
       done(q.state.data && api?.read(q.state.data)) || q.state.error ? false : POLL_MS,
