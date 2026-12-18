@@ -98,16 +98,21 @@ describe("TranscribeTab", () => {
 });
 
 describe("SpeechTab", () => {
-  it("sends the text and offers the audio it gets back", async () => {
+  it.each([
+    ["audio/mpeg", "mp3"],
+    ["audio/wav", "wav"],
+    ["application/octet-stream", "mp3"],
+  ])("labels and downloads %s speech as %s", async (contentType, expectedFormat) => {
     const calls = serve({
       "GET /v1/models": models,
       "POST /v1/audio/speech": () =>
-        new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "audio/mpeg" } }),
+        new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": contentType } }),
     });
     renderApp(<SpeechTab />);
     await userEvent.type(screen.getByLabelText("Text"), "Hello from the gateway.");
     await userEvent.click(screen.getByRole("button", { name: "Speak" }));
-    expect(await screen.findByText("gpt-4o-mini-tts · mp3")).toBeInTheDocument();
+    expect(await screen.findByText(`gpt-4o-mini-tts · ${expectedFormat}`)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Download" })).toHaveAttribute("download", `speech.${expectedFormat}`);
     await waitFor(() => expect(screen.getByLabelText("Generated speech")).toBeInTheDocument());
     expect(sentJson(calls, "POST /v1/audio/speech")).toEqual({
       model: "gpt-4o-mini-tts",
