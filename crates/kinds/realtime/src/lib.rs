@@ -10,7 +10,7 @@
 //! its [`Output::Audio`], [`Output::Text`], [`Output::Transcript`] and
 //! [`Output::ToolCall`]s, then [`Output::ResponseDone`] with how it ended,
 //! [`Output::Usage`] among them; a provider that bills by duration says
-//! [`Output::Seconds`] instead. A user who speaks over the model barges in:
+//! [`Output::Duration`] instead. A user who speaks over the model barges in:
 //! [`Output::SpeechStarted`], and the response ends [`Status::Interrupted`].
 //!
 //! What the kind has no form for stays as its format has it ([`Native`],
@@ -376,11 +376,11 @@ pub enum Output {
     /// Usage the provider reports for a response, as an increment.
     // WARN: openai-live and phonic-sts bill by duration instead.
     Usage(Usage),
-    /// Seconds of the session the provider bills, as an increment, where it
+    /// Duration of the session the provider bills, as an increment, where it
     /// bills by duration rather than by token.
     // WARN: openai-realtime, gemini-live and mistral-realtime bill by token
     // instead.
-    Seconds(f64),
+    Duration(SessionDuration),
     /// The response ended.
     // WARN: mistral-realtime and openai-live have none.
     ResponseDone {
@@ -472,6 +472,62 @@ impl std::ops::AddAssign<&Usage> for Usage {
 
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, other: Usage) {
+        *self += &other;
+    }
+}
+
+/// Duration of a live session in mutually exclusive seconds, as an increment.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SessionDuration {
+    /// Active audio-only seconds.
+    pub audio: f64,
+    /// Active audio-and-video seconds.
+    pub audio_video: f64,
+    /// Idle standby seconds.
+    pub standby: f64,
+}
+
+impl SessionDuration {
+    /// An increment of `seconds` of active audio alone.
+    pub const fn audio(seconds: f64) -> Self {
+        Self {
+            audio: seconds,
+            audio_video: 0.0,
+            standby: 0.0,
+        }
+    }
+
+    /// An increment with explicit audio, audio-and-video, and standby seconds.
+    pub const fn new(audio: f64, audio_video: f64, standby: f64) -> Self {
+        Self {
+            audio,
+            audio_video,
+            standby,
+        }
+    }
+
+    /// Total seconds across all session states.
+    pub fn total(self) -> f64 {
+        self.audio + self.audio_video + self.standby
+    }
+
+    /// Whether every bucket is zero.
+    pub fn is_zero(self) -> bool {
+        self.audio == 0.0 && self.audio_video == 0.0 && self.standby == 0.0
+    }
+}
+
+impl std::ops::AddAssign<&SessionDuration> for SessionDuration {
+    fn add_assign(&mut self, other: &SessionDuration) {
+        self.audio += other.audio;
+        self.audio_video += other.audio_video;
+        self.standby += other.standby;
+    }
+}
+
+impl std::ops::AddAssign for SessionDuration {
+    fn add_assign(&mut self, other: SessionDuration) {
         *self += &other;
     }
 }

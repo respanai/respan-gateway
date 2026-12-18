@@ -36,7 +36,7 @@ pub(crate) const SPEC: Spec = Spec {
 /// to it after `wss://api.openai.com/v1`, with no query.
 ///
 /// Its session's start and updates, audio, transcripts and errors are the
-/// kind's; its usage, the session's seconds so far, is [`Output::Seconds`]
+/// kind's; its usage, the session's seconds so far, is [`Output::Duration`]
 /// beyond the last, beside the event; the rest stays native. Its client
 /// routes by `?model=`, as a Gemini Live client does; a call names the
 /// model routing chose, else that one, else the one its start names.

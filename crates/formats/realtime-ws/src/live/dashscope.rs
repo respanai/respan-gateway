@@ -39,7 +39,7 @@ const VOICE: &[&str] = &["audio", "output", "voice"];
 ///
 /// It hears PCM at 16 kHz, which the user's audio is converted to, and
 /// speaks it at 24 kHz; a session names neither format to it. Its usage,
-/// the session's seconds so far, is [`Output::Seconds`] beyond the last.
+/// the session's seconds so far, is [`Output::Duration`] beyond the last.
 /// The defaults it says at connect, before the session is started, are
 /// not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,7 +317,7 @@ mod tests {
         let seconds: Vec<f64> = events
             .iter()
             .filter_map(|e| match e {
-                Output::Seconds(s) => Some(*s),
+                Output::Duration(d) => Some(d.audio),
                 _ => None,
             })
             .collect();

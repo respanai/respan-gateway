@@ -91,7 +91,7 @@ them, so `clientContent` and `toolResponse` are written whole.
 `OpenAiLive` does the same for OpenAI's Live API: the session's start and
 updates (its model, instructions, voice and one audio format), audio both
 ways, both transcripts and errors. Its usage, the session's seconds so far,
-is `Seconds` beyond the last, beside the event, which stays native, as
+is `Duration` beyond the last, beside the event, which stays native, as
 delegation and the rest do. It is full duplex: no turns or responses.
 
 `GeminiLiveInteractions` does the same for Google's Live Interactions API:
@@ -100,8 +100,9 @@ voice and input audio rate), `interaction.update`, audio both ways (16 kHz
 PCM in, 24 kHz PCM out), `output.transcript.*`, `function_call` /
 `function_result`, `output.interrupted`, token deltas (`usage_update` and
 cumulative fields on `interaction.status_update` / `interaction.completed` /
-`interaction.cancelled`), billed seconds (`Output::Seconds` from
-`total_audio_seconds` and `total_audio_video_seconds`), and errors.
+`interaction.cancelled`), billed duration (`Output::Duration` from
+`total_audio_seconds`, `total_audio_video_seconds`, and `total_standby_seconds`),
+and errors.
 Video frames (`input.video.append`), `step.*`, `interaction.requires_reconnection`,
 and session lifecycle events stay native.
 
@@ -114,7 +115,7 @@ model's turns
 (`assistant_started_speaking`, `assistant_finished_speaking`,
 `interrupted_response`) and the transcript each audio chunk carries, and
 errors. It bills a conversation by its minutes and says no usage, so the
-seconds since its `conversation_created` are `Seconds` at each frame but
+seconds since its `conversation_created` are `Duration` at each frame but
 its audio, and at its end. A tool's call ends the response it is made in,
 and the audio after it begins another, so a response's start or end that
 Phonic did not say is made up, and not written to its own client. A

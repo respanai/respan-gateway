@@ -91,7 +91,7 @@ fn every_event_is_written_back_as_it_came() {
     let billed: Vec<f64> = events
         .iter()
         .filter_map(|e| match e {
-            Output::Seconds(s) => Some(*s),
+            Output::Duration(d) => Some(d.audio),
             _ => None,
         })
         .collect();

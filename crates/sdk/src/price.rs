@@ -17,9 +17,15 @@ pub struct Price {
     /// Of each input token written to a cache; `input` if unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<f64>,
-    /// Of each second of audio, as a transcription model may bill.
+    /// Of each second of audio, as a transcription or live model may bill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_second: Option<f64>,
+    /// Of each second of audio and video in a live session; `per_second` if unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_video_per_second: Option<f64>,
+    /// Of each second a live session spends in standby.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_per_second: Option<f64>,
 }
 
 impl Price {
@@ -32,6 +38,8 @@ impl Price {
             cached_input,
             cache_write: None,
             per_second: None,
+            audio_video_per_second: None,
+            standby_per_second: None,
         }
     }
 

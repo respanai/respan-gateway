@@ -126,6 +126,10 @@ impl Plugin for Pricing {
                         Some(rate) => (Usage::default(), seconds * rate),
                         None => return,
                     },
+                    Used::Duration(duration) => match charge_duration(&price, &duration) {
+                        Some(usd) => (Usage::default(), usd),
+                        None => return,
+                    },
                 };
                 let charge = Charge {
                     provider: provider.clone(),
@@ -144,9 +148,10 @@ impl Plugin for Pricing {
 pub enum Used {
     /// Tokens, as any kind reports them.
     Usage(Usage),
-    /// Seconds of audio, as a transcription's or a live session's provider
-    /// may bill.
+    /// Seconds of audio, as a transcription's provider may bill.
     Seconds(f64),
+    /// Duration of a live session across audio, audio-and-video, and standby.
+    Duration(realtime::SessionDuration),
 }
 
 /// An edge whose outputs can be read as they pass: a request's, as its
@@ -211,7 +216,7 @@ pub fn on_usage(edge: &mut impl Edge, into: Arc<dyn Fn(Used) + Send + Sync>) -> 
     })?;
     watch(edge, &into, |o: &realtime::Output| match o {
         realtime::Output::Usage(u) => used(&u.tokens),
-        realtime::Output::Seconds(seconds) => Some(Used::Seconds(*seconds)),
+        realtime::Output::Duration(duration) => Some(Used::Duration(*duration)),
         _ => None,
     })?;
     watch(edge, &into, |o: &decision::Output| match o {
@@ -234,6 +239,26 @@ pub fn charge(price: &Price, usage: &Usage) -> f64 {
         + written as f64 * price.cache_write.unwrap_or(price.input)
         + usage.output_tokens as f64 * price.output;
     dollars / 1e6
+}
+
+/// What `duration` of a live session cost at `price`, in US dollars; `None`
+/// when `price` sets no duration rate.
+pub fn charge_duration(price: &Price, duration: &realtime::SessionDuration) -> Option<f64> {
+    let audio_video = price.audio_video_per_second.or(price.per_second);
+    if price.per_second.is_none() && audio_video.is_none() && price.standby_per_second.is_none() {
+        return None;
+    }
+    let mut usd = 0.0;
+    if let Some(rate) = price.per_second {
+        usd += duration.audio * rate;
+    }
+    if let Some(rate) = audio_video {
+        usd += duration.audio_video * rate;
+    }
+    if let Some(rate) = price.standby_per_second {
+        usd += duration.standby * rate;
+    }
+    Some(usd)
 }
 
 /// Gives `into` each report `read` finds in `edge`'s outputs, if they are `T`.
@@ -303,5 +328,30 @@ mod tests {
         };
         let cost = charge(&price, &usage);
         assert!((cost - (0.5 * 2.0 + 0.2 * 0.5 + 0.3 * 2.5)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn session_duration_bills_audio_video_and_standby() {
+        let duration = realtime::SessionDuration::new(6.0, 4.0, 10.0);
+        let price = Price {
+            per_second: Some(0.0015),
+            audio_video_per_second: Some(0.00175),
+            standby_per_second: Some(0.0005),
+            ..Price::new(0.0, 0.0, None)
+        };
+        let cost = charge_duration(&price, &duration).expect("priced");
+        assert!((cost - (6.0 * 0.0015 + 4.0 * 0.00175 + 10.0 * 0.0005)).abs() < 1e-12);
+
+        let audio_only = Price {
+            per_second: Some(0.001),
+            ..Price::new(0.0, 0.0, None)
+        };
+        let fallback = charge_duration(&audio_only, &duration).expect("priced");
+        assert!((fallback - 10.0 * 0.001).abs() < 1e-12);
+
+        assert_eq!(
+            charge_duration(&Price::new(1.0, 2.0, None), &duration),
+            None
+        );
     }
 }
