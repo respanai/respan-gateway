@@ -5,7 +5,8 @@ export type RecorderState = "idle" | "recording" | "unsupported";
 
 /**
  * Records microphone audio with MediaRecorder; `onDone` gets the clip as a File.
- * While recording, `level` follows the input volume from 0 to 1.
+ * While recording, `level` follows the input volume from 0 to 1. A failed
+ * recording start releases the microphone and leaves the recorder idle.
  */
 export function useRecorder(onDone: (file: File) => void) {
   const supported = typeof window !== "undefined" && "MediaRecorder" in window;
@@ -56,20 +57,25 @@ export function useRecorder(onDone: (file: File) => void) {
       mic.getTracks().forEach((t) => t.stop());
       return;
     }
-    const rec = new MediaRecorder(mic);
-    const chunks: Blob[] = [];
-    rec.ondataavailable = (e) => chunks.push(e.data);
-    rec.onstop = () => {
+    try {
+      const rec = new MediaRecorder(mic);
+      const chunks: Blob[] = [];
+      rec.ondataavailable = (e) => chunks.push(e.data);
+      rec.onstop = () => {
+        mic.getTracks().forEach((t) => t.stop());
+        setStream(null);
+        recorder.current = null;
+        setState("idle");
+        const type = rec.mimeType || "audio/webm";
+        const ext = type.includes("ogg") ? "ogg" : type.includes("mp4") ? "m4a" : "webm";
+        done.current(new File(chunks, `recording.${ext}`, { type }));
+      };
+      rec.start();
+      recorder.current = rec;
+    } catch (error) {
       mic.getTracks().forEach((t) => t.stop());
-      setStream(null);
-      recorder.current = null;
-      setState("idle");
-      const type = rec.mimeType || "audio/webm";
-      const ext = type.includes("ogg") ? "ogg" : type.includes("mp4") ? "m4a" : "webm";
-      done.current(new File(chunks, `recording.${ext}`, { type }));
-    };
-    recorder.current = rec;
-    rec.start();
+      throw error;
+    }
     setStream(mic);
     setSeconds(0);
     setState("recording");
