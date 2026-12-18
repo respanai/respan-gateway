@@ -476,7 +476,10 @@ impl std::ops::AddAssign for Usage {
     }
 }
 
-/// Duration of a live session in mutually exclusive seconds, as an increment.
+/// Duration of a live session in disjoint, non-overlapping seconds per state.
+///
+/// Each second belongs to at most one state, so [`SessionDuration::total`]
+/// sums all three buckets.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct SessionDuration {

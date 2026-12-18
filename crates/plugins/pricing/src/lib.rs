@@ -242,10 +242,16 @@ pub fn charge(price: &Price, usage: &Usage) -> f64 {
 }
 
 /// What `duration` of a live session cost at `price`, in US dollars; `None`
-/// when `price` sets no duration rate.
+/// when `price` sets no duration rate or when `duration.audio > 0.0` without
+/// `per_second` (audio never falls back to the higher `audio_video_per_second`).
+/// Unset `audio_video_per_second` falls back to `per_second`; unset
+/// `standby_per_second` is unbilled so standby is never overcharged.
 pub fn charge_duration(price: &Price, duration: &realtime::SessionDuration) -> Option<f64> {
     let audio_video = price.audio_video_per_second.or(price.per_second);
     if price.per_second.is_none() && audio_video.is_none() && price.standby_per_second.is_none() {
+        return None;
+    }
+    if duration.audio > 0.0 && price.per_second.is_none() {
         return None;
     }
     let mut usd = 0.0;
@@ -348,6 +354,15 @@ mod tests {
         };
         let fallback = charge_duration(&audio_only, &duration).expect("priced");
         assert!((fallback - 10.0 * 0.001).abs() < 1e-12);
+
+        let video_only_rate = Price {
+            audio_video_per_second: Some(0.00175),
+            ..Price::new(0.0, 0.0, None)
+        };
+        assert_eq!(charge_duration(&video_only_rate, &duration), None);
+        let video_only_usage = realtime::SessionDuration::new(0.0, 4.0, 0.0);
+        let video_cost = charge_duration(&video_only_rate, &video_only_usage).expect("priced");
+        assert!((video_cost - 4.0 * 0.00175).abs() < 1e-12);
 
         assert_eq!(
             charge_duration(&Price::new(1.0, 2.0, None), &duration),

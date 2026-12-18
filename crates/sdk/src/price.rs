@@ -23,7 +23,8 @@ pub struct Price {
     /// Of each second of audio and video in a live session; `per_second` if unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_video_per_second: Option<f64>,
-    /// Of each second a live session spends in standby.
+    /// Of each second a live session spends in standby; unbilled when unset
+    /// (never falls back to `per_second`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby_per_second: Option<f64>,
 }
