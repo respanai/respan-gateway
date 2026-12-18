@@ -3,7 +3,7 @@
 //! kind, [`DashScopeSpeech`].
 
 use super::{post_json, refusal, said_error, says_error};
-use crate::edge::{bind_provider_with, ended_events, sends};
+use crate::edge::{bind_provider_with, ended_events, require_audio, sends};
 use crate::openai::OpenAiSpeech;
 use crate::options::pass;
 use respan_gateway_conversation::Usage;
@@ -39,8 +39,9 @@ const FORMATS: [&str; 4] = ["mp3", "wav", "pcm", "opus"];
 /// (`finish_reason: "stop"`) holds the usage, its tokens as [`Output::Usage`]
 /// and the rest, such as the `characters` some models bill, as an
 /// [`Output::Native`] `{"usage": {..}}`, and a stream cut before it fails
-/// `truncated`. An error event, or a refusal written as one, is the fault
-/// it says, a 400 for a parameter refused.
+/// `truncated`. A stream that says its end without having held any audio
+/// fails `upstream`. An error event, or a refusal written as one, is the
+/// fault it says, a 400 for a parameter refused.
 ///
 /// It lets no `provider.options.qwen` setting through: any is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,7 +73,10 @@ impl Format<ProviderIo, Output, Input> for DashScopeSpeech {
         let call =
             move |head: &mut RequestHead, input: &Input| post(head, input, vendor.as_deref());
         Ok(bind_provider_with(io, NAME, refusal, call, |_, _| {
-            Some(ended_events(stream_event))
+            Some(ended_events(require_audio(
+                stream_event,
+                "DashScope's speech stream holds no audio",
+            )))
         }))
     }
 }
@@ -151,6 +155,7 @@ fn stream_event(done: &mut bool, raw: &[u8], out: &mut Vec<Output>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use respan_gateway_core::FaultKind;
     use respan_gateway_http::http;
 
     fn event(v: Value) -> Vec<u8> {
@@ -178,6 +183,33 @@ mod tests {
                 Output::Usage(Usage::new(5, 23)),
             ]
         );
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_audio_is_refused() {
+        let mut read = require_audio(stream_event, "DashScope's speech stream holds no audio");
+        let mut done = false;
+        let mut out = Vec::new();
+        let last = serde_json::json!({"output": {"audio": {"data": ""},
+            "finish_reason": "stop"}, "usage": {"input_tokens": 5, "output_tokens": 23}});
+        let fault = read(&mut done, &event(last), &mut out).expect_err("an empty stream");
+        assert!(fault.is(FaultKind::Upstream));
+        assert_eq!(fault.message(), "DashScope's speech stream holds no audio");
+    }
+
+    #[test]
+    fn a_stream_with_audio_before_its_end_is_not_refused() {
+        let mut read = require_audio(stream_event, "DashScope's speech stream holds no audio");
+        let mut done = false;
+        let mut out = Vec::new();
+        let chunk = serde_json::json!({"output": {"audio": {"data": "SUQz"},
+            "finish_reason": "null"}});
+        let last = serde_json::json!({"output": {"audio": {"data": ""},
+            "finish_reason": "stop"}, "usage": {"input_tokens": 5, "output_tokens": 23}});
+        read(&mut done, &event(chunk), &mut out).expect("a chunk");
+        read(&mut done, &event(last), &mut out).expect("an end");
+        assert!(done);
+        assert_eq!(out[0], Output::Audio(Bytes::from_static(b"ID3")));
     }
 
     #[test]

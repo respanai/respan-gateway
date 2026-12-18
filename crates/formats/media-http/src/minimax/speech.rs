@@ -1,7 +1,7 @@
 //! MiniMax's speech synthesis, `POST /t2a_v2`: a format of the
 //! [`speech`](respan_gateway_media::speech) kind, [`MiniMaxSpeech`].
 
-use crate::edge::{bind_provider, ended_events, posts};
+use crate::edge::{bind_provider, ended_events, posts, require_audio};
 use crate::openai::OpenAiSpeech;
 use crate::options::{Setting, pass};
 use respan_gateway_conversation_http::fields::{invalid, merge_missing, set};
@@ -54,9 +54,11 @@ const OPTIONS: [Setting; 7] = [
 /// if any, left out. A whole answer's `data.audio` is the one chunk. The
 /// `extra_info` (the characters billed, the audio's length) is an
 /// [`Output::Native`] `{"extra_info": {..}}`, and a stream cut before its
-/// end fails `truncated`. MiniMax answers an error as a success with a
-/// `base_resp.status_code` but 0: it is the fault it says, a 400 for a
-/// parameter refused, 401, 429, or else a 502.
+/// end fails `truncated`. A stream that says its end without having held
+/// any audio fails `upstream`, as a whole answer with none does. MiniMax
+/// answers an error as a success with a `base_resp.status_code` but 0: it
+/// is the fault it says, a 400 for a parameter refused, 401, 429, or else a
+/// 502.
 ///
 /// A client of OpenAI's endpoint may send the `provider.options.minimax`
 /// settings of this vendor (`vol`, `pitch` and `emotion` (in `voice_setting`), `language_boost`, `pronunciation_dict`, `text_normalization_mode` and `voice_modify`), which join the body; another key, or one
@@ -95,7 +97,10 @@ impl Format<ProviderIo, Output, Input> for MiniMaxSpeech {
             let sent: Value = serde_json::from_slice(sent.body()).unwrap_or_default();
             Some(
                 match sent["stream"] == true && !json.is_some_and(|t| t.contains("json")) {
-                    true => ended_events(stream_event),
+                    true => ended_events(require_audio(
+                        stream_event,
+                        "MiniMax's speech stream holds no audio",
+                    )),
                     false => whole(),
                 },
             )
@@ -320,6 +325,36 @@ mod tests {
             panic!("the extra info is native");
         };
         assert_eq!(native.fields::<Key>()["extra_info"], info);
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_audio_is_refused() {
+        let mut read = require_audio(stream_event, "MiniMax's speech stream holds no audio");
+        let mut done = false;
+        let mut out = Vec::new();
+        let v = json!({
+            "data": {"audio": "", "status": 2},
+            "extra_info": {"usage_characters": 2},
+            "base_resp": {"status_code": 0}
+        });
+        let fault = read(&mut done, &event(v), &mut out).expect_err("an empty stream");
+        assert!(fault.is(FaultKind::Upstream));
+        assert_eq!(fault.message(), "MiniMax's speech stream holds no audio");
+    }
+
+    #[test]
+    fn a_stream_with_audio_before_its_end_is_not_refused() {
+        let mut read = require_audio(stream_event, "MiniMax's speech stream holds no audio");
+        let mut done = false;
+        let mut out = Vec::new();
+        let chunk = json!({"data": {"audio": "494433", "status": 1},
+            "base_resp": {"status_code": 0}});
+        let end = json!({"data": {"audio": "", "status": 2},
+            "extra_info": {"usage_characters": 2}, "base_resp": {"status_code": 0}});
+        read(&mut done, &event(chunk), &mut out).expect("a chunk");
+        read(&mut done, &event(end), &mut out).expect("an end");
+        assert!(done);
+        assert_eq!(out[0], Output::Audio(Bytes::from_static(b"ID3")));
     }
 
     #[test]

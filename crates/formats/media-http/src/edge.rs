@@ -12,7 +12,7 @@ use respan_gateway_http::http::{
 };
 use respan_gateway_http::path::set_path;
 use respan_gateway_http::{Decoder, Encoder, ProviderIo, Sse, Whole};
-use respan_gateway_media::video;
+use respan_gateway_media::{speech, video};
 use serde_json::{Map, Value};
 use std::time::Duration;
 
@@ -426,6 +426,29 @@ where
 
     fn done(&self) -> bool {
         self.done
+    }
+}
+
+/// A speech stream's event reader that fails `upstream` if the stream
+/// says its end without having yielded any audio.
+pub(crate) fn require_audio<F>(
+    mut event: F,
+    message: &'static str,
+) -> impl FnMut(&mut bool, &[u8], &mut Vec<speech::Output>) -> Result<(), Fault> + Send + 'static
+where
+    F: FnMut(&mut bool, &[u8], &mut Vec<speech::Output>) -> Result<(), Fault> + Send + 'static,
+{
+    let mut heard = false;
+    move |done, raw, out| {
+        let start = out.len();
+        event(done, raw, out)?;
+        heard |= out[start..]
+            .iter()
+            .any(|o| matches!(o, speech::Output::Audio(b) if !b.is_empty()));
+        match *done && !heard {
+            true => Err(Fault::upstream(message)),
+            false => Ok(()),
+        }
     }
 }
 
