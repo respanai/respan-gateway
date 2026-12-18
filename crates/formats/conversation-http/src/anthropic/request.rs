@@ -272,10 +272,7 @@ fn write_media(kind: &str, media: &Media) -> Result<Value, Fault> {
             }
             _ => {
                 // Anthropic takes `image/jpeg` only, but clients often say `image/jpg`.
-                let mime = match media.mime_type.as_str() {
-                    "image/jpg" => "image/jpeg",
-                    mime => mime,
-                };
+                let mime = crate::fields::media_type(&media.mime_type);
                 json!({"type":"base64","media_type":mime,"data":STANDARD.encode(bytes)})
             }
         },

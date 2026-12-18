@@ -88,7 +88,18 @@ pub fn data_url(url: &str) -> Result<Option<(String, Vec<u8>)>, DataUrlError> {
     if bytes.is_empty() {
         return Err(DataUrlError::NoData);
     }
-    Ok(Some((mime.to_owned(), bytes)))
+    Ok(Some((media_type(mime), bytes)))
+}
+
+/// A media type as formats send it: lowercase, since media types match
+/// whatever their case, and `image/jpg`, which clients often say, as the
+/// `image/jpeg` it means.
+pub fn media_type(mime: &str) -> String {
+    let mime = mime.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/jpg" => "image/jpeg".to_owned(),
+        _ => mime,
+    }
 }
 
 /// The seconds since the Unix epoch, as a response's `created` says.
@@ -138,6 +149,18 @@ mod tests {
 
     fn object(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_data_urls_type_is_lowercase_and_a_jpg_is_jpeg() {
+        for (url, mime) in [
+            ("data:IMAGE/JPG;base64,aGk=", "image/jpeg"),
+            ("data:image/jpg;base64,aGk=", "image/jpeg"),
+            ("data:Image/PNG;base64,aGk=", "image/png"),
+        ] {
+            let read = data_url(url).ok().flatten().map(|(mime, _)| mime);
+            assert_eq!(read.as_deref(), Some(mime), "{url}");
+        }
     }
 
     #[test]
