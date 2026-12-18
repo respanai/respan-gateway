@@ -7,7 +7,7 @@ use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::Decoder;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::native::Json;
-use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, Status};
+use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, SessionDuration, Status};
 use serde_json::{Value, json};
 
 use super::input::{unwrap_envelope, wrap_envelope};
@@ -20,7 +20,7 @@ use crate::json::{self, at, number, string, take, text, untranslatable_output};
 const ITEM: &[&str] = &["item_id"];
 
 /// Reads Meta Realtime server frames into [`Output`] events and meters
-/// connected wall-clock duration as [`Output::Seconds`].
+/// connected wall-clock duration as [`Output::Duration`].
 pub(super) struct Provider {
     /// The session as its handshake started it.
     applied: Applied,
@@ -50,7 +50,7 @@ impl Provider {
         }
     }
 
-    /// Emits [`Output::Seconds`] elapsed since the last measurement.
+    /// Emits [`Output::Duration`] elapsed since the last measurement.
     fn bill(&mut self, out: &mut Vec<Output>) {
         let Some(since) = self.billed else {
             return;
@@ -58,7 +58,7 @@ impl Provider {
         let now = (self.clock)();
         let seconds = now.saturating_duration_since(since).as_secs_f64();
         if seconds > 0.0 {
-            out.push(Output::Seconds(seconds));
+            out.push(Output::Duration(SessionDuration::audio(seconds)));
             self.billed = Some(now);
         }
     }
@@ -386,7 +386,7 @@ impl Client {
                 }
                 None => Ok(Vec::new()),
             },
-            Output::Usage(_) | Output::Seconds(_) => Ok(Vec::new()),
+            Output::Usage(_) | Output::Duration(_) => Ok(Vec::new()),
             Output::Text { .. } => refuse("text"),
             Output::ToolCall { .. } => refuse("a tool's call"),
             _ => Ok(Vec::new()),

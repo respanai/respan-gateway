@@ -51,7 +51,7 @@ type Clock = Box<dyn FnMut() -> Instant + Send>;
 /// model and all session settings, which are fixed for the session. Each
 /// subsequent frame wraps its event in an envelope (`event_id`, `type`,
 /// `message`). Its sessions are billed by connected wall-clock time, so the
-/// seconds since `session.created` are [`Output::Seconds`] at each non-audio
+/// seconds since `session.created` are [`Output::Duration`] at each non-audio
 /// frame and at its end.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MetaRealtime;

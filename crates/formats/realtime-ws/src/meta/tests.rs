@@ -356,7 +356,7 @@ fn provider_meters_wall_clock_seconds_and_skips_audio_deltas() {
     assert!(matches!(out[0], Output::Opened(_)));
     assert_eq!(out.len(), 1);
 
-    // Advance 2.5 s while receiving an audio delta -> no Output::Seconds yet.
+    // Advance 2.5 s while receiving an audio delta -> no Output::Duration yet.
     now_ms.store(2_500, Ordering::Relaxed);
     out.clear();
     let audio = json!({
@@ -386,14 +386,14 @@ fn provider_meters_wall_clock_seconds_and_skips_audio_deltas() {
     reader
         .decode(Bytes::from(done.to_string()), &mut out)
         .expect("done");
-    assert!(matches!(out[0], Output::Seconds(s) if (s - 3.0).abs() < 1e-6));
+    assert!(matches!(out[0], Output::Duration(d) if (d.audio - 3.0).abs() < 1e-6));
     assert!(matches!(out[1], Output::ResponseDone { .. }));
 
     // Closing after 1.5 s more flushes 1.5 s on end().
     now_ms.store(4_500, Ordering::Relaxed);
     out.clear();
     reader.end(Ok(()), &mut out).expect("end");
-    assert!(matches!(out.as_slice(), [Output::Seconds(s)] if (*s - 1.5).abs() < 1e-6));
+    assert!(matches!(out.as_slice(), [Output::Duration(d)] if (d.audio - 1.5).abs() < 1e-6));
 }
 
 #[test]

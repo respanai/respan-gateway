@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::native::Json;
-use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, Status, Usage};
+use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, SessionDuration, Status, Usage};
 use serde_json::{Value, json};
 
 use super::session::{DEFAULT_OUTPUT, parse_mime};
@@ -23,8 +23,8 @@ pub(super) struct Provider {
     streams: HashMap<String, AudioFormat>,
     /// Transcript speaker source (`"user"` | `"model"`) per `transcript_id`.
     transcripts: HashMap<String, String>,
-    /// Cumulative duration seconds already emitted via `Output::Seconds`.
-    billed_seconds: Option<u64>,
+    /// Cumulative duration seconds already emitted via `Output::Duration`.
+    billed_duration: Option<(u64, u64, u64)>,
     /// Cumulative token usage already emitted via `Output::Usage`.
     seen_tokens: Usage,
 }
@@ -35,7 +35,7 @@ impl Provider {
             shared,
             streams: HashMap::new(),
             transcripts: HashMap::new(),
-            billed_seconds: None,
+            billed_duration: None,
             seen_tokens: Usage::default(),
         }
     }
@@ -262,13 +262,22 @@ impl Provider {
         let audio_video = u.get("total_audio_video_seconds").and_then(Value::as_u64);
         let standby = u.get("total_standby_seconds").and_then(Value::as_u64);
         if audio.is_some() || audio_video.is_some() || standby.is_some() {
-            let total = audio.unwrap_or(0) + audio_video.unwrap_or(0);
-            let prev = self.billed_seconds.unwrap_or(0);
-            let delta = total.saturating_sub(prev);
-            if self.billed_seconds.is_none() || delta > 0 {
-                out.push(Output::Seconds(delta as f64));
+            let next = (
+                audio.unwrap_or(0),
+                audio_video.unwrap_or(0),
+                standby.unwrap_or(0),
+            );
+            let prev = self.billed_duration.unwrap_or((0, 0, 0));
+            let delta = SessionDuration::new(
+                next.0.saturating_sub(prev.0) as f64,
+                next.1.saturating_sub(prev.1) as f64,
+                next.2.saturating_sub(prev.2) as f64,
+            );
+            if self.billed_duration.is_none() || !delta.is_zero() {
+                out.push(Output::Duration(delta));
             }
-            self.billed_seconds = Some(prev.max(total));
+            self.billed_duration =
+                Some((prev.0.max(next.0), prev.1.max(next.1), prev.2.max(next.2)));
         }
         if let Some(total) = parse_usage(u) {
             let delta = usage_delta(&total, &self.seen_tokens);
@@ -587,7 +596,7 @@ impl Client {
                 }
             }
             Output::Text { .. } => return refuse("text"),
-            Output::Seconds(_)
+            Output::Duration(_)
             | Output::Usage(_)
             | Output::ResponseStart { .. }
             | Output::SpeechStopped { .. }

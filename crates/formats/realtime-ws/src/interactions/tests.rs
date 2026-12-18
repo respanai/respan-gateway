@@ -1,6 +1,8 @@
 use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::bytes::Bytes;
-use respan_gateway_realtime::{AudioFormat, Input, Output, Purpose, Session, Turns};
+use respan_gateway_realtime::{
+    AudioFormat, Input, Output, Purpose, Session, SessionDuration, Turns,
+};
 use serde_json::{Value, json};
 
 use super::{Shared, input, output};
@@ -93,14 +95,14 @@ fn every_event_is_written_back_as_it_came() {
     ];
     let mut reader = output::Provider::new(Shared::default());
     let events = read(&server, |raw, out| reader.read(raw, out));
-    let seconds: Vec<f64> = events
+    let durations: Vec<SessionDuration> = events
         .iter()
         .filter_map(|e| match e {
-            Output::Seconds(s) => Some(*s),
+            Output::Duration(d) => Some(*d),
             _ => None,
         })
         .collect();
-    assert_eq!(seconds, [5.0]);
+    assert_eq!(durations, [SessionDuration::new(4.0, 1.0, 0.0)]);
     assert_eq!(heard(&events).expect("written"), server);
 }
 
@@ -124,6 +126,7 @@ fn cumulative_and_incremental_usage_do_not_double_count() {
             "usage": {
                 "total_audio_seconds": 10,
                 "total_audio_video_seconds": 2,
+                "total_standby_seconds": 5,
                 "total_input_tokens": 200,
                 "total_cached_tokens": 50,
                 "total_output_tokens": 61,
@@ -135,6 +138,7 @@ fn cumulative_and_incremental_usage_do_not_double_count() {
             "usage": {
                 "total_audio_seconds": 13,
                 "total_audio_video_seconds": 2,
+                "total_standby_seconds": 9,
                 "total_input_tokens": 200,
                 "total_cached_tokens": 50,
                 "total_output_tokens": 61,
@@ -143,14 +147,20 @@ fn cumulative_and_incremental_usage_do_not_double_count() {
         }),
     ];
     let events = read(&frames, |raw, out| reader.read(raw, out));
-    let seconds: Vec<f64> = events
+    let durations: Vec<SessionDuration> = events
         .iter()
         .filter_map(|e| match e {
-            Output::Seconds(s) => Some(*s),
+            Output::Duration(d) => Some(*d),
             _ => None,
         })
         .collect();
-    assert_eq!(seconds, [12.0, 3.0]);
+    assert_eq!(
+        durations,
+        [
+            SessionDuration::new(10.0, 2.0, 5.0),
+            SessionDuration::new(3.0, 0.0, 4.0),
+        ]
+    );
 
     let usages: Vec<_> = events
         .iter()

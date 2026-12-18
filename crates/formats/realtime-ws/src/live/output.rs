@@ -3,7 +3,7 @@
 
 use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::{bytes::Bytes, native::Json};
-use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output};
+use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, SessionDuration};
 use serde_json::{Value, json};
 
 use super::input::DEFAULT_FORMAT;
@@ -40,7 +40,9 @@ impl Provider {
         // Its usage is the session's seconds so far: billed beyond the last.
         let seconds = at(&v, &["usage", "seconds"]).and_then(Value::as_f64);
         if let Some(seconds) = seconds.filter(|s| *s > self.billed) {
-            out.push(Output::Seconds(seconds - self.billed));
+            out.push(Output::Duration(SessionDuration::audio(
+                seconds - self.billed,
+            )));
             self.billed = seconds;
         }
         out.push(Output::Native(Native::json::<Key>(v)));
