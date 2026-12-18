@@ -95,7 +95,7 @@ as data URLs of their bytes.
 
 ## Provider settings from OpenAI clients
 
-A client of `openai-speech`, `openai-transcriptions` or `openai-videos` can
+A client of `openai-images`, `openai-speech`, `openai-transcriptions` or `openai-videos` can
 set what only one provider has in a top-level `provider` field, as OpenRouter
 takes it: `{"options": {"<vendor id>": {"<key>": <value>}}}`, each vendor by
 its id in the tables above. A call to a provider of that vendor carries those
@@ -136,6 +136,7 @@ covers, such as a video's size, is set by that field only.
 | `runway-images` | `runway` | `contentModeration` |
 | `runway-videos` | `runway` | `contentModeration`, `videoUri` |
 | `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
+| `meta-videos` | `meta` | `safety_identifier`, `reference_images`, `reference_audios` |
 | `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
 
 `provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,
