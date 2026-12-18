@@ -119,8 +119,11 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
 fn read_job(raw: Bytes, asked: Option<&str>, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = crate::edge::non_empty(&v["id"]).or(asked);
-    let id = id.ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&v["id"]);
+    let has_job =
+        id.is_some() || asked.is_some() && crate::edge::non_empty(&v["task_status"]).is_some();
+    crate::edge::check_job(raw, &v, has_job)?;
+    let id = id.or(asked).ok_or_else(|| unreadable("has no id"))?;
     let status = match v["task_status"].as_str() {
         Some("PROCESSING") => Status::InProgress,
         Some("SUCCESS") => Status::Completed,
@@ -194,6 +197,15 @@ mod tests {
         };
         let refused = call(&mut head, &content, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
+    }
+
+    #[test]
+    fn an_error_without_a_job_reads_as_a_refusal() {
+        for asked in [None, Some("8868")] {
+            crate::edge::assert_job_refusal(|raw, out| read_job(raw, asked, out));
+        }
+        let failed = jobs(json!({"task_status": "FAIL", "error": "refused"}));
+        assert!(matches!(&failed[..], [Output::Job(job)] if job.status == Status::Failed));
     }
 
     #[test]
