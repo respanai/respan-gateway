@@ -4,8 +4,9 @@ import type { RequestRecord } from "@/lib/api";
 export type Outcome = "ok" | "error" | "pending";
 
 export function outcomeOf(r: Pick<RequestRecord, "status" | "error">): Outcome {
+  if (r.error !== null) return "error";
   if (r.status === null) return "pending";
-  return r.status >= 400 || r.error ? "error" : "ok";
+  return r.status >= 400 ? "error" : "ok";
 }
 
 /** A first request to paste into a terminal, aimed at this gateway. */
