@@ -27,7 +27,7 @@ use crate::config::{Config, Source};
 use crate::formats::{KnownFormat, first_of_each_kind};
 use crate::history::{CSV_HEADER, Filter, csv_row};
 use crate::mcp::Transport;
-use crate::requests::{RequestRecord, rfc3339};
+use crate::requests::{RequestRecord, RequestStats, rfc3339};
 use respan_gateway_core::Gateway;
 use respan_gateway_plugin_routing::{Ask, By, Routes};
 use respan_gateway_plugin_tool_loop::ToolFilter;
@@ -298,6 +298,17 @@ fn respan_json(report: &respan_gateway_plugin_respan::Report) -> Value {
     })
 }
 
+fn write_stats(row: &mut Value, stats: &RequestStats) {
+    row["requests"] = stats.requests.into();
+    row["errors"] = stats.errors.into();
+    row["avg_latency_ms"] = stats.avg_latency_ms().into();
+    row["input_tokens"] = stats.input_tokens.into();
+    row["output_tokens"] = stats.output_tokens.into();
+    if let Some(cost) = stats.cost_usd {
+        row["cost_usd"] = cost.into();
+    }
+}
+
 async fn providers(State(admin): State<Arc<Admin>>) -> Json<Value> {
     let providers: Vec<Value> = admin
         .providers
@@ -308,9 +319,7 @@ async fn providers(State(admin): State<Arc<Admin>>) -> Json<Value> {
                 .process
                 .log
                 .provider_stats(p["name"].as_str().unwrap_or_default());
-            p["requests"] = stats.requests.into();
-            p["errors"] = stats.errors.into();
-            p["avg_latency_ms"] = stats.avg_latency_ms().into();
+            write_stats(&mut p, &stats);
             p
         })
         .collect();
@@ -320,7 +329,8 @@ async fn providers(State(admin): State<Arc<Admin>>) -> Json<Value> {
 /// `GET /ui/api/mcp`: each MCP server (`name`, `transport` (`http` or
 /// `stdio`), `target` (an HTTP server's origin or a stdio server's program name, no path, arguments or environment), `endpoint` (where clients reach
 /// it), `credentials` (`gateway`, `client` or `none`)), its `requests`,
-/// `errors`, `avg_latency_ms`, `status`: `idle` before a request,
+/// `errors`, `avg_latency_ms`, `input_tokens`, `output_tokens`, `cost_usd`
+/// when known, and `status`: `idle` before a request,
 /// `failing` if every request failed, else `ok`; and `enabled`, whether it
 /// is switched on ([`switch_server`]).
 async fn mcp(State(admin): State<Arc<Admin>>) -> Json<Value> {
@@ -333,9 +343,7 @@ async fn mcp(State(admin): State<Arc<Admin>>) -> Json<Value> {
                 .process
                 .log
                 .provider_stats(s["name"].as_str().unwrap_or_default());
-            s["requests"] = stats.requests.into();
-            s["errors"] = stats.errors.into();
-            s["avg_latency_ms"] = stats.avg_latency_ms().into();
+            write_stats(&mut s, &stats);
             let name = s["name"].as_str().unwrap_or_default();
             s["enabled"] = admin.process.switches.server_on(name).into();
             s["status"] = match (stats.requests, stats.errors) {
@@ -759,17 +767,8 @@ async fn request(State(admin): State<Arc<Admin>>, Path(id): Path<String>) -> Res
 async fn clients(State(admin): State<Arc<Admin>>) -> Json<Value> {
     let clients: Vec<Value> = (admin.process.log.clients().iter())
         .map(|(name, s)| {
-            let mut row = json!({
-                "name": name,
-                "requests": s.requests,
-                "errors": s.errors,
-                "avg_latency_ms": s.avg_latency_ms(),
-                "input_tokens": s.input_tokens,
-                "output_tokens": s.output_tokens,
-            });
-            if let Some(cost) = s.cost_usd {
-                row["cost_usd"] = cost.into();
-            }
+            let mut row = json!({ "name": name });
+            write_stats(&mut row, s);
             row
         })
         .collect();
@@ -884,6 +883,24 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn provider_usage_starts_at_zero_without_a_price() {
+        let config = Config::parse(&format!("[providers.local]\nformats = \"openai-chat\"\nbase_url = \"http://local.test\"\n{TOOLS}"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let app = App::new(config).unwrap_or_else(|e| panic!("{e}"));
+        for (path, key) in [
+            ("/ui/api/providers", "providers"),
+            ("/ui/api/mcp", "servers"),
+        ] {
+            let (status, listed) = send(&app, Method::GET, path, "").await;
+            assert_eq!(status, StatusCode::OK);
+            let row = &listed[key][0];
+            assert_eq!(row["input_tokens"], 0);
+            assert_eq!(row["output_tokens"], 0);
+            assert!(row.get("cost_usd").is_none());
+        }
     }
 
     #[tokio::test]

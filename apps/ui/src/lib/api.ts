@@ -67,33 +67,33 @@ export interface Reloaded {
   restart_required: string[];
 }
 
-export interface Provider {
+interface RequestStats {
+  requests: number;
+  errors: number;
+  avg_latency_ms: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  /** Total in US dollars, present once a request has a known cost. */
+  cost_usd?: number;
+}
+
+export interface Provider extends RequestStats {
   name: string;
   vendor: string | null;
   formats: string[];
   kinds: Kind[];
   base_url: string;
   credentials: "gateway" | "client";
-  requests: number;
-  errors: number;
-  avg_latency_ms: number | null;
 }
 
 /** What `GET /ui/api/clients` answers for one client key. */
-export interface ClientUsage {
+export interface ClientUsage extends RequestStats {
   /** The key's name, as the config's `client_keys` names it. */
   name: string;
-  requests: number;
-  errors: number;
-  avg_latency_ms: number | null;
-  input_tokens: number;
-  output_tokens: number;
-  /** Total cost in US dollars; present when `prices:` is configured. */
-  cost_usd?: number;
 }
 
 /** An MCP server the gateway fronts, served to clients at `endpoint`. */
-export interface McpServer {
+export interface McpServer extends RequestStats {
   name: string;
   transport: "http" | "stdio" | "vendor";
   /** Only the origin of an HTTP server's URL, the program a stdio server runs (never its path, query or arguments), or a tool vendor's id and origin. */
@@ -108,9 +108,6 @@ export interface McpServer {
   status: "idle" | "ok" | "failing";
   /** Off: refused at `endpoint`, and none of its tools offered at `/mcp` or by the tool loop. In memory: a restart turns it on. */
   enabled: boolean;
-  requests: number;
-  errors: number;
-  avg_latency_ms: number | null;
 }
 
 /** The MCP servers, and which the tool loop and the `/mcp` aggregate use. */

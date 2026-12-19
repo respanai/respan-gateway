@@ -466,6 +466,11 @@ function providerStats(name) {
   const mine = records.filter((r) => r.provider === name && r.status !== null);
   return {
     requests: mine.length,
+    input_tokens: mine.reduce((n, r) => n + (r.usage?.input_tokens ?? 0), 0),
+    output_tokens: mine.reduce((n, r) => n + (r.usage?.output_tokens ?? 0), 0),
+    cost_usd: mine.some((r) => r.cost_usd !== undefined)
+      ? mine.reduce((n, r) => n + (r.cost_usd ?? 0), 0)
+      : undefined,
     errors: mine.filter((r) => r.status >= 400).length,
     avg_latency_ms: mine.length
       ? Math.round(mine.reduce((n, r) => n + r.duration_ms, 0) / mine.length)
