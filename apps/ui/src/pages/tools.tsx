@@ -29,7 +29,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { useMcpOverview, useMcpTools } from "@/hooks/queries";
 import { api, type McpOverview, type McpServer, type McpTool, type McpTools } from "@/lib/api";
-import { formatCount, formatMs, formatPercent } from "@/lib/format";
+import { formatCost, formatCount, formatMs, formatPercent } from "@/lib/format";
 import { describeError } from "@/lib/query-client";
 
 const exampleConfig = `[tools.github]
@@ -291,6 +291,13 @@ function ServerCard({ server: s, overview }: { server: McpServer; overview: McpO
           <Stat label="Errors" value={s.requests ? formatPercent(s.errors / s.requests) : "—"} />
           <Stat label="Avg latency" value={formatMs(s.avg_latency_ms)} />
         </div>
+        {(s.input_tokens > 0 || s.output_tokens > 0 || s.cost_usd !== undefined) && (
+          <div className="grid grid-cols-3 gap-4">
+            <Stat label="Tokens in" value={formatCount(s.input_tokens)} />
+            <Stat label="Tokens out" value={formatCount(s.output_tokens)} />
+            <Stat label="Cost" value={s.cost_usd !== undefined ? formatCost(s.cost_usd) : "—"} />
+          </div>
+        )}
         {s.requests > 0 && (
           <Link to={`/requests?provider=${encodeURIComponent(s.name)}`} className="w-fit text-xs text-muted-foreground hover:underline">
             Its requests →

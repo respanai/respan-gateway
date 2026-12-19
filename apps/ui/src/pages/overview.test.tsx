@@ -28,6 +28,8 @@ const provider: Provider = {
   requests: 40,
   errors: 2,
   avg_latency_ms: 1250,
+  input_tokens: 0,
+  output_tokens: 0,
 };
 
 const record: RequestRecord = {

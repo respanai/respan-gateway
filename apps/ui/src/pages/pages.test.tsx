@@ -42,6 +42,9 @@ const provider: Provider = {
   requests: 40,
   errors: 2,
   avg_latency_ms: 1250,
+  input_tokens: 120_000,
+  output_tokens: 321,
+  cost_usd: 0.42,
 };
 
 const record: RequestRecord = {
@@ -63,7 +66,11 @@ const record: RequestRecord = {
 
 describe("ProvidersPage", () => {
   it("renders each provider with its formats, credentials and stats", async () => {
-    const keyed = { ...provider, name: "keyed", credentials: "gateway" as const, requests: 0, errors: 0, avg_latency_ms: null };
+    const keyed = {
+      ...provider, name: "keyed", credentials: "gateway" as const,
+      requests: 0, errors: 0, avg_latency_ms: null,
+      input_tokens: 0, output_tokens: 0, cost_usd: undefined,
+    };
     serve({ "/ui/api/providers": { providers: [provider, keyed] } });
     renderPage(<ProvidersPage />);
     expect(await screen.findAllByText("anthropic-messages")).toHaveLength(2);
@@ -71,6 +78,10 @@ describe("ProvidersPage", () => {
     expect(screen.getAllByText("No key")).toHaveLength(1);
     expect(screen.getByText("5.0%")).toBeInTheDocument();
     expect(screen.getByText("1.25 s")).toBeInTheDocument();
+    expect(screen.getByText("120K")).toBeInTheDocument();
+    expect(screen.getByText("321")).toBeInTheDocument();
+    expect(screen.getByText("$0.4200")).toBeInTheDocument();
+    expect(screen.getAllByText("Cost")[1].closest("div")).toHaveTextContent("—");
   });
 
   it("teaches how to add a provider when none are configured", async () => {

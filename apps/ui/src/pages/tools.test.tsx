@@ -16,6 +16,9 @@ const github: McpServer = {
   requests: 10,
   errors: 1,
   avg_latency_ms: 80,
+  input_tokens: 42,
+  output_tokens: 17,
+  cost_usd: 0,
   enabled: true,
 };
 
@@ -31,6 +34,9 @@ const files: McpServer = {
   requests: 0,
   errors: 0,
   avg_latency_ms: null,
+  input_tokens: 0,
+  output_tokens: 0,
+  cost_usd: undefined,
 };
 
 const overview: McpOverview = {
@@ -55,6 +61,9 @@ describe("ToolsPage", () => {
     expect(await screen.findByText("/mcp/github")).toBeInTheDocument();
     expect(screen.getByText("bearer (env GITHUB_TOKEN)")).toBeInTheDocument();
     expect(screen.getByText("runs npx")).toBeInTheDocument();
+    expect(screen.getByText("42")).toBeInTheDocument();
+    expect(screen.getByText("17")).toBeInTheDocument();
+    expect(screen.getByText("$0.00")).toBeInTheDocument();
     expect(screen.getByText("idle")).toBeInTheDocument();
     expect(screen.getByText("One endpoint for all")).toBeInTheDocument();
     expect(screen.getByText(/Offers the tools of github/)).toBeInTheDocument();
