@@ -654,8 +654,7 @@ fn openai_request_options_survive_both_openai_formats() {
 }
 
 #[test]
-fn unseeded_gemini_stream_uri_drives_provider_streaming_across_schemas() {
-    use crate::bedrock::BedrockConverse;
+fn an_unseeded_request_streams_by_the_path_its_own_format_reads() {
     use respan_gateway_http::raw::Original;
 
     let body = json!({
@@ -664,117 +663,36 @@ fn unseeded_gemini_stream_uri_drives_provider_streaming_across_schemas() {
     let raw = Bytes::from(body.to_string());
     let mut chat = GeminiGenerate.decode_request(raw.clone()).expect("read");
     chat.model = Some("gemini-2.5-flash".into());
-
-    let post_with = |uri: &'static str| {
+    let sent_to = |uri: &'static str| {
         let request = http::Request::builder()
             .method("POST")
             .uri(uri)
             .body(raw.clone())
             .expect("request");
-        Original::new(request)
-    };
-
-    let encode_with = |schema_name: &str, uri: &'static str| {
-        let original = post_with(uri);
+        let original = Original::new(request);
         let mut head = http::Request::new(()).into_parts().0;
-        let mut frames = Vec::new();
-        match schema_name {
-            "gemini" => {
-                let mut enc = super::exchange::post(
-                    GeminiGenerate,
-                    &mut head,
-                    Some(&chat),
-                    Some(&original),
-                    None,
-                )
-                .expect("gemini call");
-                enc.encode(&chat, &mut frames).expect("encode");
-            }
-            "bedrock" => {
-                let mut enc = super::exchange::post(
-                    BedrockConverse,
-                    &mut head,
-                    Some(&chat),
-                    Some(&original),
-                    None,
-                )
-                .expect("bedrock call");
-                enc.encode(&chat, &mut frames).expect("encode");
-            }
-            "openai" => {
-                let mut enc = super::exchange::post(
-                    OpenAiChat,
-                    &mut head,
-                    Some(&chat),
-                    Some(&original),
-                    None,
-                )
-                .expect("openai call");
-                enc.encode(&chat, &mut frames).expect("encode");
-            }
-            "anthropic" => {
-                let mut enc = super::exchange::post(
-                    AnthropicMessages,
-                    &mut head,
-                    Some(&chat),
-                    Some(&original),
-                    None,
-                )
-                .expect("anthropic call");
-                enc.encode(&chat, &mut frames).expect("encode");
-            }
-            "responses" => {
-                let mut enc = super::exchange::post(
-                    OpenAiResponses,
-                    &mut head,
-                    Some(&chat),
-                    Some(&original),
-                    None,
-                )
-                .expect("responses call");
-                enc.encode(&chat, &mut frames).expect("encode");
-            }
-            other => panic!("unexpected schema {other}"),
-        }
-        let body: Value = serde_json::from_slice(&frames.concat()).expect("json");
-        (head.uri.to_string(), body)
+        super::exchange::post(
+            GeminiGenerate,
+            &mut head,
+            Some(&chat),
+            Some(&original),
+            None,
+        )
+        .expect("call");
+        head.uri.to_string()
     };
-
     for stream_uri in [
         "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
         "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
     ] {
-        let (uri, _) = encode_with("gemini", stream_uri);
         assert_eq!(
-            uri, "/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+            sent_to(stream_uri),
+            "/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
             "{stream_uri}"
         );
-        let (uri, _) = encode_with("bedrock", stream_uri);
-        assert_eq!(
-            uri, "/model/gemini-2.5-flash/converse-stream",
-            "{stream_uri}"
-        );
-        for body_stream_schema in ["openai", "anthropic", "responses"] {
-            let (_, body) = encode_with(body_stream_schema, stream_uri);
-            assert_eq!(
-                body.get("stream"),
-                Some(&json!(true)),
-                "{body_stream_schema} {stream_uri}: {body}"
-            );
-        }
     }
-
-    let unary_uri = "/v1beta/models/gemini-2.5-flash:generateContent";
-    let (uri, _) = encode_with("gemini", unary_uri);
-    assert_eq!(uri, "/models/gemini-2.5-flash:generateContent");
-    let (uri, _) = encode_with("bedrock", unary_uri);
-    assert_eq!(uri, "/model/gemini-2.5-flash/converse");
-    for body_stream_schema in ["openai", "anthropic", "responses"] {
-        let (_, body) = encode_with(body_stream_schema, unary_uri);
-        assert_ne!(
-            body.get("stream"),
-            Some(&json!(true)),
-            "{body_stream_schema}: {body}"
-        );
-    }
+    assert_eq!(
+        sent_to("/v1beta/models/gemini-2.5-flash:generateContent"),
+        "/models/gemini-2.5-flash:generateContent"
+    );
 }

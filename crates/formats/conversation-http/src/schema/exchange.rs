@@ -9,6 +9,7 @@
 
 use respan_gateway_core::FaultKind;
 
+use respan_gateway_conversation::Usage;
 use respan_gateway_conversation::{Assembled, Input, Output};
 use respan_gateway_core::Fault;
 use respan_gateway_http::bytes::{BufMut, Bytes, BytesMut};
@@ -76,7 +77,7 @@ pub(crate) fn post<C: Schema>(
         head.headers.entry(*name).or_insert(value);
     }
     let stream = stream.map(|s| s.0).unwrap_or_else(|| {
-        let asked = original.and_then(|w| w.memo(probe_request::<C>));
+        let asked = original.and_then(|w| w.memo(asked::<C>));
         asked.is_none_or(|asked| asked.stream)
     });
     match input.and_then(|input| schema.target(input, stream).transpose()) {
@@ -185,16 +186,6 @@ pub struct Asked {
     pub stream: bool,
     /// Whether it asks for usage in the stream.
     pub usage: bool,
-}
-
-/// What a provider call reads from an un-seeded client `request`: the body's
-/// `stream` flag, or a stream named in the path by `C` or by Gemini's
-/// `:streamGenerateContent` method.
-fn probe_request<C: Schema>(request: &http::Request<Bytes>) -> Asked {
-    let mut asked = probe(request.body());
-    asked.stream |=
-        C::streams(request.uri()) || crate::gemini::GeminiGenerate::streams(request.uri());
-    asked
 }
 
 /// What a client's `request` asks of its response: a stream by the body's
@@ -436,7 +427,7 @@ impl Gate {
 
 /// A decoder of a streamed response's events that keeps its start, and
 /// what comes before its first content, back until that content comes, so a
-/// failure before it leaves nothing started. Usage passes through at once.
+/// failure before it leaves nothing started. A failure keeps the usage held.
 #[derive(Debug)]
 pub(crate) struct Held<D> {
     reading: D,
@@ -459,7 +450,7 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
     fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         let from = out.len();
         let result = self.reading.decode(raw, out);
-        self.hold(out, from);
+        self.hold(out, from, result.is_err());
         result
     }
 
@@ -469,7 +460,7 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
         end?;
         let from = out.len();
         let result = self.reading.end(Ok(()), out);
-        self.hold(out, from);
+        self.hold(out, from, result.is_err());
         out.append(&mut self.held);
         result
     }
@@ -480,11 +471,10 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
 }
 
 impl<D> Held<D> {
-    fn hold(&mut self, out: &mut Vec<Output>, from: usize) {
+    fn hold(&mut self, out: &mut Vec<Output>, from: usize, failed: bool) {
         for reply in out.split_off(from) {
             match reply {
                 _ if self.through => out.push(reply),
-                Output::Usage(_) => out.push(reply),
                 ref r if !r.is_content() && self.held.is_empty() => out.push(reply),
                 ref r if !r.is_content() || !shows(r) => self.held.push(reply),
                 _ => {
@@ -492,6 +482,17 @@ impl<D> Held<D> {
                     out.push(reply);
                     self.through = true;
                 }
+            }
+        }
+        if failed && !self.through {
+            let mut usage = Usage::default();
+            for held in self.held.drain(..) {
+                if let Output::Usage(u) = held {
+                    usage += &u;
+                }
+            }
+            if !usage.is_empty() {
+                out.push(Output::Usage(usage));
             }
         }
     }

@@ -1341,6 +1341,7 @@ fn a_chats_effort_thinks_as_its_claude_does() {
             .expect("chat");
         let mut v = AnthropicMessages.encode_request(&chat).expect("written");
         AnthropicMessages::translated(&chat, &mut v);
+        AnthropicMessages::prepare_call(&mut v);
         Value::Object(v)
     };
     // Adaptive, beside the effort, from Claude 4.6.
@@ -1381,7 +1382,7 @@ fn a_chats_effort_thinks_as_its_claude_does() {
         let mut v = json!({ "model": model, "messages": [{ "role": "user", "content": "hi" }] });
         if let (Some(call), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
             call.extend(extra.clone());
-            crate::anthropic::fit_thinking(call);
+            AnthropicMessages::prepare_call(call);
         }
         v
     };
@@ -1454,6 +1455,7 @@ fn claude_call(model: &str, body: Value) -> Value {
         .expect("chat");
     let mut v = AnthropicMessages.encode_request(&chat).expect("written");
     AnthropicMessages::translated(&chat, &mut v);
+    AnthropicMessages::prepare_call(&mut v);
     Value::Object(v)
 }
 
@@ -1611,102 +1613,60 @@ fn a_dotted_claude_3_7_keeps_its_thinking_budget() {
 }
 
 #[test]
-fn message_start_usage_passes_before_content_while_start_is_held() {
-    use crate::schema::Held;
-    use respan_gateway_http::{Decoder, Sse};
-
-    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":3}}}\n\n";
-    let text = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
-    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
-
-    let mut d = Sse::new(Held::new(AnthropicMessages.decoder()));
-    let mut first = Vec::new();
-    d.decode(Bytes::from(start), &mut first).expect("start");
-    assert_eq!(first.len(), 1, "{first:?}");
-    let Output::Usage(usage) = &first[0] else {
-        panic!("expected Usage, got {first:?}");
-    };
-    assert_eq!(usage.input_tokens, 20);
-    assert_eq!(usage.output_tokens, 2);
-    assert_eq!(usage.cached_input_tokens, 7);
-    assert_eq!(usage.cache_write_input_tokens, 3);
-
-    let mut second = Vec::new();
-    d.decode(Bytes::from(text), &mut second).expect("text");
-    assert!(matches!(&second[0], Output::Start(s) if s.id == "msg_1"));
-    assert!(
-        second
-            .iter()
-            .any(|e| matches!(e, Output::Delta { delta: respan_gateway_conversation::Delta::Text(t), .. } if t == "Hi"))
-    );
-
-    // Pre-content failure emits no held Start after Usage already passed.
-    let mut failed = Sse::new(Held::new(AnthropicMessages.decoder()));
-    let mut before_err = Vec::new();
-    failed
-        .decode(Bytes::from(start), &mut before_err)
-        .expect("start");
-    assert!(matches!(&before_err[..], [Output::Usage(_)]));
-    let mut on_err = Vec::new();
-    assert!(failed.decode(Bytes::from(error), &mut on_err).is_err());
-    assert!(on_err.is_empty(), "{on_err:?}");
-}
-
-#[test]
-fn native_anthropic_calls_preserve_thinking_effort_and_sampling() {
+fn a_messages_clients_own_fields_are_sent_as_written_then_fitted_to_the_model() {
     let round_trip = |original: Value| {
-        let chat = AnthropicMessages.decode_json(&original).expect("read");
+        let chat = AnthropicMessages
+            .decode_request(Bytes::from(original.to_string()))
+            .expect("read");
         let mut v = AnthropicMessages.encode_request(&chat).expect("encode");
-        AnthropicMessages::prepare_call(&mut v);
         AnthropicMessages::respell(&original, &mut v);
+        AnthropicMessages::prepare_call(&mut v);
         Value::Object(v)
     };
 
-    // Thinking budget on Claude 4.6 stays enabled instead of rewriting to adaptive.
-    let opus_46 = json!({
-        "model": "claude-opus-4-6",
-        "max_tokens": 4096,
-        "thinking": { "type": "enabled", "budget_tokens": 32000 },
-        "messages": [{ "role": "user", "content": "hi" }],
-    });
-    let out = round_trip(opus_46);
-    assert_eq!(
-        out["thinking"],
-        json!({ "type": "enabled", "budget_tokens": 32000 })
-    );
-    assert!(out.get("output_config").is_none(), "{out}");
-
-    // `thinking: disabled` alongside `output_config.effort` both survive verbatim.
-    let disabled_with_effort = json!({
+    // `thinking: disabled` beside `output_config.effort`: both as written.
+    let out = round_trip(json!({
         "model": "claude-opus-4-6",
         "max_tokens": 1024,
         "thinking": { "type": "disabled" },
         "output_config": { "effort": "high" },
         "messages": [{ "role": "user", "content": "hi" }],
-    });
-    let out = round_trip(disabled_with_effort);
+    }));
     assert_eq!(out["thinking"], json!({ "type": "disabled" }));
     assert_eq!(out["output_config"], json!({ "effort": "high" }));
 
-    // Native temperature, top_p, max_tokens, and budget_tokens < 1024 survive verbatim.
-    let native_sampling = json!({
+    // A budget, its `max_tokens` and the sampling, as written.
+    let out = round_trip(json!({
         "model": "claude-sonnet-4-5",
         "max_tokens": 800,
-        "temperature": 0.5,
-        "top_p": 0.9,
         "thinking": { "type": "enabled", "budget_tokens": 500 },
-        "tool_choice": { "type": "any" },
         "messages": [{ "role": "user", "content": "hi" }],
-    });
-    let out = round_trip(native_sampling);
+    }));
     assert_eq!(out["max_tokens"], 800);
-    assert_eq!(out["temperature"], 0.5);
-    assert_eq!(out["top_p"], 0.9);
     assert_eq!(
         out["thinking"],
         json!({ "type": "enabled", "budget_tokens": 500 })
     );
+    let out = round_trip(json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 800,
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "tool_choice": { "type": "any" },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["temperature"], 0.5);
+    assert_eq!(out["top_p"], 0.9);
     assert_eq!(out["tool_choice"], json!({ "type": "any" }));
+
+    // The model's fit still follows: a budget is adaptive from Claude 4.6.
+    let out = round_trip(json!({
+        "model": "claude-opus-4-6",
+        "max_tokens": 4096,
+        "thinking": { "type": "enabled", "budget_tokens": 32000 },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["thinking"], json!({ "type": "adaptive" }));
 }
 
 #[test]

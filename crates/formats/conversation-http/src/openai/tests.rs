@@ -103,18 +103,20 @@ fn a_start_is_pushed_only_with_the_first_content_and_dropped_at_a_failure() {
         batches
     };
     let content = batches(&[role, ": ping\n\n", text]);
-    // Usage passes immediately on the role chunk; start stays held until content.
-    assert!(matches!(&content[0].0[..], [Output::Usage(u)] if u.input_tokens == 2));
-    assert!(content[1].0.is_empty());
-    // The start and the text, in order.
+    assert!(content[0].0.is_empty() && content[1].0.is_empty());
+    // The start, the usage held behind it, and the text, in order.
     let kinds: Vec<bool> = content[2].0.iter().map(Output::is_content).collect();
-    assert_eq!(kinds, [true, true, true]);
+    assert_eq!(kinds, [true, false, true, true]);
     assert!(matches!(&content[2].0[0], Output::Start(s) if s.id == "c1"));
-    // Usage already passed before the error; the held start is dropped on failure.
+    // A failure first leaves only the usage held, saying nothing.
     let failed = batches(&[role, error]);
-    assert!(matches!(&failed[0].0[..], [Output::Usage(u)] if u.input_tokens == 2));
     assert!(failed[1].1);
-    assert!(failed[1].0.is_empty());
+    assert_eq!(failed[1].0.len(), 1);
+    let held = &failed[1].0[0];
+    assert!(
+        matches!(held, Output::Usage(u) if u.input_tokens == 2),
+        "{held:?}"
+    );
 }
 
 #[test]
@@ -2155,17 +2157,19 @@ fn a_reply_sent_back_as_history_crosses_to_another_format() {
 }
 
 #[test]
-fn separate_and_inclusive_reasoning_tokens_are_accounted_accurately() {
-    // Separate without total_tokens when reasoning > completion.
+fn a_providers_reasoning_beyond_its_output_stays_within_it() {
     let read = usage_of(&json!({
         "prompt_tokens": 15, "completion_tokens": 76,
         "completion_tokens_details": { "reasoning_tokens": 87 },
     }))
     .expect("read");
     let usage = respan_gateway_conversation::Totals::default().increment(&read);
-    assert_eq!((usage.reasoning_tokens, usage.output_tokens), (87, 163));
+    assert_eq!((usage.reasoning_tokens, usage.output_tokens), (76, 76));
     assert!(check_usage(&usage, USAGE).is_ok());
+}
 
+#[test]
+fn reasoning_a_total_proves_separate_is_added_to_the_output() {
     // Separate with total_tokens == prompt + completion + reasoning (completion = 0).
     let raw_zero = json!({
         "prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 510,
