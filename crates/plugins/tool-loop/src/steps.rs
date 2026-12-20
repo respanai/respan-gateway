@@ -260,10 +260,11 @@ impl Run {
                 _ => None,
             })
             .collect();
-        let complete = matches!(
-            reading.finish.as_ref().and_then(Finish::canonical),
-            None | Some(Finish::ToolUse) | Some(Finish::Stop)
-        );
+        // A native reason with no fallback, such as a response left
+        // incomplete, is not a step that ended well.
+        let complete = reading.finish.as_ref().is_none_or(|finish| {
+            matches!(finish.canonical(), Some(Finish::ToolUse | Finish::Stop))
+        });
         let goes_on = !calls.is_empty() && !reading.client_calls && complete;
         let took = reading.started.elapsed();
         if !goes_on {

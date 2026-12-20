@@ -2372,4 +2372,8 @@ fn choice_level_error_body_is_returned_as_an_error() {
         .body(&body, &mut out)
         .expect_err("choice error must fail");
     assert!(err.message().contains("upstream failed"), "{err}");
+    let came = err
+        .get::<respan_gateway_http_faults::ProviderError>()
+        .expect("the answer as it came");
+    assert!(String::from_utf8_lossy(came.0.body()).contains("upstream failed"));
 }

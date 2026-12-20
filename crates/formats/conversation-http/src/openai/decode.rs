@@ -237,9 +237,10 @@ impl OpenAiDecoder {
             return Ok(());
         };
         if first["error"].is_object() {
+            // The chunk goes as it came, as an event's data does.
+            let raw = respan_gateway_sse::event(None, v.to_string());
             let wrapped = json!({ "error": first["error"] });
-            let raw = Bytes::from(serde_json::to_vec(v).unwrap_or_default());
-            return Err(error_event(&raw, &wrapped));
+            return Err(error_event(raw.as_bytes(), &wrapped));
         }
         let body = &first[key];
         let calls = tool_calls(body);

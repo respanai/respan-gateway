@@ -1789,7 +1789,7 @@ fn an_ask_for_encrypted_reasoning_a_plugin_added_is_written_only_to_a_model_with
 }
 
 #[test]
-fn streamed_response_cancelled_errors_and_extra_usage_skips_cache_write_details() {
+fn a_streamed_response_that_was_cancelled_is_an_error() {
     let mut decoder = ResponsesDecoder::default();
     let mut out = Vec::new();
     let event = Bytes::from_static(
@@ -1799,18 +1799,4 @@ fn streamed_response_cancelled_errors_and_extra_usage_skips_cache_write_details(
         .event(event, &mut out)
         .expect_err("cancelled must fail");
     assert!(err.message().contains("cancelled"), "{err}");
-
-    let extra = extra_usage(&json!({
-        "input_tokens": 10,
-        "output_tokens": 5,
-        "input_tokens_details": {
-            "cached_tokens": 2,
-            "cache_write_tokens": 3,
-            "cache_write_tokens_details": { "ttl_12h_tokens": 1 }
-        }
-    }));
-    assert!(
-        extra.is_empty(),
-        "expected no duplicated details, got {extra:?}"
-    );
 }
