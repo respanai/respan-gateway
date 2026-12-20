@@ -293,18 +293,30 @@ impl Schema for AnthropicMessages {
     }
 
     /// A client of another format names its reasoning by an effort alone:
-    /// Claude thinks as its model does for it (`effort_thinking`), to an
-    /// effort it has (`fit_effort`), and is sent only the sampling it takes
+    /// Claude thinks as its model does for it (`effort_thinking`), is sent
+    /// only the thinking its model takes (`fit_thinking`), to an effort it
+    /// has (`fit_effort`), and is sent only the sampling it takes
     /// (`fit_sampling`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
         effort_thinking(v);
+        fit_thinking(v);
         fit_effort(v);
         fit_sampling(v);
     }
 
-    /// Claude is sent only the thinking its model takes (`fit_thinking`).
-    fn prepare_call(v: &mut Map<String, Value>) {
-        fit_thinking(v);
+    /// Preserve native caller fields that encoding may rewrite or clamp.
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        for key in [
+            "thinking",
+            "tool_choice",
+            "max_tokens",
+            "temperature",
+            "top_p",
+        ] {
+            if let Some(value) = original.get(key).filter(|value| !value.is_null()) {
+                v.insert(key.into(), value.clone());
+            }
+        }
     }
 
     fn decoder(&self) -> AnthropicDecoder {

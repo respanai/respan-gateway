@@ -291,21 +291,24 @@ writes the nearest, by the budgets the gateway gives a Claude's efforts
 (`low` 1024, `medium` 2048, `high` 4096, `xhigh` 8192, `max` 16384; a budget is at most
 `high`). Asked for both at once, a format writes the one it takes, the
 effort if it takes either. A Claude on Converse is written as Anthropic
-writes it, in `additionalModelRequestFields`. Claude 4.6 and later think
-adaptively to an effort (`thinking: {type: "adaptive"}`) and 3.7 to 4.5 to a
-budget, so a translated effort is the one its model takes. Beside a budget,
-Anthropic drops a temperature but 1 and a `top_p` under 0.95, and its
-`max_tokens` exceeds the budget (a smaller one is raised by it); a Claude
-on Converse thinks to its effort before that, and drops them beside adaptive
-thinking too. Claude is sent no thinking it refuses: none beside a forced
-tool, and, to a budget, none beside another temperature or `top_p`, a
-`top_k`, an assistant's last turn, or a tool loop's assistant turn that does
-not open with its thinking. Opus and Sonnet 5.5, Fable and Mythos refuse
-`disabled`: it is the least effort there. Opus 4.7, Sonnet and Haiku 5, Fable
-and Mythos, and later refuse a `top_k`, a `top_p` and a temperature but 1: a
-client of another format sends them none. Opus and Sonnet 5.5, and Fable and
-Mythos 5.1 and later, refuse to force a tool: their forced tool choice is
+writes it, in `additionalModelRequestFields`. Claude 4.6 and later think adaptively to an effort
+(`thinking: {type: "adaptive"}`) and 3.7 to 4.5 to a budget, so a translated
+effort is the one its model takes. Beside a budget, Anthropic drops a
+temperature but 1 and a `top_p` under 0.95, and its `max_tokens` exceeds the
+budget (a smaller one is raised by it); a Claude on Converse thinks to its
+effort before that, and drops them beside adaptive thinking too. On a
+translated call (and on Converse), Claude is sent no thinking it refuses: none
+beside a forced tool, and, to a budget, none beside another temperature or
+`top_p`, a `top_k`, an assistant's last turn, or a tool loop's assistant turn
+that does not open with its thinking. Opus and Sonnet 5.5, Fable and Mythos
+refuse `disabled`: it is the least effort there. Opus 4.7, Sonnet and Haiku 5,
+Fable and Mythos, and later refuse a `top_k`, a `top_p` and a temperature but
+1: a client of another format sends them none. Opus and Sonnet 5.5, and Fable
+and Mythos 5.1 and later, refuse to force a tool: their forced tool choice is
 `auto`. Claude 4.6 has no `xhigh`: a client of another format sends it `high`.
+A native Anthropic request keeps its own `thinking`, `tool_choice`,
+`max_tokens`, `temperature`, `top_p`, and `output_config.effort` (including
+beside `thinking: {type: "disabled"}`) as sent.
 
 A client of another format sends a GPT-5 or later only what it takes, on
 Chat Completions and Responses alike: the nearest effort its model has

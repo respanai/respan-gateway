@@ -476,28 +476,74 @@ impl Schema for GeminiGenerate {
         fit_call(model, v);
     }
 
-    /// Keep the client's exact spelling of `thinkingLevel` on native
-    /// round-trip when it matches case-insensitively.
+    /// Preserve native Gemini fields that encoding normalizes: the exact
+    /// spelling of `thinkingLevel` when it matches case-insensitively,
+    /// `responseMimeType: "text/plain"`, `responseSchema`, and tool
+    /// `functionDeclarations[].parameters` when untouched by translation.
     fn respell(original: &Value, v: &mut Map<String, Value>) {
-        let Some(original_level) = original
+        if let Some(original_level) = original
             .pointer("/generationConfig/thinkingConfig/thinkingLevel")
             .and_then(Value::as_str)
-        else {
-            return;
-        };
-        let Some(thinking) = v
-            .get_mut("generationConfig")
-            .and_then(|c| c.get_mut("thinkingConfig"))
-            .and_then(Value::as_object_mut)
-        else {
-            return;
-        };
-        if thinking
-            .get("thinkingLevel")
-            .and_then(Value::as_str)
-            .is_some_and(|level| level.eq_ignore_ascii_case(original_level))
+            && let Some(thinking) = v
+                .get_mut("generationConfig")
+                .and_then(|c| c.get_mut("thinkingConfig"))
+                .and_then(Value::as_object_mut)
+            && thinking
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .is_some_and(|level| level.eq_ignore_ascii_case(original_level))
         {
             thinking.insert("thinkingLevel".into(), original_level.into());
+        }
+        if original.pointer("/generationConfig/responseMimeType") == Some(&json!("text/plain")) {
+            let config = v.entry("generationConfig").or_insert_with(|| json!({}));
+            if let Some(config) = config.as_object_mut() {
+                config
+                    .entry("responseMimeType")
+                    .or_insert_with(|| "text/plain".into());
+            }
+        }
+        if let Some(orig_schema) = original.pointer("/generationConfig/responseSchema")
+            && let Some(config) = v.get_mut("generationConfig").and_then(Value::as_object_mut)
+            && config.get("responseJsonSchema") == Some(&request::json_schema(orig_schema))
+        {
+            config.shift_remove("responseJsonSchema");
+            config.insert("responseSchema".into(), orig_schema.clone());
+        }
+        if let (Some(orig_tools), Some(tools)) = (
+            original.get("tools").and_then(Value::as_array),
+            v.get_mut("tools").and_then(Value::as_array_mut),
+        ) {
+            let orig_params = |name: &str| {
+                orig_tools
+                    .iter()
+                    .filter_map(|t| t.get("functionDeclarations").and_then(Value::as_array))
+                    .flatten()
+                    .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+                    .and_then(|d| d.get("parameters"))
+            };
+            for decl in tools
+                .iter_mut()
+                .filter_map(|t| {
+                    t.get_mut("functionDeclarations")
+                        .and_then(Value::as_array_mut)
+                })
+                .flatten()
+            {
+                let Some(decl) = decl.as_object_mut() else {
+                    continue;
+                };
+                let Some(name) = decl.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(orig) = orig_params(name) else {
+                    continue;
+                };
+                if decl.get("parametersJsonSchema") == Some(&request::json_schema(orig)) {
+                    decl.shift_remove("parametersJsonSchema");
+                    decl.insert("parameters".into(), orig.clone());
+                }
+            }
         }
     }
 

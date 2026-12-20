@@ -905,6 +905,69 @@ fn thinking_level_round_trip_preserves_original_case() {
     }
 }
 
+#[test]
+fn native_gemini_round_trip_preserves_property_ordering_and_plain_mime() {
+    let response_schema = json!({
+        "type": "OBJECT",
+        "properties": {
+            "b": { "type": "STRING" },
+            "a": { "type": "INTEGER" },
+        },
+        "propertyOrdering": ["b", "a"],
+    });
+    let tool_params = json!({
+        "type": "OBJECT",
+        "properties": {
+            "city": { "type": "STRING" },
+            "unit": { "type": "STRING", "nullable": true },
+        },
+        "propertyOrdering": ["city", "unit"],
+    });
+    let original = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "weather?" }] }],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": tool_params,
+            }]
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+        },
+    });
+    let chat = GeminiGenerate.decode_json(&original).expect("read");
+    let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode");
+    GeminiGenerate::respell(&original, &mut encoded);
+    assert_eq!(
+        encoded["generationConfig"]["responseSchema"],
+        response_schema
+    );
+    assert!(
+        encoded["generationConfig"]
+            .get("responseJsonSchema")
+            .is_none()
+    );
+    let decl = &encoded["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["parameters"], tool_params);
+    assert!(decl.get("parametersJsonSchema").is_none());
+
+    // `responseMimeType: "text/plain"` survives even when `generationConfig` would be empty.
+    let plain = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "responseMimeType": "text/plain" },
+    });
+    let chat = GeminiGenerate.decode_json(&plain).expect("read plain");
+    let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode plain");
+    assert!(encoded.get("generationConfig").is_none());
+    GeminiGenerate::respell(&plain, &mut encoded);
+    assert_eq!(
+        encoded["generationConfig"]["responseMimeType"],
+        "text/plain"
+    );
+}
+
 /// What a chat's `reasoning_effort` of `effort` to `model` asks of Gemini's
 /// thinking, as a translated call writes it.
 fn effort_thinking(model: &str, effort: &str) -> Result<Value, Fault> {

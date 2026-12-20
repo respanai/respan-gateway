@@ -505,10 +505,22 @@ impl Schema for OpenAiChat {
 /// A response's usage, as the kind counts it, from its usage object `u`.
 fn usage_of(u: &Value) -> Result<Usage, Fault> {
     let n = |ptr| Ok::<_, Fault>(count(u.pointer(ptr))?.unwrap_or(0));
-    let mut usage = Usage::new(n("/prompt_tokens")?, n("/completion_tokens")?);
+    let input = n("/prompt_tokens")?;
+    let completion = n("/completion_tokens")?;
+    let reasoning = n("/completion_tokens_details/reasoning_tokens")?;
+    let total = n("/total_tokens")?;
+    let output = if reasoning > 0
+        && ((total > 0 && total == input.saturating_add(completion).saturating_add(reasoning))
+            || (total == 0 && reasoning > completion))
+    {
+        completion.saturating_add(reasoning)
+    } else {
+        completion
+    };
+    let mut usage = Usage::new(input, output);
     usage.cached_input_tokens = n("/prompt_tokens_details/cached_tokens")?;
     usage.cache_write_input_tokens = n("/prompt_tokens_details/cache_write_tokens")?;
-    usage.reasoning_tokens = n("/completion_tokens_details/reasoning_tokens")?;
+    usage.reasoning_tokens = reasoning;
     Ok(usage)
 }
 

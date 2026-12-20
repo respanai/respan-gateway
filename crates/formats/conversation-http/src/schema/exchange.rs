@@ -9,7 +9,6 @@
 
 use respan_gateway_core::FaultKind;
 
-use respan_gateway_conversation::Usage;
 use respan_gateway_conversation::{Assembled, Input, Output};
 use respan_gateway_core::Fault;
 use respan_gateway_http::bytes::{BufMut, Bytes, BytesMut};
@@ -437,7 +436,7 @@ impl Gate {
 
 /// A decoder of a streamed response's events that keeps its start, and
 /// what comes before its first content, back until that content comes, so a
-/// failure before it leaves nothing started. A failure keeps the usage held.
+/// failure before it leaves nothing started. Usage passes through at once.
 #[derive(Debug)]
 pub(crate) struct Held<D> {
     reading: D,
@@ -460,7 +459,7 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
     fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         let from = out.len();
         let result = self.reading.decode(raw, out);
-        self.hold(out, from, result.is_err());
+        self.hold(out, from);
         result
     }
 
@@ -470,7 +469,7 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
         end?;
         let from = out.len();
         let result = self.reading.end(Ok(()), out);
-        self.hold(out, from, result.is_err());
+        self.hold(out, from);
         out.append(&mut self.held);
         result
     }
@@ -481,10 +480,11 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
 }
 
 impl<D> Held<D> {
-    fn hold(&mut self, out: &mut Vec<Output>, from: usize, failed: bool) {
+    fn hold(&mut self, out: &mut Vec<Output>, from: usize) {
         for reply in out.split_off(from) {
             match reply {
                 _ if self.through => out.push(reply),
+                Output::Usage(_) => out.push(reply),
                 ref r if !r.is_content() && self.held.is_empty() => out.push(reply),
                 ref r if !r.is_content() || !shows(r) => self.held.push(reply),
                 _ => {
@@ -492,17 +492,6 @@ impl<D> Held<D> {
                     out.push(reply);
                     self.through = true;
                 }
-            }
-        }
-        if failed && !self.through {
-            let mut usage = Usage::default();
-            for held in self.held.drain(..) {
-                if let Output::Usage(u) = held {
-                    usage += &u;
-                }
-            }
-            if !usage.is_empty() {
-                out.push(Output::Usage(usage));
             }
         }
     }
