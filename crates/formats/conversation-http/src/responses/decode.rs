@@ -749,6 +749,11 @@ impl ResponsesDecoder {
                 };
                 return Err(failure(&error));
             }
+            "response.cancelled" => {
+                return Err(Fault::upstream(
+                    "the response ended as 'cancelled', not completed",
+                ));
+            }
             "response.created" | "response.in_progress" | "response.queued" => {
                 self.start(&v["response"], out);
             }

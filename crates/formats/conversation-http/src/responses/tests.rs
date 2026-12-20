@@ -1787,3 +1787,16 @@ fn an_ask_for_encrypted_reasoning_a_plugin_added_is_written_only_to_a_model_with
         );
     }
 }
+
+#[test]
+fn a_streamed_response_that_was_cancelled_is_an_error() {
+    let mut decoder = ResponsesDecoder::default();
+    let mut out = Vec::new();
+    let event = Bytes::from_static(
+        br#"data: {"type":"response.cancelled","response":{"id":"r1","status":"cancelled"}}"#,
+    );
+    let err = decoder
+        .event(event, &mut out)
+        .expect_err("cancelled must fail");
+    assert!(err.message().contains("cancelled"), "{err}");
+}

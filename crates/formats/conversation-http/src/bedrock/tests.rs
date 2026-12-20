@@ -588,3 +588,41 @@ fn a_response_is_read_by_its_media_type() {
     let refused = answer("application/json", b"{\"message\":\"no\"}".to_vec());
     assert!(refused.is_err_and(|f| f.message().contains("JSON that is not a response")));
 }
+
+#[test]
+fn stream_metadata_deduplicates_usage_and_message_stop_closes_open_blocks() {
+    let mut decoder = ConverseDecoder::default();
+    let mut out = Vec::new();
+    let messages = [
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+        ),
+        event(
+            "metadata",
+            json!({"usage": {"inputTokens": 10, "outputTokens": 4}}),
+        ),
+        event(
+            "metadata",
+            json!({"usage": {"inputTokens": 10, "outputTokens": 6}}),
+        ),
+        event("messageStop", json!({"stopReason": "guardrail_intervened"})),
+    ];
+    for frame in &messages {
+        decoder.decode(frame.clone(), &mut out).expect("decodes");
+    }
+    decoder.end(Ok(()), &mut out).expect("ends");
+    let usages: Vec<Usage> = out
+        .iter()
+        .filter_map(|event| match event {
+            Output::Usage(u) => Some(*u),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages, vec![Usage::new(10, 4), Usage::new(0, 2)]);
+    assert!(out.contains(&Output::block_end(0)));
+    assert!(
+        out.iter()
+            .any(|event| matches!(event, Output::Finish(f) if f.is_filtered()))
+    );
+}
