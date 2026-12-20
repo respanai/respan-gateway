@@ -2377,3 +2377,35 @@ fn choice_level_error_body_is_returned_as_an_error() {
         .expect("the answer as it came");
     assert!(String::from_utf8_lossy(came.0.body()).contains("upstream failed"));
 }
+
+#[test]
+fn non_include_usage_stream_options_survive_round_trip_only_when_streaming() {
+    let body = json!({
+        "model": "m",
+        "stream": true,
+        "stream_options": { "include_obfuscation": false, "include_usage": true },
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let chat = OpenAiChat
+        .decode_request(Bytes::from(body.to_string()))
+        .expect("decode");
+    let mut streaming: Map<String, Value> = OpenAiChat.encode_request(&chat).expect("encode");
+    streaming.insert("stream".into(), true.into());
+    OpenAiChat::prepare_call(&mut streaming);
+    assert_eq!(
+        streaming.get("stream_options"),
+        Some(&json!({ "include_obfuscation": false, "include_usage": true }))
+    );
+
+    let mut non_streaming: Map<String, Value> = OpenAiChat.encode_request(&chat).expect("encode");
+    OpenAiChat::prepare_call(&mut non_streaming);
+    assert!(non_streaming.get("stream_options").is_none());
+
+    non_streaming.insert("stream".into(), false.into());
+    non_streaming.insert(
+        "stream_options".into(),
+        json!({ "include_obfuscation": false }),
+    );
+    OpenAiChat::prepare_call(&mut non_streaming);
+    assert!(non_streaming.get("stream_options").is_none());
+}

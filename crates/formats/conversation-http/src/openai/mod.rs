@@ -300,6 +300,18 @@ impl Schema for OpenAiChat {
             _ => Vec::new(),
         };
         chat.native = OpenAiChat::native(unsupported_fields(v, KNOWN, INERT));
+        if let Some(opts) = v.get("stream_options").and_then(Value::as_object) {
+            let rest: Map<String, Value> = opts
+                .iter()
+                .filter(|(key, val)| key.as_str() != "include_usage" && !val.is_null())
+                .map(|(key, val)| (key.clone(), val.clone()))
+                .collect();
+            if !rest.is_empty() {
+                chat.native = OpenAiChat::with_fields(&chat.native, |fields| {
+                    fields.insert("stream_options".into(), Value::Object(rest));
+                });
+            }
+        }
         read_openai_options::<Self>(&mut chat);
         for m in v["messages"].as_array().into_iter().flatten() {
             let mut message = decode_message::<Self>(m, &ROLES)?;
@@ -485,10 +497,14 @@ impl Schema for OpenAiChat {
     }
 
     /// Asks a provider stream for usage, which the encoder hides from a client that
-    /// did not ask.
+    /// did not ask, and drops `stream_options` from non-streaming requests.
     fn prepare_call(v: &mut Map<String, Value>) {
+        if v.get("stream") != Some(&Value::Bool(true)) {
+            v.shift_remove("stream_options");
+            return;
+        }
         let usage = v.get("stream_options").and_then(|o| o.get("include_usage"));
-        if v.get("stream") != Some(&Value::Bool(true)) || usage == Some(&Value::Bool(true)) {
+        if usage == Some(&Value::Bool(true)) {
             return;
         }
         let options = v.entry("stream_options").or_insert(Value::Null);
