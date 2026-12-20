@@ -186,17 +186,27 @@ const READ_ROLES: Names<Role> = Names(
     PhantomData,
 );
 
-/// Whether a message is instructions: Anthropic has one system prompt for a
-/// system's and a developer's alike.
-fn is_system(m: &Message) -> bool {
-    matches!(m.role, Role::System | Role::Developer)
+/// Whether `m` was read from an inline Anthropic `system` message in `messages`.
+fn is_inline_system(m: &Message) -> bool {
+    m.role == Role::System
+        && AnthropicMessages::fields(&m.native).get("role") == Some(&Value::from("system"))
+}
+
+/// Whether a message belongs in Anthropic's top-level system prompt:
+/// instructions other than an inline Anthropic `system` message.
+fn is_top_system(m: &Message) -> bool {
+    matches!(m.role, Role::System | Role::Developer) && !is_inline_system(m)
 }
 
 /// The parts of the leading system messages, as the system prompt, and
-/// the rest, where a later system message is a user's.
+/// the rest, where a later translated system message is a user's.
 // WARN: a system message's own fields have no place in the prompt; dropped.
 fn split_system(chat: &Input) -> (Vec<Content>, &[Message]) {
-    let lead = chat.messages.iter().take_while(|m| is_system(m)).count();
+    let lead = chat
+        .messages
+        .iter()
+        .take_while(|m| is_top_system(m))
+        .count();
     let (system, rest) = chat.messages.split_at(lead);
     let parts = system.iter().flat_map(|m| m.content.iter().cloned());
     (parts.collect(), rest)
@@ -241,9 +251,11 @@ fn is_empty(m: &Message) -> bool {
     m.content.iter().all(empty) && unsaid(m)
 }
 
-/// Whether a message's fields are none Anthropic writes.
+/// Whether a message's fields are none Anthropic writes beyond its own role.
 fn unsaid(m: &Message) -> bool {
-    AnthropicMessages::fields(&m.native).is_empty()
+    AnthropicMessages::fields(&m.native)
+        .keys()
+        .all(|k| k == "role")
 }
 
 /// Anthropic counts no reasoning apart from the output.
@@ -293,6 +305,22 @@ impl Schema for AnthropicMessages {
     /// Claude is sent only the thinking its model takes (`fit_thinking`).
     fn prepare_call(v: &mut Map<String, Value>) {
         fit_thinking(v);
+    }
+
+    /// The thinking, tool choice and sampling a Messages client wrote, as it
+    /// wrote them, before its model's fit ([`Schema::prepare_call`]).
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        for key in [
+            "thinking",
+            "tool_choice",
+            "max_tokens",
+            "temperature",
+            "top_p",
+        ] {
+            if let Some(value) = original.get(key).filter(|value| !value.is_null()) {
+                v.insert(key.into(), value.clone());
+            }
+        }
     }
 
     fn decoder(&self) -> AnthropicDecoder {
@@ -361,6 +389,11 @@ impl Schema for AnthropicMessages {
         }
         for m in v["messages"].as_array().into_iter().flatten() {
             let mut message = decode_message::<Self>(m, &READ_ROLES)?;
+            if message.role == Role::System {
+                edit_native::<Self, _>(&mut message.native, |f| {
+                    f.insert("role".into(), "system".into());
+                });
+            }
             signed(&mut message, &m["content"]);
             chat.messages.extend(ran_steps(message)?);
         }
@@ -397,10 +430,23 @@ impl Schema for AnthropicMessages {
             .map(writable)
             .enumerate()
             .filter(|(i, m)| *i == last || !is_empty(m));
-        let messages = kept.map(|(_, m)| encode_message::<Self>(&m, &ROLES));
+        let messages = kept.map(|(_, m)| {
+            let mut encoded = encode_message::<Self>(&m, &ROLES)?;
+            if is_inline_system(&m)
+                && m.content.is_empty()
+                && let Some(obj) = encoded.as_object_mut()
+            {
+                obj.insert("content".into(), json!([]));
+            }
+            Ok::<_, Fault>(encoded)
+        });
         let mut messages: Vec<Value> = messages.collect::<Result<_, _>>()?;
-        // WARN: a message whose every part was dropped is left out.
-        messages.retain(|m| m["content"] != json!([]));
+        // WARN: a message whose every part was dropped is left out, except a
+        // directive-only inline system message carrying its own fields.
+        messages.retain(|m| {
+            m["content"] != json!([])
+                || (m["role"] == "system" && m.as_object().is_some_and(|o| o.len() > 2))
+        });
         if messages.is_empty() {
             return Err(Fault::bad_request(
                 "Anthropic needs at least one user or assistant message",

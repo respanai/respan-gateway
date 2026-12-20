@@ -30,6 +30,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: None,
     binary_text: false,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// A session's audio format, both ways, until its `config` says another.
@@ -55,7 +56,7 @@ type Clock = Box<dyn FnMut() -> Instant + Send>;
 /// are the kind's; the rest, such as its own `say`, stays native. It bills
 /// a conversation by its
 /// minutes and says no usage, so the seconds since its conversation was
-/// created are [`Output::Seconds`] at each frame but its audio, and at its
+/// created are [`Output::Duration`] at each frame but its audio, and at its
 /// end. Its client
 /// routes by `?model=`, as a Gemini Live client does; a call names the
 /// model routing chose, else that one, else the one its `config` names.

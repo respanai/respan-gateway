@@ -75,4 +75,4 @@ pub use edge::{
     Body, ClientIo, Completion, Frames, ProviderIo, Reply, Rewrite, Sent, connect, handle,
     handle_live,
 };
-pub use upstream::{Connect, KeyIn, Reach, Upstream, VendorId};
+pub use upstream::{Connect, FirstFrameAuth, KeyIn, Reach, Upstream, VendorId};

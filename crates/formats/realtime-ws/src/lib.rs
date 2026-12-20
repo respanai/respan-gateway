@@ -4,13 +4,17 @@
 //!
 //! - [`OpenAiRealtime`]: OpenAI Realtime, `openai-realtime`.
 //! - [`GeminiLive`]: Gemini Live, `gemini-live`.
+//! - [`GeminiLiveInteractions`]: Gemini Live Interactions,
+//!   `gemini-live-interactions`.
 //! - [`MistralRealtime`]: Mistral's realtime transcription, `mistral-realtime`.
+//! - [`MetaRealtime`]: Meta's Muse Realtime Voice, `meta-realtime`.
 //! - [`OpenAiLive`]: OpenAI's Live API, `openai-live`, full duplex.
 //! - [`PhonicSts`]: Phonic's speech-to-speech, `phonic-sts`, full duplex.
 //! - [`DashScopeLive`]: DashScope's Live API, `dashscope-live`, as a
 //!   provider speaks it.
 //!
-//! [`OpenAiRealtime`], [`GeminiLive`], [`OpenAiLive`] and [`PhonicSts`]
+//! [`OpenAiRealtime`], [`GeminiLive`], [`GeminiLiveInteractions`],
+//! [`MetaRealtime`], [`OpenAiLive`] and [`PhonicSts`]
 //! decode each frame into the kind's events, keeping what the kind has no
 //! place for as their own (an event's `native`, or a native event), and
 //! write them back: a relay to the same
@@ -31,8 +35,10 @@ mod audio;
 mod calls;
 mod foreign;
 mod gemini;
+mod interactions;
 mod json;
 mod live;
+mod meta;
 mod mistral;
 mod openai;
 mod phonic;
@@ -40,7 +46,9 @@ mod session;
 
 pub use calls::Calls;
 pub use gemini::GeminiLive;
+pub use interactions::GeminiLiveInteractions;
 pub use live::{DashScopeLive, OpenAiLive};
+pub use meta::MetaRealtime;
 pub use mistral::MistralRealtime;
 pub use openai::{OpenAiRealtime, OpenAiRealtimeBeta};
 pub use phonic::PhonicSts;
@@ -67,6 +75,8 @@ pub trait Natives: Sized + 'static {
 }
 impl Natives for OpenAiRealtime {}
 impl Natives for GeminiLive {}
+impl Natives for GeminiLiveInteractions {}
+impl Natives for MetaRealtime {}
 impl Natives for OpenAiLive {}
 
 use respan_gateway_core::Native;

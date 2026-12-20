@@ -407,7 +407,9 @@ fn a_vendor_is_every_format_it_speaks() {
             "gemini-embeddings",
             "gemini-images",
             "gemini-live",
+            "gemini-live-interactions",
             "mistral-realtime",
+            "meta-realtime",
             "phonic-sts",
             "gemini-omni",
             "decisions",
@@ -1441,6 +1443,161 @@ async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
         assert_eq!(call["input"], body["input"]);
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn a_meta_realtime_session_takes_its_key_in_its_first_frame() {
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::{accept_hdr_async, connect_async, tungstenite::Message as Ws};
+
+    type Seen = Arc<Mutex<(Option<String>, Vec<Value>)>>;
+    let seen: Seen = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let seen_srv = seen.clone();
+    let server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut auth_header = None;
+        let ws = accept_hdr_async(stream, |req: &Request, res: Response| {
+            auth_header = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Ok(res)
+        })
+        .await
+        .expect("accept");
+        seen_srv.lock().expect("seen").0 = auth_header;
+        let (mut tx, mut rx) = ws.split();
+        let Some(Ok(Ws::Text(first))) = rx.next().await else {
+            panic!("missing handshake");
+        };
+        let handshake: Value = serde_json::from_str(&first).expect("handshake json");
+        seen_srv.lock().expect("seen").1.push(handshake);
+        let created = json!({
+            "event_id": "srv-1",
+            "type": "session.created",
+            "message": { "type": "session.created", "session": { "id": "sess-1" } }
+        });
+        tx.send(Ws::Text(created.to_string().into()))
+            .await
+            .expect("send created");
+        while let Some(Ok(msg)) = rx.next().await {
+            if let Ws::Text(text) = msg {
+                let frame: Value = serde_json::from_str(&text).expect("frame json");
+                let is_create = frame["type"] == "response.create";
+                seen_srv.lock().expect("seen").1.push(frame);
+                if is_create {
+                    let done = json!({
+                        "event_id": "srv-2",
+                        "type": "response.done",
+                        "message": { "type": "response.done", "response": { "id": "resp-1", "status": "completed" } }
+                    });
+                    tx.send(Ws::Text(done.to_string().into()))
+                        .await
+                        .expect("send done");
+                    break;
+                }
+            }
+        }
+    });
+
+    let text = format!(
+        "providers = {{ meta = {{ formats = \"meta-realtime\", base_url = \"ws://{addr}/v1\", key = \"provider-secret\" }} }}\n"
+    );
+    let config = Config::parse(&text).expect("config");
+    let app = App::new(config).expect("gateway");
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("gw listener");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+    let gw_srv = tokio::spawn(async move {
+        let _ = app.serve(gw_listener, std::future::pending()).await;
+    });
+
+    let url = format!("ws://{gw_addr}/v1/voice/realtime?model=muse-realtime-voice-1.0");
+    let (mut client, _) = connect_async(&url).await.expect("connect");
+    let open = json!({
+        "authorization": { "access_token": "client-dummy" },
+        "model": "muse-realtime-voice-1.0",
+        "session": { "instructions": "Be brief." }
+    });
+    client
+        .send(Ws::Text(open.to_string().into()))
+        .await
+        .expect("send open");
+    let Some(Ok(Ws::Text(created))) = client.next().await else {
+        panic!("missing created");
+    };
+    let created: Value = serde_json::from_str(&created).expect("created json");
+    assert_eq!(created["type"], "session.created");
+
+    let req = json!({
+        "event_id": "cli-1",
+        "type": "response.create",
+        "message": { "type": "response.create" }
+    });
+    client
+        .send(Ws::Text(req.to_string().into()))
+        .await
+        .expect("send create");
+    let Some(Ok(Ws::Text(done))) = client.next().await else {
+        panic!("missing done");
+    };
+    let done: Value = serde_json::from_str(&done).expect("done json");
+    assert_eq!(done["type"], "response.done");
+    let _ = client.close(None).await;
+
+    let (auth_header, frames) = {
+        let guard = seen.lock().expect("seen");
+        (guard.0.clone(), guard.1.clone())
+    };
+    assert_eq!(auth_header, None);
+    assert_eq!(
+        frames[0]["authorization"]["access_token"],
+        "provider-secret"
+    );
+    assert_eq!(frames[0]["model"], "muse-realtime-voice-1.0");
+    assert_eq!(frames[1]["type"], "response.create");
+
+    server.abort();
+    gw_srv.abort();
+}
+
+#[test]
+fn gemini_routes_duplex_models_to_live_interactions() {
+    let plan = plan("providers = { gemini = { vendor = \"gemini\", key = \"AIza\" } }\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let route = |format, model| plan.routes.route(kind::REALTIME, format, Some(model));
+    assert_eq!(
+        route("openai-realtime", "gemini-live-duplex-1")
+            .expect("duplex route")
+            .internal,
+        "gemini:gemini-live-interactions"
+    );
+    assert_eq!(
+        route("gemini-live-interactions", "gemini-live-1")
+            .expect("interactions route")
+            .internal,
+        "gemini:gemini-live-interactions"
+    );
+    assert_eq!(
+        route("openai-realtime", "gemini-live-1")
+            .expect("bidi route")
+            .internal,
+        "gemini:gemini-live"
+    );
+    assert_eq!(
+        route("openai-realtime", "gemini-4-live")
+            .expect("gemini-4-live route")
+            .internal,
+        "gemini:gemini-live"
+    );
 }
 
 /// Each call of a conversation's request asks for its reasoning encrypted

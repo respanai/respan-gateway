@@ -652,3 +652,47 @@ fn openai_request_options_survive_both_openai_formats() {
         }
     }
 }
+
+#[test]
+fn an_unseeded_request_streams_by_the_path_its_own_format_reads() {
+    use respan_gateway_http::raw::Original;
+
+    let body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+    });
+    let raw = Bytes::from(body.to_string());
+    let mut chat = GeminiGenerate.decode_request(raw.clone()).expect("read");
+    chat.model = Some("gemini-2.5-flash".into());
+    let sent_to = |uri: &'static str| {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(raw.clone())
+            .expect("request");
+        let original = Original::new(request);
+        let mut head = http::Request::new(()).into_parts().0;
+        super::exchange::post(
+            GeminiGenerate,
+            &mut head,
+            Some(&chat),
+            Some(&original),
+            None,
+        )
+        .expect("call");
+        head.uri.to_string()
+    };
+    for stream_uri in [
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+    ] {
+        assert_eq!(
+            sent_to(stream_uri),
+            "/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+            "{stream_uri}"
+        );
+    }
+    assert_eq!(
+        sent_to("/v1beta/models/gemini-2.5-flash:generateContent"),
+        "/models/gemini-2.5-flash:generateContent"
+    );
+}

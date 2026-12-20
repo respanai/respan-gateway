@@ -27,7 +27,7 @@ Each vendor is in one of two tiers:
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/respan-dark.svg"><img src="assets/vendors/respan.svg" width="20" height="20" alt=""></picture> | Respan | `respan` | `RESPAN_API_KEY` | `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, `decisions` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/openai-dark.svg"><img src="assets/vendors/openai.svg" width="20" height="20" alt=""></picture> | OpenAI | `openai` | `OPENAI_API_KEY` | `openai-chat`, `openai-responses`, `openai-realtime`, `openai-live`, `openai-images`, `openai-transcriptions`, `openai-speech`, `openai-embeddings`, `openai-decisions` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/anthropic-dark.svg"><img src="assets/vendors/anthropic.svg" width="20" height="20" alt=""></picture> | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `anthropic-messages` |
-| <img src="assets/vendors/gemini.svg" width="20" height="20" alt=""> | Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-generate`, `openai-chat`, `gemini-live`, `gemini-images`, `gemini-omni`, `gemini-decisions`, `gemini-embeddings`, `gemini-speech`, `gemini-transcriptions` |
+| <img src="assets/vendors/gemini.svg" width="20" height="20" alt=""> | Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-generate`, `openai-chat`, `gemini-live`, `gemini-live-interactions`, `gemini-images`, `gemini-omni`, `gemini-decisions`, `gemini-embeddings`, `gemini-speech`, `gemini-transcriptions` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/ollama-dark.svg"><img src="assets/vendors/ollama.svg" width="20" height="20" alt=""></picture> | Ollama | `ollama` | none; `OLLAMA_HOST` says where | `openai-chat`, `openai-embeddings` |
 | <img src="assets/vendors/typesafe.png" width="20" height="20" alt=""> | TypeSafe | `typesafe` | `TYPESAFE_API_KEY` | `decisions` |
 
@@ -95,7 +95,7 @@ as data URLs of their bytes.
 
 ## Provider settings from OpenAI clients
 
-A client of `openai-speech`, `openai-transcriptions` or `openai-videos` can
+A client of `openai-images`, `openai-speech`, `openai-transcriptions` or `openai-videos` can
 set what only one provider has in a top-level `provider` field, as OpenRouter
 takes it: `{"options": {"<vendor id>": {"<key>": <value>}}}`, each vendor by
 its id in the tables above. A call to a provider of that vendor carries those
@@ -136,6 +136,7 @@ covers, such as a video's size, is set by that field only.
 | `runway-images` | `runway` | `contentModeration` |
 | `runway-videos` | `runway` | `contentModeration`, `videoUri` |
 | `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
+| `meta-videos` | `meta` | `safety_identifier`, `reference_images`, `reference_audios` |
 | `openrouter-videos` | `openrouter` | the `provider` object is OpenRouter's own and is sent as it is |
 
 `provider` is the gateway's own field: a call in OpenAI's own spec (`openai-speech`,
@@ -182,12 +183,17 @@ and the key in `api-key`) and
 `openai-live` (OpenAI's Live API, which its Live models
 such as `gpt-live-1` speak, and which OpenAI sends a session with one in),
 `wss://generativelanguage.googleapis.com` for `gemini-live`,
+`wss://generativelanguage.googleapis.com/v1beta` for
+`gemini-live-interactions` (its Live Interactions API, spoken by
+`gemini-live-duplex-1` and `gemini-live-1`),
 `wss://api.mistral.ai/v1` for `mistral-realtime`: Mistral's realtime
 transcription, the key a bearer token and the model at `?model=`, which
 transcribes for an OpenAI Realtime transcription as its own clients
 transcribe with OpenAI's and Gemini's models; `wss://api.phonic.ai/v1` for `phonic-sts`:
 Phonic's speech-to-speech, which its models such as `phonic-1` speak, the
-key a bearer token and the model in its `config`.
+key a bearer token and the model in its `config`, and `wss://api.meta.ai/v1`
+for `meta-realtime`: Meta's Muse Realtime Voice at `/voice/realtime`, taking its
+key in the first frame's `authorization.access_token`.
 A provider that still speaks OpenAI Realtime's beta protocol takes
 `openai-realtime-beta` and its own `wss://` base URL, such as
 `wss://api.stepfun.ai/v1`: the key a bearer token and the model at
@@ -264,9 +270,13 @@ DeepRelay's formats take its API with the version, `https://api.deeprelay.ai/v1`
 the key a bearer token. Its videos take a creation's `seconds` as a number,
 not OpenAI's string, and end `cancelled` or `expired`, read as `failed`.
 
-Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`) and
-`meta-segmentations` (its Segment Anything models at `/responses`) take
-its API with the version, `https://api.meta.ai/v1`, the key a bearer token.
+Meta's `meta-transcriptions` (speech recognition at `/asr/transcribe`),
+`meta-videos` (video generation at `/videos`), and `meta-segmentations`
+(its Segment Anything models at `/responses`) take its API with the
+version, `https://api.meta.ai/v1`, the key a bearer token. Its
+`meta-realtime` (Muse Realtime Voice at `/voice/realtime`) uses
+`wss://api.meta.ai/v1`, ignores HTTP `Authorization`, and sends the key in the
+opening JSON frame's `authorization.access_token`.
 
 Respan's formats sit under one API, `https://api.respan.ai/api`:
 `openai-chat` and `openai-responses` at it, `anthropic-messages` at

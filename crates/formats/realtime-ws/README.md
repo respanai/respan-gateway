@@ -11,6 +11,11 @@ a format per spec:
   `/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
   after `wss://generativelanguage.googleapis.com`. Its server sends JSON in
   binary frames, which its transport takes as text.
+- `GeminiLiveInteractions`, `gemini-live-interactions`: at
+  `/interactions/live` after `wss://generativelanguage.googleapis.com/v1beta`,
+  the Live Interactions API spoken by `gemini-live-duplex-1` and
+  `gemini-live-1`. Its server sends JSON in binary frames, which its
+  transport takes as text.
 - `OpenAiRealtimeBeta`, `openai-realtime-beta`: OpenAI Realtime's beta
   protocol, which providers that adopted it before GA still speak, sent to
   `/realtime` after the provider's base URL. It is no client's format: GA
@@ -24,6 +29,10 @@ a format per spec:
   converted to until a session names a format.
 - `MistralRealtime`, `mistral-realtime`: Mistral's realtime transcription, at
   `/audio/transcriptions/realtime` after `wss://api.mistral.ai/v1`.
+- `MetaRealtime`, `meta-realtime`: Meta's Muse Realtime Voice, at
+  `/voice/realtime` after `wss://api.meta.ai/v1`. Its provider ignores HTTP
+  `Authorization` and authenticates on the first JSON frame
+  (`authorization.access_token`), which its transport injects before sending.
 - `OpenAiLive`, `openai-live`: OpenAI's Live API, which its full-duplex
   Live models (`gpt-live-1`) speak, at `/live/sessions` after
   `wss://api.openai.com/v1`, with no query.
@@ -82,8 +91,20 @@ them, so `clientContent` and `toolResponse` are written whole.
 `OpenAiLive` does the same for OpenAI's Live API: the session's start and
 updates (its model, instructions, voice and one audio format), audio both
 ways, both transcripts and errors. Its usage, the session's seconds so far,
-is `Seconds` beyond the last, beside the event, which stays native, as
+is `Duration` beyond the last, beside the event, which stays native, as
 delegation and the rest do. It is full duplex: no turns or responses.
+
+`GeminiLiveInteractions` does the same for Google's Live Interactions API:
+`interaction.create` (its model, `store: false`, instructions, function tools,
+voice and input audio rate), `interaction.update`, audio both ways (16 kHz
+PCM in, 24 kHz PCM out), `output.transcript.*`, `function_call` /
+`function_result`, `output.interrupted`, token deltas (`usage_update` and
+cumulative fields on `interaction.status_update` / `interaction.completed` /
+`interaction.cancelled`), billed duration (`Output::Duration` from
+`total_audio_seconds`, `total_audio_video_seconds`, and `total_standby_seconds`),
+and errors.
+Video frames (`input.video.append`), `step.*`, `interaction.requires_reconnection`,
+and session lifecycle events stay native.
 
 `PhonicSts` does the same for Phonic's speech-to-speech: its `config` (its
 model, system prompt, voice and both audio formats), audio both ways, its
@@ -94,14 +115,14 @@ model's turns
 (`assistant_started_speaking`, `assistant_finished_speaking`,
 `interrupted_response`) and the transcript each audio chunk carries, and
 errors. It bills a conversation by its minutes and says no usage, so the
-seconds since its `conversation_created` are `Seconds` at each frame but
+seconds since its `conversation_created` are `Duration` at each frame but
 its audio, and at its end. A tool's call ends the response it is made in,
 and the audio after it begins another, so a response's start or end that
 Phonic did not say is made up, and not written to its own client. A
 `config`'s own tools and push to talk, `say`, `generate_reply` and the rest
 stay native.
 
-`OpenAiRealtime`, `GeminiLive`, `OpenAiLive` and `PhonicSts` write each other's events
+`OpenAiRealtime`, `GeminiLive`, `GeminiLiveInteractions`, `MetaRealtime`, `OpenAiLive` and `PhonicSts` write each other's events
 too: see [Translation](#translation).
 
 Plugins filter events with `cx.filter(|e: &mut Output| ..)` (client edge)
@@ -164,6 +185,42 @@ What one spec has and the other has not is emulated, dropped or refused:
   turns, responses, token usage and whole transcripts are not written;
   text and tools' calls are refused. OpenAI sends a session with a Live
   model (`gpt-live-` and a version) to its Live API, any other to Realtime.
+- To Gemini Live Interactions: the session is created before its
+  `interaction.create`. Of a later session only its tools are sent, as a
+  duplex model takes no other change, and it is acknowledged with the session
+  as it then is; a Live Interactions client's own update is sent whole. The
+  user's audio is converted to 16 kHz PCM, unless it is 24 kHz PCM for a model
+  that is not duplex. A voice is kept only from a Live Interactions client. A commit and a `response.create` are
+  dropped, as it answers by its own voice detection. `response.cancel` ends
+  the response at once and drops the rest of it, until the user's next turn,
+  as the API's own cancel ends the whole interaction. A tool's answer that is
+  no JSON object is the object `{"output": ..}`. A transcription, text output and,
+  to a duplex model, turns the client ends and messages are refused. Its audio
+  never pauses: silence between responses is not written to another format's
+  client.
+- From Gemini Live Interactions: the first session told of is its
+  `interaction.created`; transcripts are told in `output.transcript.*`, an
+  interrupted response as `output.interrupted`, and usage, responses' starts
+  and whole transcripts of the user's are not written; text is refused. Gemini
+  sends a session with a duplex model (`gemini-live-duplex-`) to this API, any
+  other to the Live API unless its client speaks this one to `gemini-live-1`.
+- To Meta: the session is created before its handshake, and Meta's
+  `session.created` acknowledges it; a later session is acknowledged, what it
+  changes dropped, as the handshake fixes the session. The user's audio is
+  converted to 24 kHz PCM, the one format Meta takes. A voice is kept only from
+  a Meta client, as another format's names another vendor's. A VAD's silence is
+  the nearest of the delays Meta takes (200 to 1000 ms, by 200). With turns the
+  client ends, Meta answers each commit, and the response asked for right
+  after it is dropped, as Meta ignores one that comes so soon. A system
+  message is a developer instruction. A commit under its voice detection, other
+  VAD tuning and a response's own settings are dropped. A transcription, text
+  output, tools and their answers, and any other message are refused.
+- From Meta: its wall-clock seconds since `session.created` are told at each
+  event but audio, and at its end; its delegations, and the whole transcript
+  of a user's turn it has begun to answer, are not told to another format's
+  client. An error of its key is the provider's, not the client's.
+  To a Meta client, the first session told of is its `session.created`, and
+  usage is not written; text and tools' calls are refused.
 - To Phonic: the session is fixed at its `config`, each audio format the
   client's if it takes it, else 44.1 kHz PCM; a later session is
   acknowledged, what it changes dropped. Audio is sent in chunks of at most 40 ms, the

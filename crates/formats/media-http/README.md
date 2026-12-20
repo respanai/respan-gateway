@@ -93,7 +93,7 @@ vendor's own settings by the id the vendors' config names it with
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
 `together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`,
 `elevenlabs-speech`, `elevenlabs-transcriptions`, `vidu-videos`,
-`runway-images`, `runway-videos`, `ideogram-images`) reads the settings of its
+`runway-images`, `runway-videos`, `ideogram-images`, `meta-videos`) reads the settings of its
 call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
@@ -120,6 +120,7 @@ reads of a request. The keys:
 | `runway-images` | `runway` | `contentModeration` |
 | `runway-videos` | `runway` | `contentModeration`, `videoUri` |
 | `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
+| `meta-videos` | `meta` | `safety_identifier`, `reference_images`, `reference_audios` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
@@ -382,6 +383,25 @@ provider only, its key a bearer token, its base URL the API with its version
 - The transcript is the answer's `transcript`, its length and the seconds
   billed its `audioDurationMs`, and its `turns`, which a `mode` asks for,
   the segments, each with its speaker, if named.
+
+`meta::MetaVideos`, named `meta-videos`: Meta's video generation
+(`muse-video-2.0`), as a provider only, its key a bearer token, its base
+URL the API with its version (`https://api.meta.ai/v1`). Its job ids are
+Meta's after `meta_`, which `video::VideoJobs` routes a follow-up by.
+
+- `POST /videos` makes a job: the kind's `seconds` go as `duration`,
+  `aspect_ratio` (or the nearest of `size`) as `ratio`, `resolution` as
+  `resolution`, its reference image, a URL or a data URL of its bytes, as
+  the item of `reference_images`, and its `meta-videos` native fields as
+  they are. `negative_prompt`, `seed` and `generate_audio` are refused,
+  400, before any call.
+- `GET /videos/{id}` polls it (`queued`, `in_progress`, `completed` and
+  `failed` are the kind's), and `GET /videos/{id}/content` downloads the
+  MP4; another format's operation, such as OpenAI's remix, delete, list or
+  thumbnail, is refused, 400, before any call.
+- A client of OpenAI's endpoint may send `provider.options.meta` keys
+  (`safety_identifier`, `reference_images`, `reference_audios`), which join
+  the body unless already mapped.
 
 `minimax::MiniMaxVideos`, named `minimax-videos`: MiniMax's video
 generation (its `/v2` API, the H3 models), as a provider only, its key a

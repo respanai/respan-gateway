@@ -1961,12 +1961,15 @@ fn efforts_above_high_are_written_verbatim_or_as_the_nearest() {
         anthropic.ok().map(|v| v["output_config"].clone()),
         Some(json!({ "effort": name }))
     );
-    // Gemini's highest thinking level is `xhigh`.
+    // Gemini's highest thinking level is `XHIGH`.
     let gemini = GeminiGenerate.encode_request(&chat).map(Value::from);
     let level = gemini
         .ok()
         .map(|v| v["generationConfig"]["thinkingConfig"].clone());
-    assert_eq!(level.map(|t| t["thinkingLevel"].clone()), Some(json!(name)));
+    assert_eq!(
+        level.map(|t| t["thinkingLevel"].clone()),
+        Some(json!(name.to_ascii_uppercase()))
+    );
     // A budget is the effort nearest it, and an effort beside it wins.
     chat.options.reasoning = Some(Reasoning::budget(1024));
     let sent = |chat: &Input| {
@@ -2163,6 +2166,50 @@ fn a_providers_reasoning_beyond_its_output_stays_within_it() {
     let usage = respan_gateway_conversation::Totals::default().increment(&read);
     assert_eq!((usage.reasoning_tokens, usage.output_tokens), (76, 76));
     assert!(check_usage(&usage, USAGE).is_ok());
+}
+
+#[test]
+fn reasoning_a_total_proves_separate_is_added_to_the_output() {
+    // Separate with total_tokens == prompt + completion + reasoning (completion = 0).
+    let raw_zero = json!({
+        "prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 510,
+        "completion_tokens_details": { "reasoning_tokens": 500 },
+    });
+    let unary = usage_of(&raw_zero).expect("read");
+    assert_eq!((unary.output_tokens, unary.reasoning_tokens), (500, 500));
+    let streamed = respan_gateway_conversation::Totals::default().increment(&unary);
+    assert_eq!(
+        (streamed.output_tokens, streamed.reasoning_tokens),
+        (500, 500)
+    );
+    assert!(check_usage(&streamed, USAGE).is_ok());
+
+    // Separate with total_tokens == prompt + completion + reasoning (completion > 0).
+    let raw_split = json!({
+        "prompt_tokens": 10, "completion_tokens": 50, "total_tokens": 260,
+        "completion_tokens_details": { "reasoning_tokens": 200 },
+    });
+    let split = usage_of(&raw_split).expect("read");
+    assert_eq!((split.output_tokens, split.reasoning_tokens), (250, 200));
+    let split_streamed = respan_gateway_conversation::Totals::default().increment(&split);
+    assert_eq!(
+        (
+            split_streamed.output_tokens,
+            split_streamed.reasoning_tokens
+        ),
+        (250, 200)
+    );
+
+    // Inclusive: total_tokens == prompt + completion (reasoning is already inside completion).
+    let raw_inclusive = json!({
+        "prompt_tokens": 10, "completion_tokens": 250, "total_tokens": 260,
+        "completion_tokens_details": { "reasoning_tokens": 200 },
+    });
+    let inclusive = usage_of(&raw_inclusive).expect("read");
+    assert_eq!(
+        (inclusive.output_tokens, inclusive.reasoning_tokens),
+        (250, 200)
+    );
 }
 
 #[test]
