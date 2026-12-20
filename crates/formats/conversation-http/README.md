@@ -59,7 +59,10 @@ can read it (the module docs give each shape): the response's own fields in the 
 `{"response": {..}}`; a choice's and its message's or delta's as a native
 `{"choices": [..]}`; usage's own as a native `{"usage": {..}}`. A vendor's
 other departures from the spec are its plugins' in the
-[vendors crate](../../vendors/README.md), which read these. A response's
+[vendors crate](../../vendors/README.md), which read these. A compatible
+vendor's filter reason (`sensitive`, `content_filtered`,
+`guardrail_intervened`) is a native finish whose fallback is filtered, and an
+`error` on the first choice is the response's error. A response's
 reasoning is read from `reasoning_content`, else `reasoning`, where
 OpenAI-compatible vendors that reason say it, and written as
 `reasoning_content`; a request has no field for a past turn's reasoning,
@@ -95,8 +98,8 @@ becomes a `user` message.
 Thinking is the kind's reasoning; its signature, and what else the kind has
 no form for, stays native to this format. Reasoning without its signature,
 which Anthropic refuses, is left out of a request. A full context window
-(`model_context_window_exceeded`) is a native finish whose fallback is the
-token limit.
+(`model_context_window_exceeded`) or a pause after compaction (`compaction`)
+is a native finish whose fallback is the token limit.
 
 A call the gateway ran ([below](#calls-the-gateway-ran)) is an `mcp_tool_use`
 block of `server_name` `respan-gateway`, then the `mcp_tool_result` that
