@@ -1613,6 +1613,63 @@ fn a_dotted_claude_3_7_keeps_its_thinking_budget() {
 }
 
 #[test]
+fn a_messages_clients_own_fields_are_sent_as_written_then_fitted_to_the_model() {
+    let round_trip = |original: Value| {
+        let chat = AnthropicMessages
+            .decode_request(Bytes::from(original.to_string()))
+            .expect("read");
+        let mut v = AnthropicMessages.encode_request(&chat).expect("encode");
+        AnthropicMessages::respell(&original, &mut v);
+        AnthropicMessages::prepare_call(&mut v);
+        Value::Object(v)
+    };
+
+    // `thinking: disabled` beside `output_config.effort`: both as written.
+    let out = round_trip(json!({
+        "model": "claude-opus-4-6",
+        "max_tokens": 1024,
+        "thinking": { "type": "disabled" },
+        "output_config": { "effort": "high" },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["thinking"], json!({ "type": "disabled" }));
+    assert_eq!(out["output_config"], json!({ "effort": "high" }));
+
+    // A budget, its `max_tokens` and the sampling, as written.
+    let out = round_trip(json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 800,
+        "thinking": { "type": "enabled", "budget_tokens": 500 },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["max_tokens"], 800);
+    assert_eq!(
+        out["thinking"],
+        json!({ "type": "enabled", "budget_tokens": 500 })
+    );
+    let out = round_trip(json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 800,
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "tool_choice": { "type": "any" },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["temperature"], 0.5);
+    assert_eq!(out["top_p"], 0.9);
+    assert_eq!(out["tool_choice"], json!({ "type": "any" }));
+
+    // The model's fit still follows: a budget is adaptive from Claude 4.6.
+    let out = round_trip(json!({
+        "model": "claude-opus-4-6",
+        "max_tokens": 4096,
+        "thinking": { "type": "enabled", "budget_tokens": 32000 },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["thinking"], json!({ "type": "adaptive" }));
+}
+
+#[test]
 fn a_jpg_image_is_sent_as_the_jpeg_anthropic_takes() {
     let image =
         json!({ "type": "image_url", "image_url": { "url": "data:image/jpg;base64,/9j/4AAQ" } });

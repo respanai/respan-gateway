@@ -63,6 +63,23 @@ impl Original {
     pub fn get(&self) -> Option<&Request<Bytes>> {
         self.request.get()
     }
+    /// A copy of this wire with its request headers edited by `edit`, keeping
+    /// memoized values only when `Content-Type` is unchanged. `None` while
+    /// the request is unread.
+    pub fn map_headers(&self, edit: impl FnOnce(&mut http::HeaderMap)) -> Option<Self> {
+        let mut request = self.request.get()?.clone();
+        let content_type = request.headers().get(http::header::CONTENT_TYPE).cloned();
+        edit(request.headers_mut());
+        let memo = if request.headers().get(http::header::CONTENT_TYPE) == content_type.as_ref() {
+            Arc::clone(&self.memo)
+        } else {
+            Arc::default()
+        };
+        Some(Self {
+            request: Arc::new(OnceLock::from(request)),
+            memo,
+        })
+    }
     /// A value `make` derives from the request, computed once per type `T`
     /// for every holder of this wire, such as what a format must read of
     /// the body to frame its response: the first `T` made is the one every
@@ -224,5 +241,50 @@ mod tests {
         let shown = format!("{:?}", Original::new(request));
         assert!(shown.contains("authorization"), "{shown}");
         assert!(!shown.contains("sk-secret"), "{shown}");
+    }
+
+    #[test]
+    fn map_headers_preserves_memo_only_when_content_type_is_unchanged() {
+        let mut request = Request::new(Bytes::from_static(b"body"));
+        request.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let wire = Original::new(request);
+        assert_eq!(wire.memo(|_| 1u8), Some(&1));
+
+        let same_type = wire
+            .map_headers(|headers| {
+                headers.insert("x-custom", HeaderValue::from_static("value"));
+            })
+            .expect("mapped wire");
+        assert_eq!(same_type.memo(|_| 2u8), Some(&1));
+        assert_eq!(
+            same_type.get().expect("request").headers().get("x-custom"),
+            Some(&HeaderValue::from_static("value"))
+        );
+
+        let changed_type = wire
+            .map_headers(|headers| {
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain"),
+                );
+            })
+            .expect("mapped wire");
+        assert_eq!(changed_type.memo(|_| 3u8), Some(&3));
+        assert_eq!(wire.memo(|_| 4u8), Some(&1));
+
+        let removed_type = wire
+            .map_headers(|headers| {
+                headers.remove(http::header::CONTENT_TYPE);
+            })
+            .expect("mapped wire");
+        assert_eq!(removed_type.memo(|_| 5u8), Some(&5));
+    }
+
+    #[test]
+    fn map_headers_returns_none_when_unread() {
+        assert!(Original::unread().map_headers(|_| {}).is_none());
     }
 }

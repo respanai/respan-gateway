@@ -852,7 +852,7 @@ fn a_json_array_element_joins_the_data_lines_of_its_event() {
 #[test]
 fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_own() {
     use respan_gateway_conversation::{Effort, Reasoning};
-    for level in ["minimal", "low", "medium", "high"] {
+    for level in ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] {
         let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
             "generationConfig": { "thinkingConfig": { "thinkingLevel": level } } });
         let chat = GeminiGenerate.decode_json(&v).expect("read");
@@ -876,7 +876,95 @@ fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_own() {
     });
     assert_eq!(
         sent.ok().map(|v| v["generationConfig"].clone()),
-        Some(json!({ "thinkingConfig": { "thinkingLevel": "xhigh" } }))
+        Some(json!({ "thinkingConfig": { "thinkingLevel": "XHIGH" } }))
+    );
+}
+
+#[test]
+fn thinking_level_round_trip_preserves_original_case() {
+    for (input_level, expected_encoded, expected_respelled) in [
+        ("XHIGH", "XHIGH", "XHIGH"),
+        ("xhigh", "XHIGH", "xhigh"),
+        ("HIGH", "HIGH", "HIGH"),
+    ] {
+        let original = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": input_level } },
+        });
+        let chat = GeminiGenerate.decode_json(&original).expect("read");
+        let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode");
+        assert_eq!(
+            encoded["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected_encoded,
+            "{input_level}"
+        );
+        GeminiGenerate::respell(&original, &mut encoded);
+        assert_eq!(
+            encoded["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected_respelled,
+            "{input_level}"
+        );
+    }
+}
+
+#[test]
+fn native_gemini_round_trip_preserves_property_ordering_and_plain_mime() {
+    let response_schema = json!({
+        "type": "OBJECT",
+        "properties": {
+            "b": { "type": "STRING" },
+            "a": { "type": "INTEGER" },
+        },
+        "propertyOrdering": ["b", "a"],
+    });
+    let tool_params = json!({
+        "type": "OBJECT",
+        "properties": {
+            "city": { "type": "STRING" },
+            "unit": { "type": "STRING", "nullable": true },
+        },
+        "propertyOrdering": ["city", "unit"],
+    });
+    let original = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "weather?" }] }],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": tool_params,
+            }]
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+        },
+    });
+    let chat = GeminiGenerate.decode_json(&original).expect("read");
+    let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode");
+    GeminiGenerate::respell(&original, &mut encoded);
+    assert_eq!(
+        encoded["generationConfig"]["responseSchema"],
+        response_schema
+    );
+    assert!(
+        encoded["generationConfig"]
+            .get("responseJsonSchema")
+            .is_none()
+    );
+    let decl = &encoded["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["parameters"], tool_params);
+    assert!(decl.get("parametersJsonSchema").is_none());
+
+    // `responseMimeType: "text/plain"` survives even when `generationConfig` would be empty.
+    let plain = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "responseMimeType": "text/plain" },
+    });
+    let chat = GeminiGenerate.decode_json(&plain).expect("read plain");
+    let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode plain");
+    assert!(encoded.get("generationConfig").is_none());
+    GeminiGenerate::respell(&plain, &mut encoded);
+    assert_eq!(
+        encoded["generationConfig"]["responseMimeType"],
+        "text/plain"
     );
 }
 
@@ -903,16 +991,17 @@ fn a_chats_effort_is_the_thinking_its_gemini_has() {
         ("gemini-2.5-flash-lite", "low", budget(1024, true)),
         ("gemini-2.5-flash-lite", "medium", budget(2048, true)),
         ("gemini-2.5-flash-lite", "high", budget(4096, true)),
-        ("gemini-3.5-flash-lite", "none", level("low", false)),
-        ("gemini-3.5-flash-lite", "minimal", level("low", true)),
-        ("gemini-3.5-flash-lite", "low", level("low", true)),
-        ("gemini-3.5-flash-lite", "medium", level("high", true)),
-        ("gemini-3.5-flash-lite", "high", level("high", true)),
-        ("gemini-3-flash-preview", "none", level("minimal", false)),
-        ("gemini-3-flash-preview", "minimal", level("minimal", true)),
-        ("gemini-3-flash-preview", "medium", level("medium", true)),
-        ("gemini-3.1-pro-preview", "minimal", level("low", true)),
-        ("gemini-3.1-pro-preview", "medium", level("medium", true)),
+        ("gemini-3.5-flash-lite", "none", level("LOW", false)),
+        ("gemini-3.5-flash-lite", "minimal", level("LOW", true)),
+        ("gemini-3.5-flash-lite", "low", level("LOW", true)),
+        ("gemini-3.5-flash-lite", "medium", level("HIGH", true)),
+        ("gemini-3.5-flash-lite", "high", level("HIGH", true)),
+        ("gemini-3-flash-preview", "none", level("MINIMAL", false)),
+        ("gemini-3-flash-preview", "minimal", level("MINIMAL", true)),
+        ("gemini-3-flash-preview", "medium", level("MEDIUM", true)),
+        ("gemini-3.1-pro-preview", "minimal", level("LOW", true)),
+        ("gemini-3.1-pro-preview", "medium", level("MEDIUM", true)),
+        ("gemini-4-neon", "xhigh", level("XHIGH", true)),
         ("gemini-2.0-flash", "high", Value::Null),
     ];
     for (model, effort, want) in cases {

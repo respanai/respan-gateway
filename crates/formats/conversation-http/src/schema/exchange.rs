@@ -77,7 +77,7 @@ pub(crate) fn post<C: Schema>(
         head.headers.entry(*name).or_insert(value);
     }
     let stream = stream.map(|s| s.0).unwrap_or_else(|| {
-        let asked = original.and_then(|w| w.memo(|r| probe(r.body())));
+        let asked = original.and_then(|w| w.memo(asked::<C>));
         asked.is_none_or(|asked| asked.stream)
     });
     match input.and_then(|input| schema.target(input, stream).transpose()) {

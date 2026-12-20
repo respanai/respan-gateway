@@ -307,6 +307,22 @@ impl Schema for AnthropicMessages {
         fit_thinking(v);
     }
 
+    /// The thinking, tool choice and sampling a Messages client wrote, as it
+    /// wrote them, before its model's fit ([`Schema::prepare_call`]).
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        for key in [
+            "thinking",
+            "tool_choice",
+            "max_tokens",
+            "temperature",
+            "top_p",
+        ] {
+            if let Some(value) = original.get(key).filter(|value| !value.is_null()) {
+                v.insert(key.into(), value.clone());
+            }
+        }
+    }
+
     fn decoder(&self) -> AnthropicDecoder {
         AnthropicDecoder::default()
     }
