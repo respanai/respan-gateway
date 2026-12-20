@@ -1825,3 +1825,21 @@ fn another_servers_blocks_and_a_call_without_its_result_stay_as_they_came() {
         .count();
     assert_eq!(calls, 0);
 }
+
+#[test]
+fn compaction_finish_falls_back_to_length_and_cache_usage_survives_without_input_tokens() {
+    let finish = finish_of("compaction");
+    assert_eq!(finish.canonical(), Some(&Finish::Length));
+    let usage = usage_of(&json!({
+        "cache_read_input_tokens": 120,
+        "cache_creation_input_tokens": 30,
+        "cache_creation": { "ephemeral_1h_input_tokens": 10 },
+        "output_tokens": 5
+    }))
+    .expect("usage");
+    assert_eq!(usage.input_tokens, 150);
+    assert_eq!(usage.cached_input_tokens, 120);
+    assert_eq!(usage.cache_write_input_tokens, 30);
+    assert_eq!(usage.cache_write_long_input_tokens, 10);
+    assert_eq!(usage.output_tokens, 5);
+}

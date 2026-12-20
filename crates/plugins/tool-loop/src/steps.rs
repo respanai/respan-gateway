@@ -261,7 +261,7 @@ impl Run {
             })
             .collect();
         let complete = matches!(
-            reading.finish,
+            reading.finish.as_ref().and_then(Finish::canonical),
             None | Some(Finish::ToolUse) | Some(Finish::Stop)
         );
         let goes_on = !calls.is_empty() && !reading.client_calls && complete;

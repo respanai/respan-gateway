@@ -165,6 +165,17 @@ const FINISH: Names<Finish, OpenAiChat> = Names(
     PhantomData,
 );
 
+/// A reason as a [`Finish`]: compatible vendors' filter reasons fall back to
+/// [`Finish::Filtered`] while keeping their native name.
+pub(crate) fn finish_of(reason: &str) -> Finish {
+    match reason {
+        "sensitive" | "content_filtered" | "guardrail_intervened" => {
+            Finish::native(OpenAiChat::native(reason), Some(Finish::Filtered))
+        }
+        _ => FINISH.finish(reason),
+    }
+}
+
 impl Format<ClientIo, Input, Output> for OpenAiChat {
     fn name(&self) -> &str {
         OPENAI

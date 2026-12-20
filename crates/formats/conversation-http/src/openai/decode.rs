@@ -11,7 +11,7 @@ use respan_gateway_sse::event_data;
 use serde_json::{Map, Value, json};
 
 use super::encode::rekey;
-use super::{FINISH, Fields, SIGNED, extra_usage, take_signature, usage_of};
+use super::{Fields, SIGNED, extra_usage, finish_of, take_signature, usage_of};
 
 /// Decodes chunks and whole bodies of OpenAI Chat into events, as the
 /// module says.
@@ -236,6 +236,11 @@ impl OpenAiDecoder {
         let Some(first) = first_choice(v) else {
             return Ok(());
         };
+        if first["error"].is_object() {
+            let wrapped = json!({ "error": first["error"] });
+            let raw = Bytes::from(serde_json::to_vec(v).unwrap_or_default());
+            return Err(error_event(&raw, &wrapped));
+        }
         let body = &first[key];
         let calls = tool_calls(body);
         if let Some(rest) = choice_leftovers(first, key, calls.is_some()) {
@@ -301,7 +306,7 @@ impl OpenAiDecoder {
             self.close(out);
             // A call the request forced finishes as "stop" at OpenAI; a
             // response that made calls ends in tool use all the same.
-            let finish = match (FINISH.finish(reason), self.called) {
+            let finish = match (finish_of(reason), self.called) {
                 (Finish::Stop, true) => Finish::ToolUse,
                 (finish, _) => finish,
             };

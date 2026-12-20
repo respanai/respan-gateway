@@ -378,7 +378,11 @@ pub(crate) fn extra_usage(u: &Value) -> Map<String, Value> {
     let details: [(&str, &[&str]); 2] = [
         (
             "input_tokens_details",
-            &["cached_tokens", "cache_write_tokens"],
+            &[
+                "cached_tokens",
+                "cache_write_tokens",
+                "cache_write_tokens_details",
+            ],
         ),
         ("output_tokens_details", &["reasoning_tokens"]),
     ];

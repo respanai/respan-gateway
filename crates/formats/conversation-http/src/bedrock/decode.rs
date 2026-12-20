@@ -2,7 +2,7 @@
 
 use crate::bedrock::BedrockConverse;
 use crate::schema::{Own, count, ended, unsupported_fields};
-use respan_gateway_conversation::{Block, Output, Start, Usage};
+use respan_gateway_conversation::{Block, Output, Start, Totals, Usage};
 use respan_gateway_core::{ErrorCode, Fault};
 use respan_gateway_eventstream::{Message, Parser};
 use respan_gateway_http::bytes::Bytes;
@@ -17,6 +17,7 @@ use super::finish_of;
 #[derive(Debug)]
 pub struct ConverseDecoder {
     parser: Parser,
+    totals: Totals,
     started: bool,
     finished: bool,
     /// The blocks that are open: those a delta opened lazily, as Converse
@@ -31,6 +32,7 @@ impl Default for ConverseDecoder {
     fn default() -> Self {
         Self {
             parser: Parser::new(None),
+            totals: Totals::default(),
             started: false,
             finished: false,
             open: Vec::new(),
@@ -207,6 +209,10 @@ impl ConverseDecoder {
             "contentBlockStop" if !opaque => self.close(block, out),
             "messageStop" => {
                 self.start(out);
+                let open = std::mem::take(&mut self.open);
+                for block in open {
+                    out.push(Output::block_end(block));
+                }
                 out.extend(
                     v["stopReason"]
                         .as_str()
@@ -218,7 +224,10 @@ impl ConverseDecoder {
             "metadata" => {
                 let usage = usage_of(&v["usage"])?;
                 if !usage.is_empty() {
-                    out.push(Output::Usage(usage));
+                    let step = self.totals.increment(&usage);
+                    if !step.is_empty() {
+                        out.push(Output::Usage(step));
+                    }
                 }
                 self.fields("metadata_fields", v, &["usage"], out);
             }
@@ -292,9 +301,13 @@ impl respan_gateway_http::Decoder<Output> for ConverseDecoder {
         parsed
     }
 
-    fn end(&mut self, end: Result<(), Fault>, _out: &mut Vec<Output>) -> Result<(), Fault> {
+    fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {
         end?;
         self.parser.finish()?;
+        let open = std::mem::take(&mut self.open);
+        for block in open {
+            out.push(Output::block_end(block));
+        }
         ended(self.finished)
     }
 

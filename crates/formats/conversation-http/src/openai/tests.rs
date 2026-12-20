@@ -2344,3 +2344,32 @@ fn a_call_the_gateway_ran_and_its_result_are_left_out() {
     let body = |ran| timeless(body_of(&reply_with_steps(ran)).expect("a body"));
     assert_eq!(body(true), body(false));
 }
+
+#[test]
+fn compatible_filter_finish_reasons_fall_back_to_filtered() {
+    for reason in ["sensitive", "content_filtered", "guardrail_intervened"] {
+        let finish = finish_of(reason);
+        assert!(finish.is_filtered(), "{reason}: {finish:?}");
+        assert_eq!(finish.canonical(), Some(&Finish::Filtered));
+    }
+    assert_eq!(finish_of("stop"), Finish::Stop);
+}
+
+#[test]
+fn choice_level_error_body_is_returned_as_an_error() {
+    let mut decoder = OpenAiDecoder::new();
+    let mut out = Vec::new();
+    let body = json!({
+        "id": "gen-1",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "error",
+            "message": { "role": "assistant", "content": "" },
+            "error": { "code": 502, "message": "upstream failed" }
+        }]
+    });
+    let err = decoder
+        .body(&body, &mut out)
+        .expect_err("choice error must fail");
+    assert!(err.message().contains("upstream failed"), "{err}");
+}
