@@ -301,13 +301,9 @@ impl respan_gateway_http::Decoder<Output> for ConverseDecoder {
         parsed
     }
 
-    fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {
+    fn end(&mut self, end: Result<(), Fault>, _out: &mut Vec<Output>) -> Result<(), Fault> {
         end?;
         self.parser.finish()?;
-        let open = std::mem::take(&mut self.open);
-        for block in open {
-            out.push(Output::block_end(block));
-        }
         ended(self.finished)
     }
 

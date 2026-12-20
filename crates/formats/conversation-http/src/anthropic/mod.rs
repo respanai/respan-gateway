@@ -716,8 +716,7 @@ fn usage_of(u: &Value) -> Result<Usage, Fault> {
     let input = n("input_tokens")?;
     let cached = n("cache_read_input_tokens")?;
     let written = n("cache_creation_input_tokens")?;
-    let long = count(u.pointer("/cache_creation/ephemeral_1h_input_tokens"))?;
-    if input.is_some() || cached.is_some() || written.is_some() || long.is_some() {
+    if input.is_some() || cached.is_some() || written.is_some() {
         let cached = cached.unwrap_or(0);
         let written = written.unwrap_or(0);
         usage.input_tokens = input
@@ -726,6 +725,7 @@ fn usage_of(u: &Value) -> Result<Usage, Fault> {
             .saturating_add(written);
         usage.cached_input_tokens = cached;
         usage.cache_write_input_tokens = written;
+        let long = count(u.pointer("/cache_creation/ephemeral_1h_input_tokens"))?;
         usage.cache_write_long_input_tokens = long.unwrap_or(0).min(written);
     }
     usage.output_tokens = n("output_tokens")?.unwrap_or(0);
