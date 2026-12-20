@@ -19,8 +19,8 @@ use serde_json::{Map, Value, json};
 
 use super::{ROLES, SIGNATURE, SYNTHETIC};
 use crate::schema::{
-    Own, arguments_object, base64_field, edit_native, effort_name, merge_fields, merge_missing,
-    no_such_tool, parse_effort, remainder, required_str, sealed, set, untranslatable,
+    Own, arguments_object, base64_field, edit_native, merge_fields, merge_missing, no_such_tool,
+    parse_effort, remainder, required_str, sealed, set, untranslatable,
 };
 
 /// The id a call of Gemini's without one is given: its position, so that its
@@ -925,8 +925,8 @@ fn gemini_version(model: &str) -> Option<u32> {
 /// A call whose `thinkingConfig` is an effort the kind wrote, its level or
 /// a budget of 0 for none, as a client of another format names it: on
 /// Gemini 3 and later, the level the model has for it (the flash line has
-/// `minimal` and `medium`, Gemini 3.1 Pro `medium`, Gemini 4 Neon `xhigh`;
-/// others round to `low` or `high`, and none is the least level without
+/// `MINIMAL` and `MEDIUM`, Gemini 3.1 Pro `MEDIUM`, Gemini 4 Neon `XHIGH`;
+/// others round to `LOW` or `HIGH`, and none is the least level without
 /// thoughts); on Gemini 2.5 a
 /// thinking budget for it (none is 0); before 2.5, which does not think,
 /// none. Thoughts are included but for none.
@@ -945,7 +945,7 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
         thinking.get("thinkingLevel"),
         thinking.get("thinkingBudget"),
     ) {
-        (Some(level), None) => level.as_str().unwrap_or_default().to_owned(),
+        (Some(level), None) => level.as_str().unwrap_or_default().to_ascii_lowercase(),
         (None, Some(budget)) if budget.as_u64() == Some(0) => "none".to_owned(),
         _ => return,
     };
@@ -957,13 +957,13 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     } else if version >= 3 {
         let flash = model.contains("gemini-3-flash") || model.contains("gemini-3.1-flash");
         let medium = flash || model.contains("gemini-3.1-pro-preview");
-        let floor = if flash { "minimal" } else { "low" };
+        let floor = if flash { "MINIMAL" } else { "LOW" };
         let level = match effort.as_str() {
             "minimal" | "none" => floor,
-            "low" => "low",
-            "medium" if medium => "medium",
-            "xhigh" if model.contains("gemini-4-neon") => "xhigh",
-            _ => "high",
+            "low" => "LOW",
+            "medium" if medium => "MEDIUM",
+            "xhigh" if model.contains("gemini-4-neon") => "XHIGH",
+            _ => "HIGH",
         };
         thinking.shift_remove("thinkingBudget");
         thinking.insert("thinkingLevel".into(), level.into());
@@ -1016,17 +1016,21 @@ pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
 }
 
 /// Gemini's `thinkingLevel` of a named `effort`, which has none for `Off`
-/// (a budget of 0) and whose highest is `xhigh`.
+/// (a budget of 0) and whose highest is `XHIGH`.
 fn level_name(effort: Effort) -> Option<&'static str> {
     match effort {
         Effort::Off => None,
-        Effort::Max => Some("xhigh"),
-        effort => effort_name(effort).ok(),
+        Effort::Minimal => Some("MINIMAL"),
+        Effort::Low => Some("LOW"),
+        Effort::Medium => Some("MEDIUM"),
+        Effort::High => Some("HIGH"),
+        Effort::XHigh | Effort::Max => Some("XHIGH"),
+        _ => None,
     }
 }
 
 /// `thinkingConfig` of `config` with the kind's reasoning over its own: an
-/// effort above Gemini's levels is its highest, `xhigh`.
+/// effort above Gemini's levels is its highest, `XHIGH`.
 fn write_thinking(r: &Reasoning, config: &mut Value) {
     let Some(config) = config.as_object_mut() else {
         return;
@@ -1042,7 +1046,7 @@ fn write_thinking(r: &Reasoning, config: &mut Value) {
     match (r.effort, r.budget_tokens) {
         (Some(Effort::Off), _) => _ = thinking.insert("thinkingBudget".into(), 0.into()),
         (Some(effort), _) => {
-            let level = level_name(effort).unwrap_or("high");
+            let level = level_name(effort).unwrap_or("HIGH");
             thinking.insert("thinkingLevel".into(), level.into());
         }
         (None, Some(n)) => _ = thinking.insert("thinkingBudget".into(), n.into()),

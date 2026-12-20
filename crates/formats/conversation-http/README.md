@@ -279,8 +279,8 @@ to its own format unchanged, and is dropped by another.
 | --- | --- | --- | --- | --- | --- |
 | `effort: Off` | `reasoning_effort: "none"` | `reasoning.effort: "none"` | `thinking: {type: "disabled"}`, the least effort where refused (below) | `thinkingBudget: 0` | as Anthropic's for a Claude, else dropped |
 | `effort: Minimal/Low/Medium/High` | `reasoning_effort` | `reasoning.effort` | `output_config.effort` (`low` for `Minimal`) | `thinkingLevel` | as Anthropic's for a Claude, else dropped |
-| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
-| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
+| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "XHIGH"` | as Anthropic's for a Claude, else dropped |
+| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "XHIGH"` | as Anthropic's for a Claude, else dropped |
 | `budget_tokens: n` | the nearest effort (below) | the nearest effort | `thinking: {type: "enabled", budget_tokens: n}` (at least 1024), on Claude 4.6+ adaptive at the nearest effort | `thinkingBudget: n` | as Anthropic's for a Claude, else dropped |
 | `summary: true` | (dropped) | `reasoning.summary: "auto"` | `thinking.display: "summarized"`, beside a budget or the request's own `thinking` | `includeThoughts: true` | as Anthropic's for a Claude |
 | `summary: false` | (nothing) | (no summary) | `thinking.display: "omitted"`, likewise | `includeThoughts: false` | as Anthropic's for a Claude |
@@ -325,11 +325,13 @@ call is sent none: neither this one, nor one a plugin added to a Responses
 client's call, before the model it is sent was chosen. An ask the client
 made itself is written as it is.
 
-Gemini levels are read in either case and written in lower case. A client of
-another format sends a Gemini 3 or later the level its model has (only
-Gemini 4 Neon has `xhigh`; the others get `high`), at most five stop
-sequences, and `toolConfig.includeServerSideToolInvocations` when a tool
-Google runs is beside function declarations, which Gemini refuses without.
+Gemini levels are read in either case and written in upper case (the
+canonical Proto3 form); a native Gemini request keeps the exact casing it
+sent on round-trip. A client of another format sends a Gemini 3 or later the
+level its model has (only Gemini 4 Neon has `XHIGH`; the others get `HIGH`),
+at most five stop sequences, and
+`toolConfig.includeServerSideToolInvocations` when a tool Google runs is
+beside function declarations, which Gemini refuses without.
 
 ## Finish
 

@@ -476,6 +476,31 @@ impl Schema for GeminiGenerate {
         fit_call(model, v);
     }
 
+    /// Keep the client's exact spelling of `thinkingLevel` on native
+    /// round-trip when it matches case-insensitively.
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        let Some(original_level) = original
+            .pointer("/generationConfig/thinkingConfig/thinkingLevel")
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let Some(thinking) = v
+            .get_mut("generationConfig")
+            .and_then(|c| c.get_mut("thinkingConfig"))
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        if thinking
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .is_some_and(|level| level.eq_ignore_ascii_case(original_level))
+        {
+            thinking.insert("thinkingLevel".into(), original_level.into());
+        }
+    }
+
     fn error_body(fault: &Fault) -> Value {
         let status = respan_gateway_http_faults::status(fault);
         let error = json!({
