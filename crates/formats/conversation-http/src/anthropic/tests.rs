@@ -1671,16 +1671,20 @@ fn a_messages_clients_own_fields_are_sent_as_written_then_fitted_to_the_model() 
 
 #[test]
 fn a_jpg_image_is_sent_as_the_jpeg_anthropic_takes() {
-    let image =
-        json!({ "type": "image_url", "image_url": { "url": "data:image/jpg;base64,/9j/4AAQ" } });
-    let body = json!({ "model": "claude-sonnet-4-5",
-        "messages": [{ "role": "user", "content": [image] }] });
-    let chat = OpenAiChat
-        .decode_request(Bytes::from(body.to_string()))
-        .expect("read");
-    let v = Value::Object(AnthropicMessages.encode_request(&chat).expect("written"));
-    let source = &v["messages"][0]["content"][0]["source"];
-    assert_eq!(source["media_type"], "image/jpeg", "{v}");
+    for url in [
+        "data:image/jpg;base64,/9j/4AAQ",
+        "data:IMAGE/JPG;base64,/9j/4AAQ",
+    ] {
+        let image = json!({ "type": "image_url", "image_url": { "url": url } });
+        let body = json!({ "model": "claude-sonnet-4-5",
+            "messages": [{ "role": "user", "content": [image] }] });
+        let chat = OpenAiChat
+            .decode_request(Bytes::from(body.to_string()))
+            .expect("read");
+        let v = Value::Object(AnthropicMessages.encode_request(&chat).expect("written"));
+        let source = &v["messages"][0]["content"][0]["source"];
+        assert_eq!(source["media_type"], "image/jpeg", "{v}");
+    }
 }
 
 /// A reply in which the gateway ran a call: text, the call (its input in

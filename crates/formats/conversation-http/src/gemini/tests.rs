@@ -269,6 +269,14 @@ fn a_wildcard_type_is_not_sent() {
 }
 
 #[test]
+fn a_jpg_is_sent_as_the_jpeg_gemini_takes() {
+    let bytes = Media::new("image/jpg", MediaSource::Bytes(vec![1].into()));
+    assert_eq!(media_part(&bytes)["inlineData"]["mimeType"], "image/jpeg");
+    let url = Media::new("IMAGE/JPG", MediaSource::Url("u".into()));
+    assert_eq!(media_part(&url)["fileData"]["mimeType"], "image/jpeg");
+}
+
+#[test]
 fn media_reads_by_its_mime_type_and_writes_as_it_came() {
     let body = json!({ "contents": [{ "role": "user", "parts": [
         { "inlineData": { "mimeType": "image/png", "data": "aGk=" } },

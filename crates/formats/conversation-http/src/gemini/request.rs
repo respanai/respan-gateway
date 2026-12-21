@@ -471,10 +471,12 @@ pub fn media_part(media: &Media) -> Value {
             json!({ "fileData": { "fileUri": uri } })
         }
         MediaSource::Url(uri) => {
-            json!({ "fileData": { "mimeType": media.mime_type, "fileUri": uri } })
+            let mime = crate::fields::media_type(&media.mime_type);
+            json!({ "fileData": { "mimeType": mime, "fileUri": uri } })
         }
         MediaSource::Bytes(bytes) => {
-            json!({ "inlineData": { "mimeType": media.mime_type, "data": STANDARD.encode(bytes) } })
+            let mime = crate::fields::media_type(&media.mime_type);
+            json!({ "inlineData": { "mimeType": mime, "data": STANDARD.encode(bytes) } })
         }
     }
 }
