@@ -46,7 +46,7 @@ impl Run {
             None => None,
         };
         let asking = self.inner.servers.iter().filter_map(|server| {
-            if !self.inner.switches.server_on(server) {
+            if !self.inner.switches.server_on(server) || (field != "tools" && !self.whole(server)) {
                 return None;
             }
             let cursor = match &cursors {
