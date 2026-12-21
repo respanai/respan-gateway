@@ -41,7 +41,7 @@
 //! - **Resources** keep their URIs under the server's: `mcp://{server}/{uri}`
 //!   (a template likewise). Nothing is looked up: the URI says the server.
 //!   URIs inside tool and prompt results are given the prefix too, so what
-//!   a tool links to can be read.
+//!   a tool links to can be read (by a key that has the server's resources).
 //! - **Lists** are the first page of every server's, merged, in the order
 //!   `servers` names them. A server with more pages leaves a `nextCursor`,
 //!   which holds the cursors of the servers that have more; it asks for
