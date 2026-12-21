@@ -146,7 +146,9 @@ address**, so nobody who can reach it spends your provider keys.
 A key may be named, may be `admin` (needed for the admin API under
 `/ui/api/`), and may be limited to certain `tools` (`server__tool` globs;
 `[]` for none). A limited key reaches MCP servers only through `/mcp`,
-never `/mcp/{name}`, which offers all of a server's tools. Browser apps on other
+never `/mcp/{name}`, which offers all of a server's tools. It has a server's
+prompts and resources only if its `tools` take in the whole server
+(`github__*`, not `github__search`). Browser apps on other
 origins need a `cors = { origins = [...] }` entry.
 
 ## Routing

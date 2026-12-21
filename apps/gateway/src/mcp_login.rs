@@ -286,6 +286,25 @@ fn text(v: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the authorization server's metadata has no `{key}`"))
 }
 
+/// The page at `url`, which the authorization server names, for a person to
+/// approve at. Only a web page: another scheme could open a file or a
+/// program. Parsing escapes control characters, so it is safe to print.
+fn web_page(url: &str) -> Result<reqwest::Url, String> {
+    let page = reqwest::Url::parse(url).map_err(|e| format!("{url:?}: {e}"))?;
+    match page.scheme() {
+        "https" | "http" => Ok(page),
+        other => Err(format!(
+            "the authorization server names a page to approve at that is not http(s), but `{other}:`"
+        )),
+    }
+}
+
+/// `said`, by a server, with no control characters, which could rewrite
+/// what a terminal shows.
+fn printable(said: &str) -> String {
+    said.chars().filter(|c| !c.is_control()).collect()
+}
+
 struct Endpoints<'a> {
     http: &'a reqwest::Client,
     /// The MCP server's name in the config, for a person.
@@ -458,14 +477,15 @@ impl Endpoints<'_> {
             .as_str()
             .or(device["verification_uri"].as_str())
             .ok_or("the device code names no page to approve it at")?;
+        let verify = web_page(verify)?;
         println!(
-            "To log in to '{}', open\n\n  {verify}\n\nand confirm the code {user_code}.",
-            self.server
+            "To log in to '{}', open\n\n  {verify}\n\nand confirm the code {}.",
+            self.server,
+            printable(user_code)
         );
         // Enter opens the page, while the code is polled for.
         let _opener = typed().filter(|_| has_browser()).map(|mut lines| {
             println!("Press Enter to open it in your browser.");
-            let verify = verify.to_owned();
             Abort(tokio::spawn(async move {
                 while lines.recv().await.is_some() {
                     open(&verify);
@@ -516,7 +536,7 @@ impl Endpoints<'_> {
         scopes: &[String],
         resource: &str,
     ) -> Result<(Client, Value), String> {
-        let authorize = text(auth, "authorization_endpoint")?;
+        let mut url = web_page(&text(auth, "authorization_endpoint")?)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("no port to hear the browser on: {e}"))?;
@@ -528,7 +548,6 @@ impl Endpoints<'_> {
         let verifier = random(32)?;
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let state = random(16)?;
-        let mut url = reqwest::Url::parse(&authorize).map_err(|e| format!("{authorize}: {e}"))?;
         {
             let mut query = url.query_pairs_mut();
             query
@@ -543,7 +562,7 @@ impl Endpoints<'_> {
                 query.append_pair("scope", &scopes.join(" "));
             }
         }
-        let code = tokio::time::timeout(APPROVAL, self.approval(&listener, &state, url.as_str()))
+        let code = tokio::time::timeout(APPROVAL, self.approval(&listener, &state, &url))
             .await
             .map_err(|_| "the login was not approved in time".to_owned())??;
         let mut form = vec![
@@ -573,7 +592,7 @@ impl Endpoints<'_> {
         &self,
         listener: &tokio::net::TcpListener,
         state: &str,
-        url: &str,
+        url: &reqwest::Url,
     ) -> Result<String, String> {
         let lines = typed();
         println!(
@@ -758,8 +777,8 @@ fn has_browser() -> bool {
 }
 
 /// Opens `url` in the default browser.
-fn open(url: &str) {
-    match webbrowser::open(url) {
+fn open(url: &reqwest::Url) {
+    match webbrowser::open(url.as_str()) {
         Ok(()) => println!("Opened in your browser; waiting for your approval..."),
         Err(_) => println!("No browser opens here: open the page on another machine."),
     }
@@ -811,7 +830,7 @@ fn quoted(header: &str, key: &str) -> Option<String> {
 fn error_of(answer: &Value) -> String {
     let code = answer["error"].as_str().unwrap_or_default();
     let what = answer["error_description"].as_str().unwrap_or_default();
-    format!("{code} {what}").trim().to_owned()
+    printable(format!("{code} {what}").trim())
 }
 
 #[cfg(test)]
@@ -826,6 +845,29 @@ mod tests {
             Some("https://a.test/.well-known/oauth-protected-resource/mcp")
         );
         assert_eq!(quoted("Bearer realm=\"x\"", "resource_metadata"), None);
+    }
+
+    #[test]
+    fn only_a_web_page_is_opened_to_approve_at() {
+        for page in ["https://a.test/device?code=x", "http://10.0.0.1:8080/auth"] {
+            assert_eq!(web_page(page).map(String::from).as_deref(), Ok(page));
+        }
+        for other in [
+            "file:///etc/passwd",
+            "file://host.test/share/a.html",
+            r"\\host.test\share\a.exe",
+            r"C:\a.exe",
+            "javascript:alert(1)",
+            "ms-settings:about",
+            "/usr/bin/a",
+            "--flag",
+            "",
+        ] {
+            assert!(web_page(other).is_err(), "{other}");
+        }
+        let escaped = web_page("https://a.test/\u{1b}[2J?q=\u{7}#\u{9b}").expect("a page");
+        assert!(!escaped.as_str().contains(char::is_control));
+        assert_eq!(printable("AB\u{1b}[2J-\r\nCD"), "AB[2J-CD");
     }
 
     #[test]

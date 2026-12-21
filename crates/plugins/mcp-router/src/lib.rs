@@ -35,10 +35,13 @@
 //!   are offered, by that name, and a request's [`ToolScope`] limits it
 //!   further. A server or tool turned off in its [`ToolSwitches`] is not
 //!   offered either, from the next list or call on.
+//! - **A limited key** has a server's prompts, resources and log messages
+//!   only if its [`ToolScope`] takes in every tool of the server
+//!   (`{server}__*`).
 //! - **Resources** keep their URIs under the server's: `mcp://{server}/{uri}`
 //!   (a template likewise). Nothing is looked up: the URI says the server.
 //!   URIs inside tool and prompt results are given the prefix too, so what
-//!   a tool links to can be read.
+//!   a tool links to can be read (by a key that has the server's resources).
 //! - **Lists** are the first page of every server's, merged, in the order
 //!   `servers` names them. A server with more pages leaves a `nextCursor`,
 //!   which holds the cursors of the servers that have more; it asks for
