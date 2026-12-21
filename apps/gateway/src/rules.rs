@@ -164,3 +164,149 @@ fn retired(config: &Config) -> Result<(), Fault> {
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use respan_gateway_vendors::VendorProvider;
+
+    fn upstream(name: &str) -> Upstream {
+        Upstream {
+            name: name.into(),
+            provider: VendorProvider::new(name),
+            entries: Vec::new(),
+            own_key: false,
+            key_from: String::new(),
+            models: Vec::new(),
+        }
+    }
+
+    fn client(name: &str) -> Client {
+        Client {
+            name: name.into(),
+            key: format!("key-{name}"),
+            admin: false,
+            tools: None,
+        }
+    }
+
+    fn build(toml: &str) -> Result<Vec<Rule>, String> {
+        let config = Config::parse(toml).unwrap_or_else(|e| panic!("invalid test config: {e}"));
+        let upstreams = [upstream("a"), upstream("b")];
+        let clients = [client("ops")];
+        let formats = crate::formats::formats();
+        rules(&config, &upstreams, &clients, &formats).map_err(|f| f.message().to_owned())
+    }
+
+    #[test]
+    fn an_empty_route_name_and_unknown_provider_are_refused() {
+        let empty = build("[routes.\"\"]\nto = \"a\"\n")
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            empty,
+            "routes: : a route needs a model name, or a glob such as `llama-*`"
+        );
+
+        let missing = build("[routes.r]\nto = \"missing\"\n")
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            missing,
+            "routes: r: to: unknown provider 'missing'; providers: [a, b]"
+        );
+    }
+
+    #[test]
+    fn weighted_pick_refuses_zero_weight_and_allows_non_zero() {
+        let zero =
+            build("[routes.r]\npick = \"weighted\"\nto = [{ target = \"a\", weight = 0 }]\n")
+                .err()
+                .unwrap_or_default();
+        assert_eq!(zero, "routes: r: to: 'a': a weight must be above 0");
+
+        let first = build("[routes.r]\npick = \"first\"\nto = [{ target = \"a\", weight = 0 }]\n");
+        assert!(first.is_ok(), "{first:?}");
+    }
+
+    #[test]
+    fn tries_above_max_and_hedge_without_fallback_are_refused() {
+        let too_many = build("[routes.r]\nto = \"a\"\ntries = 11\n")
+            .err()
+            .unwrap_or_default();
+        assert_eq!(too_many, "routes: r: tries: 11; 1 to 10");
+
+        for boundary in [1, 10] {
+            let ok = build(&format!("[routes.r]\nto = \"a\"\ntries = {boundary}\n"));
+            assert!(ok.is_ok(), "tries = {boundary}: {ok:?}");
+        }
+
+        let no_fallback_hedge =
+            build("[routes.r]\nto = \"a\"\nhedge = \"200ms\"\nfallback = false\n")
+                .err()
+                .unwrap_or_default();
+        assert_eq!(
+            no_fallback_hedge,
+            "routes: r: hedge races the candidates, so cannot go with `fallback = false`"
+        );
+    }
+
+    #[test]
+    fn retired_prices_setting_explains_the_new_syntax() {
+        let err = build("[prices.\"gpt-4o\"]\ninput = 2.5\noutput = 10\n")
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("[models.\"openai/gpt-4o\"]"), "{err}");
+    }
+
+    #[test]
+    fn a_valid_route_maps_its_fields_and_defaults() {
+        let built = build(
+            r#"
+[routes.defaulted]
+to = "a"
+
+[routes.custom]
+to = [{ target = "a/gpt-4o", weight = 3 }, "b"]
+pick = "weighted"
+needs = ["tools"]
+when = { clients = ["ops"], kinds = ["chat"] }
+fallback = false
+tries = 3
+backoff = "100ms"
+max_backoff = "2s"
+until = "end"
+"#,
+        )
+        .unwrap_or_else(|e| panic!("valid config failed: {e}"));
+
+        assert_eq!(built.len(), 2);
+
+        let defaulted = &built[0];
+        assert_eq!(defaulted.name, "defaulted");
+        assert_eq!(defaulted.pick, Pick::First);
+        assert!(defaulted.fallback);
+        assert_eq!(defaulted.hedge, None);
+        assert_eq!(defaulted.backoff.tries(), 1);
+        assert_eq!(format!("{:?}", defaulted.until), "Head");
+        assert_eq!(defaulted.to[0].provider, "a");
+        assert_eq!(defaulted.to[0].model, None);
+        assert_eq!(defaulted.to[0].weight, 1);
+
+        let custom = &built[1];
+        assert_eq!(custom.name, "custom");
+        assert_eq!(custom.pick, Pick::Weighted);
+        assert_eq!(custom.needs, vec!["tools"]);
+        assert_eq!(custom.clients, vec!["ops"]);
+        assert_eq!(custom.kinds, vec!["chat"]);
+        assert!(!custom.fallback);
+        assert_eq!(custom.backoff.tries(), 3);
+        assert_eq!(format!("{:?}", custom.until), "End");
+        assert_eq!(custom.to[0].provider, "a");
+        assert_eq!(custom.to[0].model.as_deref(), Some("gpt-4o"));
+        assert_eq!(custom.to[0].weight, 3);
+        assert_eq!(custom.to[1].provider, "b");
+        assert_eq!(custom.to[1].model, None);
+        assert_eq!(custom.to[1].weight, 1);
+    }
+}
