@@ -57,19 +57,24 @@ impl OpenAiDecisions {
     }
 
     /// An answer as this contract writes it, its name and its score's
-    /// labels as `question`, as a client asked it, says them.
+    /// labels as `question`, as a client asked it, says them. A choice's or
+    /// a score's `confidence`, which the contract requires, is the
+    /// probability of its top outcome when the provider gave none.
     pub fn answer_value(answer: &Answer, question: &Value) -> Result<Value, Fault> {
         let mut v = answer.native.fields::<Key>().clone();
         v.insert("type".into(), verdict_type(&answer.verdict)?.into());
         if let Some(name) = question.get("name") {
             v.insert("name".into(), name.clone());
         }
+        let mut confidence = answer.confidence;
         match &answer.verdict {
             Verdict::Noul(p) => _ = v.insert("probability".into(), (*p).into()),
             Verdict::Choice {
                 choice,
                 probabilities,
             } => {
+                let top = probabilities.iter().map(|(_, p)| *p).fold(0.0, f64::max);
+                confidence = confidence.or(Some(top));
                 let choices = &question["choices"];
                 // WARN: a choice is typed as the first option of its name, so
                 // of `true` and `"true"` both asked, `"true"` is `true`.
@@ -84,6 +89,8 @@ impl OpenAiDecisions {
                 probabilities,
             } => {
                 v.insert("score".into(), (*score).into());
+                let top = probabilities.iter().copied().fold(0.0, f64::max);
+                confidence = confidence.or(Some(top));
                 let levels = question["levels"].as_array();
                 let by_level = probabilities.iter().enumerate().map(|(i, p)| {
                     let label = levels.and_then(|l| l.get(i)).map(|l| l["label"].clone());
@@ -93,7 +100,7 @@ impl OpenAiDecisions {
             }
             _ => {}
         }
-        set(&mut v, "confidence", answer.confidence);
+        set(&mut v, "confidence", confidence);
         Ok(Value::Object(v))
     }
 }
@@ -588,6 +595,35 @@ mod tests {
         // So this format's own reader takes it back.
         let reread = events_of(&json!({"answers": [written.clone()]}), &[asked]);
         assert!(reread.is_ok(), "{written}: {reread:?}");
+    }
+
+    #[test]
+    fn an_answer_with_no_confidence_is_written_with_its_top_probability() {
+        // A provider of another format may answer with probabilities alone.
+        let choice = json!({"type": "choice", "name": "dept", "instructions": "Which?",
+            "choices": [{"value": "billing"}, {"value": "shipping"}]});
+        let verdict = Verdict::Choice {
+            choice: "shipping".into(),
+            probabilities: vec![("billing".into(), 0.3), ("shipping".into(), 0.7)],
+        };
+        let score = json!({"type": "score", "name": "sev", "instructions": "How bad?",
+            "levels": [{"label": "low"}, {"label": "mid"}, {"label": "high"}]});
+        let level = Verdict::Score {
+            score: 1.5,
+            probabilities: vec![0.1, 0.6, 0.3],
+        };
+        for (verdict, asked, top) in [(verdict, choice, 0.7), (level, score, 0.6)] {
+            let answer = Answer::new("q", verdict);
+            let written = OpenAiDecisions::answer_value(&answer, &asked).expect("written");
+            assert_eq!(written["confidence"], top, "{written}");
+            // So this format's own reader takes it back.
+            let reread = events_of(&json!({"answers": [written.clone()]}), &[asked]);
+            assert!(reread.is_ok(), "{written}: {reread:?}");
+        }
+        // A predicate has no confidence in this contract.
+        let answer = Answer::new("p", Verdict::Noul(0.2));
+        let written = OpenAiDecisions::answer_value(&answer, &json!({})).expect("written");
+        assert!(written.get("confidence").is_none(), "{written}");
     }
 
     #[test]
