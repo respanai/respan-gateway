@@ -75,8 +75,9 @@ a base URL with the version, the key in `x-goog-api-key`.
   non-image media with a 400. A `decisions` client's request is called with
   its `state` as a text, JSON as its text. An `openai-decisions` client's
   `State::Parts` are written using each part's MIME major type (`image`,
-  `video`, `audio`, or `document`); remote media without a concrete MIME
-  type, and instructions that are not text, are refused, 400, before a call.
+  `video`, `audio`, or `document`); media without a concrete MIME type, and
+  instructions that are not text, are refused, 400, before a call. A block of
+  this format without one is kept as its own and written back as it came.
   A `noul`'s criteria stay with the format that read them, so they are dropped
   between formats, and a question of a type the kind has no form for is kept
   and dropped as in `decisions`.

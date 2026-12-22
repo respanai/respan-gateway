@@ -35,10 +35,10 @@ type Key = crate::Own<GeminiDecisions>;
 /// criteria for a `noul`, and a question or answer of a type the kind has no
 /// form for, are kept and written back as `decisions` keeps them. An answer's
 /// `confidence`, when a provider gives none, is the probability of its top
-/// outcome, as Google defines it. Inline media from `openai-decisions` is
-/// written using its MIME major type; remote media without a concrete MIME
-/// type, or question instructions that are not text, are refused, 400, before
-/// any call.
+/// outcome, as Google defines it. Media from `openai-decisions` is written
+/// using its MIME major type; media without a concrete MIME type, or question
+/// instructions that are not text, are refused, 400, before any call. This
+/// format's own block without one is kept and written back as it came.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeminiDecisions;
 
@@ -159,7 +159,7 @@ fn read_input(input: Value) -> Result<State, Fault> {
                 let uri = block["uri"].as_str();
                 let mime = block["mime_type"]
                     .as_str()
-                    .filter(|m| !m.is_empty() && block_type(m) == declared);
+                    .filter(|m| has_concrete_mime(m) && block_type(m) == declared);
                 match (mime, data, has_data, uri, has_uri) {
                     (Some(mime), Some(bytes), true, _, false) => {
                         let mut media = Media::new(mime, MediaSource::Bytes(bytes.into()));
@@ -308,24 +308,19 @@ fn evidence_of(state: &State) -> Result<Value, Fault> {
                 let block = match part {
                     Part::Text(text) => json!({"type": "text", "text": text}),
                     Part::Media(media) => {
+                        if !has_concrete_mime(&media.mime_type) {
+                            return Err(Fault::bad_request(format!(
+                                "{GEMINI} takes media only with a concrete mime type"
+                            )));
+                        }
                         let kind = block_type(&media.mime_type);
                         let mut v = Map::new();
                         v.insert("type".into(), kind.into());
                         match &media.source {
                             MediaSource::Bytes(bytes) => {
-                                if media.mime_type.is_empty() || media.mime_type.contains('*') {
-                                    return Err(Fault::bad_request(format!(
-                                        "{GEMINI} takes inline media only with a concrete mime type"
-                                    )));
-                                }
                                 v.insert("data".into(), STANDARD.encode(bytes).into());
                             }
                             MediaSource::Url(uri) => {
-                                if !has_concrete_mime(&media.mime_type) {
-                                    return Err(Fault::bad_request(format!(
-                                        "{GEMINI} takes remote media only with a concrete mime type"
-                                    )));
-                                }
                                 v.insert("uri".into(), uri.clone().into());
                             }
                         }
