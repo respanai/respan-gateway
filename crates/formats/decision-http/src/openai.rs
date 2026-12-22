@@ -2,6 +2,7 @@
 //! questions and their answers as ordered lists.
 
 use super::*;
+use respan_gateway_conversation_http::fields::media_url;
 use respan_gateway_http::native::Json;
 use std::borrow::Cow;
 
@@ -16,11 +17,11 @@ type Key = crate::Own<OpenAiDecisions>;
 /// says another), and a provider called at `/decisions`.
 ///
 /// A request is `{"model", "input", "questions": [..]}`: `input` the
-/// evidence, a text or user messages of `input_text` and `input_image`
-/// parts, which is the kind's `state`; each question `{"type", "name",
-/// "instructions"}`, a `predicate`, a `choice` of `choices` (each a string
-/// or boolean `value` and a `description`), or a `score` of `levels`. A
-/// question's id is its `name`, or its position for one unnamed or named as
+/// evidence, a text or user messages of `input_text`, `input_image`,
+/// `input_video` and `input_file` parts, decoded into the kind's `state`;
+/// each question `{"type", "name", "instructions"}`, a `predicate`, a
+/// `choice` of `choices` (each a string or boolean `value` and a
+/// `description`), or a `score` of `levels`. A question's id is its `name`, or its position for one unnamed or named as
 /// one before it, and a provider is sent each question named for its id.
 /// A response is `{"model", "answers": [..], "usage"}`, an answer per
 /// question, in order, echoing its name: a predicate's `probability`, a
@@ -216,26 +217,187 @@ fn ids(questions: &[Value]) -> Vec<String> {
     ids
 }
 
-/// Whether `v` is evidence: a text, or user messages of text and image
-/// parts, each image at a URL.
-pub(crate) fn is_evidence(v: &Value) -> bool {
-    let part = |p: &Value| match p["type"].as_str() {
-        Some("input_text") => p["text"].is_string(),
-        Some("input_image") => p["image_url"].is_string() && p.get("file_id").is_none(),
-        _ => false,
+/// Reads OpenAI decisions evidence into the kind's [`State`]: a text stays
+/// [`State::Json`]; user messages of `input_text`, `input_image`, `input_video`
+/// and `input_file` parts become [`State::Parts`].
+fn read_input(v: Value) -> Result<State, Fault> {
+    if matches!(v, Value::String(_)) {
+        return Ok(State::Json(v));
+    }
+    let Value::Array(messages) = v else {
+        let what = "must be a text or user messages of text, image, video or file parts";
+        return Err(invalid("input", what));
     };
-    let message = |m: &Value| {
-        let content = &m["content"];
-        let parts = content.as_array().is_some_and(|ps| ps.iter().all(part));
-        m["role"] == "user"
-            && m.get("type").is_none_or(|t| t == "message")
-            && (content.is_string() || parts)
-    };
-    v.is_string() || v.as_array().is_some_and(|ms| ms.iter().all(message))
+    let mut parts = Vec::new();
+    for message in messages {
+        if message["role"] != "user" || !message.get("type").is_none_or(|t| t == "message") {
+            let what = "must be a text or user messages of text, image, video or file parts";
+            return Err(invalid("input", what));
+        }
+        let msg_parts = match &message["content"] {
+            Value::String(text) => vec![Part::Text(text.clone())],
+            Value::Array(items) => items.iter().map(read_part).collect::<Result<Vec<_>, _>>()?,
+            _ => {
+                let what = "must be a text or user messages of text, image, video or file parts";
+                return Err(invalid("input", what));
+            }
+        };
+        if !parts.is_empty() && !msg_parts.is_empty() {
+            parts.push(Part::Text("\n".into()));
+        }
+        parts.extend(msg_parts);
+    }
+    Ok(State::Parts(parts))
+}
+
+/// Reads one user message content part.
+fn read_part(p: &Value) -> Result<Part, Fault> {
+    match p["type"].as_str() {
+        Some("input_text") => {
+            let Some(text) = p["text"].as_str() else {
+                return Err(invalid("input", "has an `input_text` part with no text"));
+            };
+            Ok(Part::Text(text.to_owned()))
+        }
+        Some("input_image") => {
+            if p.get("file_id").is_some() {
+                return Err(invalid(
+                    "input",
+                    "does not support `file_id` on `input_image`",
+                ));
+            }
+            let Some(url) = p["image_url"].as_str() else {
+                return Err(invalid(
+                    "input",
+                    "has an `input_image` part with no `image_url`",
+                ));
+            };
+            let (mime, source) = match parse_data_url(url, "input")? {
+                Some((mime, bytes)) => (mime, MediaSource::Bytes(bytes.into())),
+                None => ("image/*".to_owned(), MediaSource::Url(url.to_owned())),
+            };
+            let mut media = Media::new(mime, source);
+            media.native = Native::json::<Key>(rest_of(p, &["type", "image_url"]));
+            Ok(Part::Media(media))
+        }
+        Some("input_video") => {
+            if p.get("file_id").is_some() {
+                return Err(invalid(
+                    "input",
+                    "does not support `file_id` on `input_video`",
+                ));
+            }
+            let Some(url) = p["video_url"].as_str() else {
+                return Err(invalid(
+                    "input",
+                    "has an `input_video` part with no `video_url`",
+                ));
+            };
+            let (mime, source) = match parse_data_url(url, "input")? {
+                Some((mime, bytes)) => (mime, MediaSource::Bytes(bytes.into())),
+                None => ("video/*".to_owned(), MediaSource::Url(url.to_owned())),
+            };
+            let mut media = Media::new(mime, source);
+            media.native = Native::json::<Key>(rest_of(p, &["type", "video_url"]));
+            Ok(Part::Media(media))
+        }
+        Some("input_file") => {
+            if p.get("file_id").is_some() {
+                return Err(invalid(
+                    "input",
+                    "does not support `file_id` on `input_file`",
+                ));
+            }
+            let (mime, source) = match (p["file_data"].as_str(), p["file_url"].as_str()) {
+                (Some(file_data), None) => {
+                    let Some((mime, bytes)) = parse_data_url(file_data, "input")? else {
+                        return Err(invalid(
+                            "input",
+                            "has an `input_file` whose `file_data` is not a `data:` URL",
+                        ));
+                    };
+                    (mime, MediaSource::Bytes(bytes.into()))
+                }
+                (None, Some(file_url)) => {
+                    let mime = p["mime_type"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("application/octet-stream");
+                    (mime.to_owned(), MediaSource::Url(file_url.to_owned()))
+                }
+                _ => {
+                    return Err(invalid(
+                        "input",
+                        "has an `input_file` without `file_data` or `file_url`",
+                    ));
+                }
+            };
+            let mut media = Media::new(mime, source);
+            media.name = p["filename"].as_str().map(str::to_owned);
+            media.native = Native::json::<Key>(rest_of(
+                p,
+                &["type", "file_data", "file_url", "filename", "mime_type"],
+            ));
+            Ok(Part::Media(media))
+        }
+        _ => {
+            let what = "must be a text or user messages of text, image, video or file parts";
+            Err(invalid("input", what))
+        }
+    }
+}
+
+/// Encodes `state` as OpenAI decisions `input`: text as is, other JSON as its
+/// text, and multimodal parts as one user message (refusing non-image media).
+fn evidence_of(state: &State) -> Result<Value, Fault> {
+    match state {
+        State::Json(Value::String(text)) => Ok(Value::String(text.clone())),
+        State::Json(other) => Ok(other.to_string().into()),
+        State::Parts(parts) => {
+            let mut content = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    Part::Text(text) => content.push(json!({"type": "input_text", "text": text})),
+                    Part::Media(media) => {
+                        let is_image = media
+                            .mime_type
+                            .split('/')
+                            .next()
+                            .is_some_and(|major| major.eq_ignore_ascii_case("image"));
+                        if !is_image {
+                            return Err(Fault::bad_request(format!(
+                                "{OPENAI} cannot take {} evidence",
+                                media.mime_type
+                            )));
+                        }
+                        let mut v = Map::new();
+                        v.insert("type".into(), "input_image".into());
+                        v.insert("image_url".into(), media_url(media).into());
+                        merge_missing(&mut v, media.native.fields::<Key>());
+                        content.push(Value::Object(v));
+                    }
+                    Part::Native(_) => {
+                        return Err(Fault::bad_request(format!(
+                            "{OPENAI} cannot take evidence of another format"
+                        )));
+                    }
+                    _ => {
+                        return Err(Fault::bad_request(format!(
+                            "{OPENAI} cannot take this evidence"
+                        )));
+                    }
+                }
+            }
+            Ok(json!([{"role": "user", "content": content}]))
+        }
+        _ => Err(Fault::bad_request(format!(
+            "{OPENAI} cannot take this evidence"
+        ))),
+    }
 }
 
 /// A client's request.
-fn decode_request(raw: &[u8]) -> Result<Input, Fault> {
+pub(crate) fn decode_request(raw: &[u8]) -> Result<Input, Fault> {
     let Ok(Value::Object(mut map)) = serde_json::from_slice(raw) else {
         return Err(invalid("body", "must be a JSON object"));
     };
@@ -243,13 +405,10 @@ fn decode_request(raw: &[u8]) -> Result<Input, Fault> {
         return Err(invalid("stream", "is not supported"));
     }
     map.remove("stream");
-    let state = map
+    let raw_input = map
         .remove("input")
         .ok_or_else(|| invalid("input", "is required"))?;
-    if !is_evidence(&state) {
-        let what = "must be a text or user messages of text and image URL parts";
-        return Err(invalid("input", what));
-    }
+    let state = read_input(raw_input)?;
     let Some(Value::Array(asked)) = map.remove("questions") else {
         return Err(invalid("questions", "must be a list of questions"));
     };
@@ -336,7 +495,7 @@ fn decode_question(id: String, v: Value) -> Result<Question, Fault> {
 /// The call of `input`: its state as the evidence, as JSON text if it is
 /// none, as of a client of another format; each question named for its id.
 fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
-    refuse_media(input, OPENAI)?;
+    let state = evidence_of(&input.state)?;
     let mut questions = Vec::with_capacity(input.questions.len());
     for q in &input.questions {
         let mut v = Map::new();
@@ -391,10 +550,6 @@ fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
             "{OPENAI} has no form for any question asked"
         )));
     }
-    let state = match &input.state {
-        evidence if is_evidence(evidence) => evidence.clone(),
-        other => other.to_string().into(),
-    };
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
     v.insert("input".into(), state);
@@ -591,11 +746,64 @@ mod tests {
     }
 
     #[test]
-    fn media_evidence_of_another_format_is_refused() {
-        let mut own = Map::new();
-        own.insert("input".into(), json!([{"type": "image", "data": "aGk="}]));
-        let mut input = Input::new(json!("s"), vec![Question::new("q", Ask::Noul)]);
-        input.native = Native::json::<crate::Own<crate::GeminiDecisions>>(own);
+    fn image_media_from_another_format_is_translated_and_non_image_is_refused() {
+        let img = Media::new("image/png", MediaSource::Bytes(b"hi".to_vec().into()));
+        let input = Input::new(
+            vec![Part::Text("look".into()), Part::Media(img)],
+            vec![Question::new("q", Ask::Noul)],
+        );
+        let call = encode_request(&input).expect("call");
+        assert_eq!(
+            call["input"],
+            json!([{"role": "user", "content": [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_image", "image_url": "data:image/png;base64,aGk="},
+            ]}])
+        );
+        for mime in ["video/mp4", "audio/wav", "application/pdf"] {
+            let media = Media::new(mime, MediaSource::Bytes(b"hi".to_vec().into()));
+            let input = Input::new(
+                vec![Part::Media(media)],
+                vec![Question::new("q", Ask::Noul)],
+            );
+            assert!(
+                encode_request(&input).is_err_and(|f| f.is(FaultKind::Client)),
+                "{mime}"
+            );
+        }
+        // An OpenAI client sending video parts is refused by an OpenAI provider.
+        for part in [
+            json!({"type": "input_file", "file_data": "data:video/mp4;base64,AAAA"}),
+            json!({"type": "input_video", "video_url": "data:video/mp4;base64,AAAA"}),
+            json!({"type": "input_image", "image_url": "data:video/mp4;base64,AAAA"}),
+        ] {
+            let raw = json!({
+                "model": "gpt-6-luna",
+                "input": [{"role": "user", "content": [part]}],
+                "questions": [{"type": "predicate", "name": "q", "instructions": "a"}],
+            });
+            let input = decode_request(raw.to_string().as_bytes()).expect("input");
+            assert!(encode_request(&input).is_err_and(|f| f.is(FaultKind::Client)));
+        }
+        // A Gemini client's image translates to OpenAI; video is refused.
+        let gemini_img = json!({
+            "model": "gpt-6-luna",
+            "input": [{"type": "image", "data": "aGk=", "mime_type": "image/png"}],
+            "questions": {"q": {"type": "noul", "instructions": "a"}},
+        });
+        let input = gemini::decode_request(gemini_img.to_string().as_bytes()).expect("input");
+        assert_eq!(
+            encode_request(&input).expect("call")["input"],
+            json!([{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,aGk="}
+            ]}])
+        );
+        let gemini_vid = json!({
+            "model": "gpt-6-luna",
+            "input": [{"type": "video", "data": "AAAA", "mime_type": "video/mp4"}],
+            "questions": {"q": {"type": "noul", "instructions": "a"}},
+        });
+        let input = gemini::decode_request(gemini_vid.to_string().as_bytes()).expect("input");
         assert!(encode_request(&input).is_err_and(|f| f.is(FaultKind::Client)));
     }
 
@@ -824,6 +1032,22 @@ mod tests {
         assert!(refused(
             json!({"model": "m", "input": [{"role": "user", "content": [
             {"type": "input_image", "file_id": "f"}]}], "questions": [predicate]})
+        ));
+        assert!(refused(
+            json!({"model": "m", "input": [{"role": "user", "content": [
+            {"type": "input_video", "file_id": "f"}]}], "questions": [predicate]})
+        ));
+        assert!(refused(
+            json!({"model": "m", "input": [{"role": "user", "content": [
+            {"type": "input_file", "file_id": "f"}]}], "questions": [predicate]})
+        ));
+        assert!(refused(
+            json!({"model": "m", "input": [{"role": "user", "content": [
+            {"type": "input_file", "file_data": "https://example.com/a.mp4"}]}], "questions": [predicate]})
+        ));
+        assert!(refused(
+            json!({"model": "m", "input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": "data:;base64,aGk="}]}], "questions": [predicate]})
         ));
         assert!(refused(json!({"model": "m", "input": "x", "questions": [
             {"type": "choice", "instructions": "a", "choices": [{"value": "a"}, {"value": "a"}]}]})));

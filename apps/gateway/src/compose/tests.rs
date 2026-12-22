@@ -1236,10 +1236,44 @@ async fn gemini_decisions_use_the_goog_key_and_answer_each_contract_in_its_own()
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let result: Value = serde_json::from_slice(&body.expect("response body")).expect("json");
     assert_eq!(result["answers"]["spam"]["noul"], 0.7);
+    // An `openai-decisions` client sending an inline MP4 is translated to a Gemini video block.
+    let openai_video = json!({
+        "model": "g/gemini-decision-2",
+        "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "watch"},
+            {"type": "input_file", "file_data": "data:video/mp4;base64,AAAA"},
+        ]}],
+        "questions": [{"type": "predicate", "name": "spam", "instructions": "Is it spam?"}],
+    });
+    let (resp, _) = serve(
+        &gateway,
+        post("/openai/v1/decisions", openai_video.to_string()),
+    )
+    .await;
+    let (status, _, body) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let result: Value = serde_json::from_slice(&body.expect("response body")).expect("json");
+    assert_eq!(result["answers"][0]["probability"], 0.7);
+    // A `gemini-decisions` client sending an inline MP4 preserves the video block.
+    let gemini_video = json!({
+        "model": "g/gemini-decision-2",
+        "input": [
+            {"type": "text", "text": "watch"},
+            {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+        ],
+        "questions": {"spam": {"type": "noul", "instructions": "Is it spam?"}},
+    });
+    let (resp, _) = serve(
+        &gateway,
+        post("/v1beta/decisions", gemini_video.to_string()),
+    )
+    .await;
+    let (status, _, body) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
     gateway.idle().await;
     {
         let captured = seen.lock().expect("capture");
-        assert_eq!(captured.len(), 2);
+        assert_eq!(captured.len(), 4);
         for (headers, _) in captured.iter() {
             let key = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok());
             assert_eq!(key, Some("provider-secret"));
@@ -1247,6 +1281,14 @@ async fn gemini_decisions_use_the_goog_key_and_answer_each_contract_in_its_own()
         }
         assert_eq!(captured[1].1["input"], "hello");
         assert_eq!(captured[0].1["model"], "gemini-decision-1");
+        assert_eq!(
+            captured[2].1["input"],
+            json!([
+                {"type": "text", "text": "watch"},
+                {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+            ])
+        );
+        assert_eq!(captured[3].1["input"], captured[2].1["input"]);
     }
     server.abort();
 }

@@ -2,6 +2,8 @@
 //! content blocks for media, `criteria` by question type.
 
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use respan_gateway_conversation_http::fields::base64_bytes;
 use respan_gateway_conversation_http::gemini::GeminiGenerate;
 use respan_gateway_http::KeyIn;
 
@@ -16,9 +18,9 @@ type Key = crate::Own<GeminiDecisions>;
 ///
 /// A request is `{"model", "input", "questions": {id: question}}`: `input`
 /// a text, a content block or a list of blocks, which is the kind's `state`
-/// (adjacent text blocks are one text); each question `{"type",
-/// "instructions", "criteria"}` (`instructions` a text, or text blocks read as
-/// one): `noul` with optional criteria
+/// (adjacent plain text blocks are joined into one text); each question
+/// `{"type", "instructions", "criteria"}` (`instructions` a text, or text
+/// blocks read as one): `noul` with optional criteria
 /// `{"true_description", "false_description"}`, `choice` with `{option:
 /// description}`, `score` with a list of levels. A response is `{"answers":
 /// {id: answer}, "usage"}`, each answer as `decisions` has it plus a
@@ -27,16 +29,16 @@ type Key = crate::Own<GeminiDecisions>;
 /// kind has no place for. A request blocked by Google's input filters is a
 /// 400 with the reason.
 ///
-/// An `input` of media (an image, audio, video or a document) stays this
-/// format's own: the kind carries its text, and another format refuses a
-/// request that has media, 400, before any call. A question's criteria for
-/// a `noul`, and a question or answer of a type the kind has no form for,
-/// are kept and written back as `decisions` keeps them. An answer's
+/// Media blocks (`image`, `audio`, `video`, or `document`) are decoded into
+/// the kind's [`State::Parts`] as [`Part::Media`] using their MIME type and
+/// bytes or URI, with extra block fields kept on `media.native`. A question's
+/// criteria for a `noul`, and a question or answer of a type the kind has no
+/// form for, are kept and written back as `decisions` keeps them. An answer's
 /// `confidence`, when a provider gives none, is the probability of its top
-/// outcome, as Google defines it. A request of `openai-decisions` has its
-/// user messages sent as text, or as content blocks when one holds an
-/// image given as a base64 `data:` URL; an image otherwise, or question
-/// instructions that are not text, are refused, 400, before any call.
+/// outcome, as Google defines it. Inline media from `openai-decisions` is
+/// written using its MIME major type; remote media without a concrete MIME
+/// type, or question instructions that are not text, are refused, 400, before
+/// any call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeminiDecisions;
 
@@ -48,16 +50,6 @@ impl GeminiDecisions {
 }
 
 impl Natives for GeminiDecisions {}
-
-/// The type of the first block of media in the evidence `input` carries
-/// for this format alone, if any.
-pub(crate) fn media_of(input: &Input) -> Option<&str> {
-    let blocks = input.native.fields::<Key>().get("input")?;
-    let blocks = blocks.as_array().into_iter().flatten();
-    blocks
-        .filter_map(|b| b["type"].as_str())
-        .find(|t| *t != "text")
-}
 
 impl Format<ClientIo, Input, Output> for GeminiDecisions {
     fn name(&self) -> &str {
@@ -104,37 +96,102 @@ impl Format<ProviderIo, Output, Input> for GeminiDecisions {
     }
 }
 
-/// The evidence of `input` as the kind's state, and its blocks if any is
-/// media: adjacent text blocks are one text, as Google reads them.
-fn read_input(input: Value) -> Result<(Value, Option<Value>), Fault> {
+/// Google's content block type for a MIME type.
+fn block_type(mime: &str) -> &'static str {
+    let major = mime.split('/').next().unwrap_or_default();
+    if major.eq_ignore_ascii_case("image") {
+        "image"
+    } else if major.eq_ignore_ascii_case("video") {
+        "video"
+    } else if major.eq_ignore_ascii_case("audio") {
+        "audio"
+    } else {
+        "document"
+    }
+}
+
+/// The evidence of `input` as the kind's state: plain text blocks join into
+/// [`State::Json`]; media or blocks with extra fields become [`State::Parts`].
+fn read_input(input: Value) -> Result<State, Fault> {
     let blocks = match input {
-        Value::String(_) => return Ok((input, None)),
+        Value::String(_) => return Ok(State::Json(input)),
         Value::Object(_) => vec![input],
         Value::Array(blocks) if !blocks.is_empty() => blocks,
         _ => return Err(invalid("input", "must be a text or content blocks")),
     };
-    let mut text = String::new();
-    let mut media = false;
-    for block in &blocks {
-        match (block["type"].as_str(), block["text"].as_str()) {
-            (Some("text"), Some(t)) => text.push_str(t),
-            (Some("text"), None) => return Err(invalid("input", "has a text block with no text")),
-            (Some(_), _) => media = true,
-            _ => return Err(invalid("input", "must hold blocks with a type")),
-        }
+    if blocks
+        .iter()
+        .any(|b| !b.is_object() || !b["type"].is_string())
+    {
+        return Err(invalid("input", "must hold blocks with a type"));
     }
-    Ok((text.into(), media.then(|| blocks.into())))
+    let all_plain_text = blocks.iter().all(|b| {
+        b["type"].as_str() == Some("text")
+            && b["text"].is_string()
+            && rest_of(b, &["type", "text"]).is_empty()
+    });
+    if all_plain_text {
+        let text: String = blocks.iter().filter_map(text_of).collect();
+        return Ok(State::Json(Value::String(text)));
+    }
+    let mut parts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let part = match block["type"].as_str() {
+            Some("text") => {
+                let Some(text) = block["text"].as_str() else {
+                    return Err(invalid("input", "has a text block with no text"));
+                };
+                if rest_of(&block, &["type", "text"]).is_empty() {
+                    Part::Text(text.to_owned())
+                } else {
+                    Part::Native(Native::json::<Key>(block))
+                }
+            }
+            Some(declared @ ("image" | "video" | "audio" | "document")) => {
+                let data = match block["data"].as_str() {
+                    Some(encoded) => Some(base64_bytes(encoded).ok_or_else(|| {
+                        invalid("input", "has a media block with invalid base64 data")
+                    })?),
+                    None => None,
+                };
+                let has_data = block.get("data").is_some_and(|v| !v.is_null());
+                let has_uri = block.get("uri").is_some_and(|v| !v.is_null());
+                let uri = block["uri"].as_str();
+                let mime = block["mime_type"]
+                    .as_str()
+                    .filter(|m| !m.is_empty() && block_type(m) == declared);
+                match (mime, data, has_data, uri, has_uri) {
+                    (Some(mime), Some(bytes), true, _, false) => {
+                        let mut media = Media::new(mime, MediaSource::Bytes(bytes.into()));
+                        media.native =
+                            Native::json::<Key>(rest_of(&block, &["type", "data", "mime_type"]));
+                        Part::Media(media)
+                    }
+                    (Some(mime), _, false, Some(uri), true) => {
+                        let mut media = Media::new(mime, MediaSource::Url(uri.to_owned()));
+                        media.native =
+                            Native::json::<Key>(rest_of(&block, &["type", "uri", "mime_type"]));
+                        Part::Media(media)
+                    }
+                    _ => Part::Native(Native::json::<Key>(block)),
+                }
+            }
+            _ => Part::Native(Native::json::<Key>(block)),
+        };
+        parts.push(part);
+    }
+    Ok(State::Parts(parts))
 }
 
 /// A client's request.
-fn decode_request(raw: &[u8]) -> Result<Input, Fault> {
+pub(crate) fn decode_request(raw: &[u8]) -> Result<Input, Fault> {
     let Ok(Value::Object(mut map)) = serde_json::from_slice(raw) else {
         return Err(invalid("body", "must be a JSON object"));
     };
     let evidence = map
         .remove("input")
         .ok_or_else(|| invalid("input", "is required"))?;
-    let (state, media) = read_input(evidence)?;
+    let state = read_input(evidence)?;
     let Some(Value::Object(questions)) = map.remove("questions") else {
         return Err(invalid("questions", "must be an object of questions"));
     };
@@ -147,9 +204,6 @@ fn decode_request(raw: &[u8]) -> Result<Input, Fault> {
         Some(Value::String(model)) => Some(model),
         _ => return Err(invalid("model", "must be a string")),
     };
-    if let Some(blocks) = media {
-        map.insert("input".into(), blocks);
-    }
     input.native = Native::json::<Key>(map);
     Ok(input)
 }
@@ -227,59 +281,77 @@ fn instructions_text(instructions: Value) -> Option<Value> {
     }
 }
 
-/// The evidence `state` as Google's `input`: a text as is; OpenAI's user
-/// messages as text, or as content blocks if one holds an image; other JSON
-/// as its text, as Google asks of structured data.
-fn evidence_of(state: &Value) -> Result<Value, Fault> {
-    let Some(messages) = state
-        .as_array()
-        .filter(|messages| !messages.is_empty() && openai::is_evidence(state))
-    else {
-        return Ok(match state {
-            Value::String(_) => state.clone(),
-            other => other.to_string().into(),
-        });
-    };
-    let mut blocks: Vec<Value> = Vec::new();
-    for (i, message) in messages.iter().enumerate() {
-        // Google joins adjacent text blocks with no separator.
-        if i > 0 {
-            blocks.push(json!({"type": "text", "text": "\n"}));
+/// The evidence `state` as Google's `input`: text as is, other JSON as its
+/// text, and multimodal parts as content blocks (joining all-text parts).
+fn evidence_of(state: &State) -> Result<Value, Fault> {
+    match state {
+        State::Json(Value::String(text)) => Ok(Value::String(text.clone())),
+        State::Json(other) => Ok(other.to_string().into()),
+        State::Parts(parts) => {
+            if parts.is_empty() {
+                return Err(Fault::bad_request(format!(
+                    "{GEMINI} cannot take empty evidence"
+                )));
+            }
+            if parts.iter().all(|part| matches!(part, Part::Text(_))) {
+                let text: String = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                return Ok(Value::String(text));
+            }
+            let mut blocks = Vec::with_capacity(parts.len());
+            for part in parts {
+                let block = match part {
+                    Part::Text(text) => json!({"type": "text", "text": text}),
+                    Part::Media(media) => {
+                        let kind = block_type(&media.mime_type);
+                        let mut v = Map::new();
+                        v.insert("type".into(), kind.into());
+                        match &media.source {
+                            MediaSource::Bytes(bytes) => {
+                                if media.mime_type.is_empty() || media.mime_type.contains('*') {
+                                    return Err(Fault::bad_request(format!(
+                                        "{GEMINI} takes inline media only with a concrete mime type"
+                                    )));
+                                }
+                                v.insert("data".into(), STANDARD.encode(bytes).into());
+                            }
+                            MediaSource::Url(uri) => {
+                                if !has_concrete_mime(&media.mime_type) {
+                                    return Err(Fault::bad_request(format!(
+                                        "{GEMINI} takes remote media only with a concrete mime type"
+                                    )));
+                                }
+                                v.insert("uri".into(), uri.clone().into());
+                            }
+                        }
+                        v.insert("mime_type".into(), media.mime_type.clone().into());
+                        merge_missing(&mut v, media.native.fields::<Key>());
+                        Value::Object(v)
+                    }
+                    Part::Native(native) => native.value::<Key>().cloned().ok_or_else(|| {
+                        Fault::bad_request(format!(
+                            "{GEMINI} cannot take evidence of another format"
+                        ))
+                    })?,
+                    _ => {
+                        return Err(Fault::bad_request(format!(
+                            "{GEMINI} cannot take this evidence"
+                        )));
+                    }
+                };
+                blocks.push(block);
+            }
+            Ok(Value::Array(blocks))
         }
-        let content = &message["content"];
-        let parts = match content {
-            Value::String(_) => std::slice::from_ref(content),
-            _ => content.as_array().map_or(&[][..], Vec::as_slice),
-        };
-        for part in parts {
-            blocks.push(match part["image_url"].as_str() {
-                // OpenAI's image part carries no mime type, which Google's `uri` form expects.
-                Some(url) => {
-                    let inline = url.strip_prefix("data:").and_then(|rest| {
-                        let (params, data) = rest.split_once(',')?;
-                        let mime = params.strip_suffix(";base64")?.split(';').next()?;
-                        (!mime.is_empty() && !data.is_empty()).then_some((mime, data))
-                    });
-                    let (mime, data) = inline.ok_or_else(|| {
-                        let what = "an image only as a base64 data: URL with a mime type";
-                        Fault::bad_request(format!("{GEMINI} takes {what}"))
-                    })?;
-                    json!({"type": "image", "data": data, "mime_type": mime})
-                }
-                None => json!({"type": "text", "text": part.get("text").unwrap_or(part)}),
-            });
-        }
+        _ => Err(Fault::bad_request(format!(
+            "{GEMINI} cannot take this evidence"
+        ))),
     }
-    if blocks.is_empty() {
-        return Err(Fault::bad_request(format!(
-            "{GEMINI} cannot take empty evidence"
-        )));
-    }
-    if blocks.iter().all(|b| b["type"] == "text") {
-        let text: String = blocks.iter().filter_map(text_of).collect();
-        return Ok(text.into());
-    }
-    Ok(blocks.into())
 }
 
 /// The call of `input`.
@@ -341,21 +413,7 @@ fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
     set(&mut v, "model", input.model.clone());
     v.insert("input".into(), evidence_of(&input.state)?);
     v.insert("questions".into(), questions.into());
-    // Media, which only this format's clients send, is sent with the state's
-    // text: the client's own blocks while the state is still as it sent them.
-    let own = input.native.fields::<Key>();
-    if let Some(Value::Array(blocks)) = own.get("input") {
-        let sent: String = blocks.iter().filter_map(text_of).collect();
-        let blocks: Vec<Value> = if input.state.as_str() == Some(sent.as_str()) {
-            blocks.clone()
-        } else {
-            let text = json!({"type": "text", "text": v["input"]});
-            let media = blocks.iter().filter(|b| text_of(b).is_none());
-            std::iter::once(text).chain(media.cloned()).collect()
-        };
-        v.insert("input".into(), blocks.into());
-    }
-    merge_missing(&mut v, own);
+    merge_missing(&mut v, input.native.fields::<Key>());
     Ok(v)
 }
 
@@ -491,76 +549,149 @@ mod tests {
     }
 
     #[test]
-    fn media_evidence_is_kept_for_google_and_refused_by_the_other_formats() {
+    fn media_evidence_is_decoded_into_state_parts_and_round_trips() {
         let mut raw = request();
         raw["input"] = json!([
             {"type": "text", "text": "Customer photo."},
             {"type": "image", "data": "aGk=", "mime_type": "image/png", "resolution": "low"},
+            {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+            {"type": "video", "uri": "https://example.com/clip.mp4", "mime_type": "video/mp4"},
+            {"type": "audio", "data": "aGk=", "mime_type": "audio/wav"},
+            {"type": "document", "data": "aGk=", "mime_type": "application/pdf"},
+            {"type": "custom_block", "foo": "bar"},
         ]);
         let input = decode_request(raw.to_string().as_bytes()).expect("input");
-        assert_eq!(input.state, json!("Customer photo."));
+        assert!(
+            GeminiDecisions::fields(&input.native)
+                .get("input")
+                .is_none()
+        );
         assert_eq!(Value::Object(encode_request(&input).expect("call")), raw);
         assert!(crate::encode_request(&input).is_err_and(|f| f.is(FaultKind::Client)));
         let mut redacted = input.clone();
-        redacted.state = json!("[redacted]");
-        assert_eq!(
-            encode_request(&redacted).expect("call")["input"],
-            json!([{"type": "text", "text": "[redacted]"}, raw["input"][1]])
-        );
+        if let State::Parts(ref mut parts) = redacted.state {
+            parts[0] = Part::Text("[redacted]".into());
+        }
+        let rewritten = encode_request(&redacted).expect("call")["input"].clone();
+        assert_eq!(rewritten[0], json!({"type": "text", "text": "[redacted]"}));
+        assert_eq!(rewritten[1], raw["input"][1]);
+        assert_eq!(rewritten[2], raw["input"][2]);
         let texts = json!([{"type": "text", "text": "a "}, {"type": "text", "text": "b"}]);
-        assert_eq!(read_input(texts).expect("text").0, json!("a b"));
+        assert_eq!(read_input(texts).expect("text"), State::from("a b"));
+        // Invalid base64 in a media block is refused.
+        let mut bad = request();
+        bad["input"] = json!([{"type": "video", "data": "!!!", "mime_type": "video/mp4"}]);
+        assert!(decode_request(bad.to_string().as_bytes()).is_err_and(|f| f.is(FaultKind::Client)));
+        // Media block with extra text-only mismatch stays native and round-trips.
+        let mut mismatched = request();
+        mismatched["input"] = json!([{"type": "image", "data": "aGk=", "mime_type": "video/mp4"}]);
+        let input = decode_request(mismatched.to_string().as_bytes()).expect("input");
+        assert!(matches!(&input.state, State::Parts(parts) if matches!(parts[0], Part::Native(_))));
+        assert_eq!(
+            Value::Object(encode_request(&input).expect("call")),
+            mismatched
+        );
     }
 
     #[test]
-    fn evidence_or_instructions_of_another_format_google_would_get_as_json_are_not_sent() {
+    fn openai_decisions_media_translates_by_mime_type_and_refuses_missing_mime() {
         let mut question = Question::new("q", Ask::Noul);
         question.instructions = Some(json!("i"));
-        let sent = |state: Value| {
-            let input = Input::new(state, vec![question.clone()]);
+        let sent_from_openai = |raw_input: Value| {
+            let body = json!({
+                "model": "gemini-decision-2",
+                "input": raw_input,
+                "questions": [{"type": "predicate", "name": "q", "instructions": "i"}],
+            });
+            let input = openai::decode_request(body.to_string().as_bytes())?;
             encode_request(&input).map(|v| v["input"].clone())
         };
-        // As OpenAI's decoder keeps user messages.
         let user = |parts: Value| json!([{"role": "user", "content": parts}]);
         let text = json!({"type": "input_text", "text": "hi"});
-        assert_eq!(sent(user(json!([text]))).expect("call"), json!("hi"));
+        assert_eq!(
+            sent_from_openai(user(json!([text]))).expect("call"),
+            json!("hi")
+        );
         let image = |url: &str| json!({"type": "input_image", "image_url": url});
-        let inline = image("data:image/png;base64,aGk=");
-        let state =
-            json!([{"role": "user", "content": "a"}, {"role": "user", "content": [text, inline]}]);
+        let video = |url: &str| json!({"type": "input_video", "video_url": url});
+        let file_data = |url: &str| json!({"type": "input_file", "file_data": url});
+        let file_url = |url: &str, mime: Option<&str>| {
+            let mut v = json!({"type": "input_file", "file_url": url});
+            if let Some(m) = mime {
+                v["mime_type"] = json!(m);
+            }
+            v
+        };
+        let state = json!([
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": [
+                text,
+                image("data:image/png;base64,aGk="),
+                file_data("data:video/mp4;base64,AAAA"),
+                video("data:video/mp4;base64,AAAA"),
+                image("data:video/mp4;base64,AAAA"),
+                file_data("data:application/pdf;base64,aGk="),
+                file_data("data:audio/wav;base64,aGk="),
+            ]}
+        ]);
         assert_eq!(
-            sent(state).expect("call"),
-            json!([{"type": "text", "text": "a"}, {"type": "text", "text": "\n"},
+            sent_from_openai(state).expect("call"),
+            json!([
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "\n"},
                 {"type": "text", "text": "hi"},
-                {"type": "image", "data": "aGk=", "mime_type": "image/png"}])
+                {"type": "image", "data": "aGk=", "mime_type": "image/png"},
+                {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+                {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+                {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+                {"type": "document", "data": "aGk=", "mime_type": "application/pdf"},
+                {"type": "audio", "data": "aGk=", "mime_type": "audio/wav"},
+            ])
         );
-        let params = image("data:image/png;charset=x;base64,aGk=");
+        // Remote file_url with a concrete mime_type succeeds.
         assert_eq!(
-            sent(user(json!([params]))).expect("call")[0]["mime_type"],
-            "image/png"
+            sent_from_openai(user(json!([file_url(
+                "https://example.com/a.mp4",
+                Some("video/mp4")
+            )])))
+            .expect("call"),
+            json!([{"type": "video", "uri": "https://example.com/a.mp4", "mime_type": "video/mp4"}])
         );
-        for url in [
-            "data:;base64,aGk=",
-            "data:image/png;base64,",
-            "data:image/svg+xml,<svg/>",
-        ] {
-            assert!(sent(user(json!([image(url)]))).is_err());
+        // Remote URLs without concrete mime_type are refused.
+        assert!(
+            sent_from_openai(user(json!([image("https://example.com/a.png")])))
+                .is_err_and(|f| f.is(FaultKind::Client))
+        );
+        assert!(
+            sent_from_openai(user(json!([video("https://example.com/a.mp4")])))
+                .is_err_and(|f| f.is(FaultKind::Client))
+        );
+        assert!(
+            sent_from_openai(user(json!([file_url("https://example.com/a.mp4", None)])))
+                .is_err_and(|f| f.is(FaultKind::Client))
+        );
+        // Malformed data: URLs are refused.
+        for bad in ["data:;base64,aGk=", "data:image/png;base64,"] {
+            assert!(sent_from_openai(user(json!([image(bad)]))).is_err());
+            assert!(sent_from_openai(user(json!([video(bad)]))).is_err());
+            assert!(sent_from_openai(user(json!([file_data(bad)]))).is_err());
         }
-        assert!(sent(user(json!([]))).is_err());
-        assert_eq!(sent(json!([])).expect("call"), json!("[]"));
-        let remote = sent(user(json!([image("https://example.com/a.png")])));
-        assert!(remote.is_err_and(|f| f.is(FaultKind::Client)));
-        let record = json!([{"content": [{"type": "input_image", "sku": "1"}]}]);
+        // Empty user message content is refused by Gemini.
+        assert!(sent_from_openai(user(json!([]))).is_err());
+        // Direct JSON state stays text.
+        let json_input = Input::new(json!([]), vec![question.clone()]);
         assert_eq!(
-            sent(record.clone()).expect("call"),
-            json!(record.to_string())
+            encode_request(&json_input).expect("call")["input"],
+            json!("[]")
         );
+        // Non-text question instructions are refused.
         let blocks = json!([{"type": "text", "text": "Is it "}, {"type": "text", "text": "spam?"}]);
         let asking = |i: Value| json!({"state": "s", "questions": {"q": {"type": "noul", "instructions": i}}});
         let input = crate::decode_request(asking(blocks).to_string().as_bytes()).expect("input");
         let sent = encode_request(&input).map(|v| v["questions"]["q"]["instructions"].clone());
         assert_eq!(sent.expect("call"), json!("Is it spam?"));
-        let image = json!([{"type": "image", "data": "aGk="}]);
-        let input = crate::decode_request(asking(image).to_string().as_bytes()).expect("input");
+        let img = json!([{"type": "image", "data": "aGk="}]);
+        let input = crate::decode_request(asking(img).to_string().as_bytes()).expect("input");
         assert!(encode_request(&input).is_err_and(|f| f.is(FaultKind::Client)));
     }
 
