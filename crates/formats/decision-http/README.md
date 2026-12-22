@@ -33,11 +33,15 @@ form for a question of another format drops it, unanswered, and refuses,
 standalone gateway serves them at `/openai/v1/decisions`, beside `decisions`.
 
 - It reads into the kind and writes from it, so either format's client is
-  served by either's provider. A question's id is its `name`, or its
-  position for one unnamed or named as one before it, and a provider is sent
-  each question named for its id. Evidence another format gave as JSON is
-  sent as its JSON text; a `noul`'s criteria, which it has no form for, are
-  dropped.
+  served by either's provider. User message content accepts `input_text`,
+  `input_image`, `input_video`, and `input_file` (`file_data` as a `data:` URL
+  or `file_url` with optional `mime_type`), decoded into the kind's
+  `State::Parts`. Sending to an `openai-decisions` provider only accepts
+  image media and refuses video, audio, or documents with a 400 before a call.
+  A question's id is its `name`, or its position for one unnamed or named as
+  one before it, and a provider is sent each question named for its id.
+  Evidence another format gave as JSON is sent as its JSON text; a `noul`'s
+  criteria, which it has no form for, are dropped.
 - An answer is read against the question at its position: one out of turn,
   of another type than the question's but a `refusal`, or unreadable is the
   provider's fault. A client is answered from its own request, so its names
@@ -63,17 +67,20 @@ a base URL with the version, the key in `x-goog-api-key`.
   kind's usage, beside token counts the kind has no place for, which are
   written back to a client of this format. A request Google's input filters
   block is a 400 with their reason.
-- Adjacent text blocks are one text, the kind's `state`, and an empty
-  choice description is none. Media blocks (an image, audio, video or a
-  document) are this format's own, so a `decisions` or `openai-decisions`
-  provider refuses a request that has any, 400, before a call; a
-  `decisions` client's request is called with its `state` as a text, JSON
-  as its text. An `openai-decisions` client's user messages are called as a
-  text, or as content blocks when one holds an image given as a base64
-  `data:` URL; an image otherwise, and instructions that are not text, are refused,
-  400, before a call. A `noul`'s criteria stay with the format that read them, so
-  they are dropped between formats, and a question of a type the kind has no
-  form for is kept and dropped as in `decisions`.
+- Adjacent plain text blocks are one text, the kind's `State::Json`, and an
+  empty choice description is none. Media blocks (`image`, `audio`, `video`,
+  or `document`) are decoded into the kind's `State::Parts` as `Part::Media`,
+  so a `decisions` provider refuses media evidence with a 400 before a call,
+  and an `openai-decisions` provider translates image media and refuses
+  non-image media with a 400. A `decisions` client's request is called with
+  its `state` as a text, JSON as its text. An `openai-decisions` client's
+  `State::Parts` are written using each part's MIME major type (`image`,
+  `video`, `audio`, or `document`); media without a concrete MIME type, and
+  instructions that are not text, are refused, 400, before a call. A block of
+  this format without one is kept as its own and written back as it came.
+  A `noul`'s criteria stay with the format that read them, so they are dropped
+  between formats, and a question of a type the kind has no form for is kept
+  and dropped as in `decisions`.
 - A client of this format is answered with a `confidence` and a score's
   `legend` that the provider gave none of, as Google defines them: the
   probability of the top outcome, and the levels as the client asked them.

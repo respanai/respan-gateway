@@ -16,12 +16,16 @@
 //! was; a format that cannot ask it drops it, and refuses a request it can
 //! ask none of.
 
-use respan_gateway_conversation_http::fields::{invalid, merge_missing, rest_of, set};
+use respan_gateway_conversation_http::fields::{
+    DataUrlError, data_url, invalid, merge_missing, rest_of, set,
+};
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_conversation_http::{Schema, read_provider_error};
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format, Native};
-use respan_gateway_decision::{Answer, Ask, Input, Output, Question, Start, Usage, Verdict};
+use respan_gateway_decision::{
+    Answer, Ask, Input, Media, MediaSource, Output, Part, Question, Start, State, Usage, Verdict,
+};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
 use respan_gateway_http::http::{self, Method, response::Parts as ResponseHead};
@@ -169,13 +173,62 @@ fn call(
     ))
 }
 
-/// A refusal of media evidence, which only Gemini's format has a form for.
-fn refuse_media(input: &Input, format: &str) -> Result<(), Fault> {
-    match gemini::media_of(input) {
-        Some(media) => Err(Fault::bad_request(format!(
-            "{format} cannot take {media} evidence"
+/// Parses a `data:` URL while requiring a non-empty media type. Returns
+/// `Ok(None)` for any non-`data:` URL.
+pub(crate) fn parse_data_url(url: &str, param: &str) -> Result<Option<(String, Vec<u8>)>, Fault> {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return Ok(None);
+    };
+    let Some((header, _)) = rest.split_once(',') else {
+        return Err(invalid(param, DataUrlError::NoData.reason()));
+    };
+    let mime = header.split(';').next().unwrap_or_default().trim();
+    if mime.is_empty() {
+        return Err(invalid(param, "is a `data:` URL with no mime type"));
+    }
+    data_url(url).map_err(|e| invalid(param, e.reason()))
+}
+
+/// Whether `mime` names a concrete media type rather than a wildcard or
+/// generic octet stream.
+pub(crate) fn has_concrete_mime(mime: &str) -> bool {
+    !mime.is_empty()
+        && !mime.contains('*')
+        && !mime.eq_ignore_ascii_case("application/octet-stream")
+}
+
+/// Encodes `state` as plain text or JSON, refusing media or foreign native parts.
+fn json_state(state: &State) -> Result<Value, Fault> {
+    match state {
+        State::Json(value) => Ok(value.clone()),
+        State::Parts(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    Part::Text(t) => text.push_str(t),
+                    Part::Media(media) => {
+                        return Err(Fault::bad_request(format!(
+                            "{NAME} cannot take {} evidence",
+                            media.mime_type
+                        )));
+                    }
+                    Part::Native(_) => {
+                        return Err(Fault::bad_request(format!(
+                            "{NAME} cannot take evidence of another format"
+                        )));
+                    }
+                    _ => {
+                        return Err(Fault::bad_request(format!(
+                            "{NAME} cannot take this evidence"
+                        )));
+                    }
+                }
+            }
+            Ok(Value::String(text))
+        }
+        _ => Err(Fault::bad_request(format!(
+            "{NAME} cannot take this evidence"
         ))),
-        None => Ok(()),
     }
 }
 
@@ -252,7 +305,7 @@ fn decode_question(id: String, v: Value) -> Result<Question, Fault> {
 
 /// The call of `input`.
 fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
-    refuse_media(input, NAME)?;
+    let state = json_state(&input.state)?;
     let mut questions = Map::new();
     for q in &input.questions {
         if let Ask::Native(native) = &q.ask
@@ -290,7 +343,7 @@ fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
     }
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
-    v.insert("state".into(), input.state.clone());
+    v.insert("state".into(), state);
     v.insert("questions".into(), questions.into());
     merge_missing(&mut v, input.native.fields::<Key>());
     Ok(v)
