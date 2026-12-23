@@ -89,19 +89,9 @@ impl ClientKeys {
         if !self.required() {
             return Presented::Open;
         }
-        let valid = |key: &str| self.is_key(key);
-        let value = |name: &HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
-        let holds_key = |name: &HeaderName| match *name == AUTHORIZATION {
-            true => value(name)
-                .and_then(|v| v.split_once(' '))
-                .is_some_and(|(scheme, token)| {
-                    scheme.eq_ignore_ascii_case("bearer") && valid(token)
-                }),
-            false => value(name).is_some_and(valid),
-        };
         let holders: Vec<HeaderName> = [AUTHORIZATION, X_API_KEY, X_GOOG_API_KEY]
             .into_iter()
-            .filter(holds_key)
+            .filter(|name| header_key(headers, name).is_some_and(|key| self.is_key(key)))
             .collect();
         match holders.is_empty() {
             true => Presented::Refused,
@@ -111,15 +101,10 @@ impl ClientKeys {
 
     /// The client whose key `headers` present, if any.
     fn identify(&self, headers: &HeaderMap) -> Option<&Client> {
-        let bearer = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
-        let bearer = bearer
-            .and_then(|v| v.split_once(' '))
-            .map(|(_, token)| token);
-        let others = [X_API_KEY, X_GOOG_API_KEY]
+        [AUTHORIZATION, X_API_KEY, X_GOOG_API_KEY]
             .into_iter()
-            .filter_map(|name| headers.get(name)?.to_str().ok());
-        let mut presented = bearer.into_iter().chain(others);
-        presented.find_map(|key| self.client(key))
+            .filter_map(|name| header_key(headers, &name))
+            .find_map(|key| self.client(key))
     }
 
     /// Whether the request may use the admin API: any request when there
@@ -149,9 +134,31 @@ fn attribute(req: &mut Request, client: &Client) {
     req.extensions_mut().insert(calls);
 }
 
-/// Whether `a` and `b` are equal, in time that depends on their lengths alone.
+/// The token of an `Authorization: Bearer <token>` header value.
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
+/// The candidate client key carried by header `name`.
+fn header_key<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    let value = headers.get(name)?.to_str().ok()?;
+    match *name == AUTHORIZATION {
+        true => bearer_token(value),
+        false => Some(value),
+    }
+}
+
+/// Whether `a` and `b` are equal, without returning early on a length or
+/// byte mismatch.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
 }
 
 /// The 401 of a request without a valid key, in OpenAI's error shape.
@@ -262,7 +269,7 @@ pub async fn require_admin(
         return next.run(req).await;
     }
     match (keys.allows(req.headers()), keys.admin_allows(req.headers())) {
-        (_, true) => next.run(req).await,
+        (true, true) => next.run(req).await,
         (true, false) => error(
             StatusCode::FORBIDDEN,
             "permission_error",
@@ -443,25 +450,36 @@ impl LocalOnly {
                 .get(name)
                 .and_then(|v: &HeaderValue| v.to_str().ok())
         };
-        let host = value(HOST).or_else(|| req.uri().authority().map(|a| a.as_str()));
-        if let Some(host) = host {
-            let name = host_name(host).to_ascii_lowercase();
-            if !self.answers_to(&name) {
-                return Some(format!(
-                    "Host '{name}' is not this gateway's: without client keys it answers \
-                     only to localhost; set `client_keys` to reach it by another name"
-                ));
-            }
+        let mut hosts = headers.get_all(HOST).iter();
+        let host = match (hosts.next(), hosts.next()) {
+            (Some(raw), None) => raw.to_str().ok(),
+            (Some(_), Some(_)) => None,
+            (None, _) => req.uri().authority().map(|a| a.as_str()),
+        };
+        let Some(host) = host else {
+            return Some(
+                "missing or invalid Host header: without client keys this gateway answers \
+                 only to localhost; set `client_keys` to reach it without a local Host"
+                    .to_owned(),
+            );
+        };
+        let name = host_name(host).to_ascii_lowercase();
+        if !self.answers_to(&name) {
+            return Some(format!(
+                "Host '{name}' is not this gateway's: without client keys it answers \
+                 only to localhost; set `client_keys` to reach it by another name"
+            ));
         }
         if let (Some(cors), Some(origin)) = (&self.allowed, value(ORIGIN))
             && cors.allows(origin)
         {
             return None;
         }
-        let cross_site = value(SEC_FETCH_SITE) == Some("cross-site");
+        let cross_site = value(SEC_FETCH_SITE).is_some_and(|site| {
+            site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site")
+        });
         let origin = value(ORIGIN).map(|origin| origin.split_once("://").map(|(_, at)| at));
-        let same_origin =
-            |at: Option<&str>| at.zip(host).is_some_and(|(a, h)| a.eq_ignore_ascii_case(h));
+        let same_origin = |at: Option<&str>| at.is_some_and(|a| a.eq_ignore_ascii_case(host));
         if cross_site || origin.is_some_and(|at| !same_origin(at)) {
             return Some(
                 "a cross-origin browser request is refused: without client keys any web \
@@ -645,6 +663,10 @@ mod tests {
         ));
         assert!(refused(&local, &[host, ("origin", "null")]));
         assert!(refused(&local, &[host, ("sec-fetch-site", "cross-site")]));
+        assert!(refused(&local, &[host, ("sec-fetch-site", "Cross-Site")]));
+        assert!(refused(&local, &[host, ("sec-fetch-site", "same-site")]));
+        assert!(!refused(&local, &[host, ("sec-fetch-site", "same-origin")]));
+        assert!(!refused(&local, &[host, ("sec-fetch-site", "none")]));
     }
 
     #[test]
@@ -662,7 +684,24 @@ mod tests {
         ] {
             assert!(!refused(&local, &[("host", host)]), "{host}");
         }
-        assert!(!refused(&local, &[]), "no Host");
+        assert!(refused(&local, &[]), "no Host");
+        let mut duplicate = Request::new(axum::body::Body::empty());
+        duplicate
+            .headers_mut()
+            .append(HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        duplicate
+            .headers_mut()
+            .append(HOST, HeaderValue::from_static("evil.example"));
+        assert!(local.refusal(&duplicate).is_some(), "duplicate Host");
+        let mut non_utf8 = Request::builder()
+            .uri("http://127.0.0.1:8080/ui/api/overview")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        non_utf8.headers_mut().insert(
+            HOST,
+            HeaderValue::from_bytes(b"\xff").expect("header value"),
+        );
+        assert!(local.refusal(&non_utf8).is_some(), "non-UTF-8 Host");
         assert!(refused(&local, &[("host", "evil.example:8080")]));
         assert!(refused(&local, &[("host", "localhost.evil.example")]));
         let everywhere = LocalOnly::new(
@@ -670,6 +709,7 @@ mod tests {
             None,
         );
         assert!(!refused(&everywhere, &[("host", "gateway.lan:8080")]));
+        assert!(refused(&everywhere, &[]), "no Host on unspecified bind");
         let own = LocalOnly::new(
             "10.0.0.2:8080".parse().unwrap_or_else(|e| panic!("{e}")),
             None,
@@ -678,6 +718,75 @@ mod tests {
         // Served elsewhere than configured, as a host may.
         local.serving_on("0.0.0.0:9".parse().unwrap_or_else(|e| panic!("{e}")));
         assert!(!refused(&local, &[("host", "gateway.lan:9")]));
+    }
+
+    #[test]
+    fn constant_time_eq_compares_equal_and_differing_slices() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"secret0"));
+        assert!(!constant_time_eq(b"secret", b"secret\0"));
+        assert!(!constant_time_eq(b"short", b"longer-value"));
+        assert!(!constant_time_eq(b"", b"\0"));
+    }
+
+    async fn admin_status(keys: &Arc<ClientKeys>, pairs: &[(&'static str, &str)]) -> StatusCode {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route("/ui/api/x", axum::routing::get(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                keys.clone(),
+                require_admin,
+            ));
+        let mut req = request("/ui/api/x", false);
+        *req.headers_mut() = headers(pairs);
+        app.oneshot(req)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .status()
+    }
+
+    #[tokio::test]
+    async fn non_bearer_authorization_is_rejected_by_identify_and_require_admin() {
+        let mut ops = client("ops", "k2");
+        ops.admin = true;
+        let mut app = client("app", "k1");
+        app.admin = false;
+        let keys = ClientKeys::new(vec![app, ops]);
+
+        for scheme in ["Basic k2", "Foo k2", "k2"] {
+            assert_eq!(
+                keys.identify(&headers(&[("authorization", scheme)])),
+                None,
+                "{scheme}"
+            );
+            assert_eq!(
+                admin_status(&keys, &[("authorization", scheme)]).await,
+                StatusCode::UNAUTHORIZED,
+                "{scheme}"
+            );
+        }
+
+        let mixed = [("authorization", "Foo k2"), ("x-api-key", "k1")];
+        assert_eq!(
+            keys.identify(&headers(&mixed)).map(|c| c.name.as_str()),
+            Some("app")
+        );
+        assert_eq!(admin_status(&keys, &mixed).await, StatusCode::FORBIDDEN);
+
+        assert_eq!(
+            admin_status(&keys, &[("authorization", "Bearer k2")]).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            admin_status(&keys, &[("authorization", "bearer k2")]).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            admin_status(&keys, &[("authorization", "Bearer k1")]).await,
+            StatusCode::FORBIDDEN
+        );
     }
 
     fn request(uri: &str, trusted: bool) -> Request {
