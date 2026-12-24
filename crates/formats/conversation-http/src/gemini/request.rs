@@ -337,9 +337,8 @@ pub(super) fn write_messages(messages: &[Message]) -> Result<Vec<Value>, Fault> 
 /// Whether a call to `model` signs the function calls in its history: one
 /// to any model but those before Gemini 3.
 pub fn needs_signatures(model: Option<&str>) -> bool {
-    let model = model.unwrap_or_default();
-    let model = model.strip_prefix("models/").unwrap_or(model);
-    !(model.starts_with("gemini-1") || model.starts_with("gemini-2"))
+    let model = model.unwrap_or_default().to_ascii_lowercase();
+    !matches!(gemini_version(&model), Some((1 | 2, ..)))
 }
 
 /// Request `v` with the placeholder on each call Gemini checks that has no
@@ -902,24 +901,29 @@ fn read_thinking(config: &mut Map<String, Value>) -> Option<Reasoning> {
 /// Thinking budgets per effort on Gemini 2.5; `minimal`'s is per model.
 const EFFORT_BUDGETS: &[(&str, u64)] = &[("low", 1024), ("medium", 2048), ("high", 4096)];
 
-/// The least thinking budget of a Gemini 2.5 `model`.
-fn minimal_budget(model: &str) -> u64 {
-    if model.contains("flash-lite") {
+/// The least thinking budget of a Gemini 2.5 model line.
+fn minimal_budget(line: &str) -> u64 {
+    if line.starts_with("flash-lite") {
         512
-    } else if model.contains("2.5-pro") || model.contains("2-5-pro") {
-        128
-    } else if model.contains("flash") {
+    } else if line.starts_with("flash") {
         1
     } else {
         128
     }
 }
 
-/// The major version of a Gemini `model`, if its name says one.
-fn gemini_version(model: &str) -> Option<u32> {
-    let (_, after) = model.split_once("gemini-")?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+/// A Gemini model's major, minor and line. Both `3.1-flash` and
+/// `3-1-flash` name 3.1, and `4-neon` names 4.0.
+fn gemini_version(model: &str) -> Option<(u32, u32, &str)> {
+    let id = model.rsplit('/').next()?.strip_prefix("gemini-")?;
+    let mut parts = id.splitn(2, ['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let rest = parts.next().unwrap_or_default();
+    let (minor, line) = rest.split_once('-').unwrap_or((rest, ""));
+    Some(match minor.parse() {
+        Ok(minor) => (major, minor, line),
+        Err(_) => (major, 0, rest),
+    })
 }
 
 /// A call whose `thinkingConfig` is an effort the kind wrote, its level or
@@ -932,7 +936,7 @@ fn gemini_version(model: &str) -> Option<u32> {
 /// none. Thoughts are included but for none.
 pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     let model = model.to_ascii_lowercase();
-    let Some(version) = gemini_version(&model) else {
+    let Some((major, minor, line)) = gemini_version(&model) else {
         return;
     };
     let Some(Value::Object(config)) = v.get_mut("generationConfig") else {
@@ -950,19 +954,19 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
         _ => return,
     };
     let none = effort == "none";
-    let older = version < 2 || model.contains("gemini-2.0") || model.contains("gemini-2-0");
+    let older = major < 2 || (major, minor) == (2, 0);
     if older {
         thinking.shift_remove("thinkingLevel");
         thinking.shift_remove("thinkingBudget");
-    } else if version >= 3 {
-        let flash = model.contains("gemini-3-flash") || model.contains("gemini-3.1-flash");
-        let medium = flash || model.contains("gemini-3.1-pro-preview");
+    } else if major >= 3 {
+        let flash = major == 3 && minor <= 1 && line.starts_with("flash");
+        let medium = flash || (major, minor) == (3, 1) && line.starts_with("pro-preview");
         let floor = if flash { "MINIMAL" } else { "LOW" };
         let level = match effort.as_str() {
             "minimal" | "none" => floor,
             "low" => "LOW",
             "medium" if medium => "MEDIUM",
-            "xhigh" if model.contains("gemini-4-neon") => "XHIGH",
+            "xhigh" if (major, minor) == (4, 0) && line.starts_with("neon") => "XHIGH",
             _ => "HIGH",
         };
         thinking.shift_remove("thinkingBudget");
@@ -970,7 +974,7 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     } else {
         let budget = match effort.as_str() {
             "none" => 0,
-            "minimal" => minimal_budget(&model),
+            "minimal" => minimal_budget(line),
             effort => EFFORT_BUDGETS
                 .iter()
                 .find(|(e, _)| *e == effort)
@@ -1005,7 +1009,7 @@ pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
     let tools = tools.map(Vec::as_slice).unwrap_or_default();
     let functions = |t: &&Value| t.get("functionDeclarations").is_some();
     let both = tools.iter().any(|t| functions(&t)) && !tools.iter().all(|t| functions(&t));
-    if both && gemini_version(&model.to_ascii_lowercase()).is_some_and(|v| v >= 3) {
+    if both && matches!(gemini_version(&model.to_ascii_lowercase()), Some((3.., ..))) {
         let config = v.entry("toolConfig").or_insert_with(|| json!({}));
         if let Some(config) = config.as_object_mut() {
             config

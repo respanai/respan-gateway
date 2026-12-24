@@ -331,6 +331,9 @@ call is sent none: neither this one, nor one a plugin added to a Responses
 client's call, before the model it is sent was chosen. An ask the client
 made itself is written as it is.
 
+Gemini's signature and thinking rules read the model name after the last
+`/` in either case. For example, `google/models/Gemini-3-1-Flash` and
+`gemini-3.1-flash` take the same thinking levels and call signatures.
 Gemini levels are read in either case and written in upper case (the
 canonical Proto3 form); a native Gemini request keeps the exact casing it
 sent on round-trip. A client of another format sends a Gemini 3 or later the
