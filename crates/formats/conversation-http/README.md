@@ -23,6 +23,13 @@ events.
 - `StreamResponse(bool)`: a call extension choosing whether the provider is
   asked to stream; without it the call follows the client's request.
 
+A provider's SSE stream ends at Chat's `[DONE]`, Responses'
+`response.completed` or `response.incomplete`, Anthropic's `message_stop`
+or Gemini's last response (a finish reason or a blocked prompt). The
+decoder reads that event in full, including its usage, and leaves the
+rest of the body unread. Chat's `finish_reason` alone leaves room for a
+usage chunk.
+
 The helpers the formats share (messages and parts, the `native` fields a
 value keeps for its own format, usage totals and the faults of what cannot be
 written) are private to this crate. How a provider's error body reads,
