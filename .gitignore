@@ -13,3 +13,4 @@ __pycache__/
 .pytest_cache/
 *.sqlite3
 apps/gateway/ui-dist/
+python/dist/

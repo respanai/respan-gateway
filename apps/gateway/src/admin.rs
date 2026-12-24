@@ -871,6 +871,7 @@ mod tests {
         let request = Request::builder()
             .method(method)
             .uri(path)
+            .header("host", "127.0.0.1:8080")
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .body(Body::from(body.to_owned()))
