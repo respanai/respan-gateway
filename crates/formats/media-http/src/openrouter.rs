@@ -135,7 +135,9 @@ fn provider_of(provider: &Value) -> Result<Value, Fault> {
 fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = crate::edge::non_empty(&v["id"]).ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&v["id"]);
+    crate::edge::check_job(raw, &v, id.is_some())?;
+    let id = id.ok_or_else(|| unreadable("has no id"))?;
     let mut error = v["error"].as_str();
     let status = match v["status"].as_str() {
         Some("pending") => Status::Queued,
@@ -244,6 +246,11 @@ mod tests {
         };
         let refused = call(&mut head, &remix).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
+    }
+
+    #[test]
+    fn an_error_without_a_job_reads_as_a_refusal() {
+        crate::edge::assert_job_refusal(read_job);
     }
 
     #[test]

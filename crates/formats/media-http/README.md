@@ -9,6 +9,11 @@ follow-up by it (`video::VideoJobs`), and a Veo client's poll or download
 is the gateway's only for an id spelled so. A new video format is a row
 there.
 
+Together, EmpirioLabs, OpenRouter, Runway, Vidu and Z.ai may answer a
+video call with an error in a successful HTTP response. Without a job
+id or a state for the job being polled, that error is the provider's
+refusal. A failed job with its own error stays a job.
+
 `openai::{OpenAiImages, OpenAiTranscriptions, OpenAiSpeech, OpenAiVideos,
 OpenAiEmbeddings}`, named `openai-images`, `openai-transcriptions`,
 `openai-speech`, `openai-videos` and `openai-embeddings`: OpenAI's endpoints, as OpenAI and compatible vendors serve
