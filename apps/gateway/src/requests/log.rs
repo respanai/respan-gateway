@@ -32,23 +32,9 @@ pub struct Totals {
     pub cost_usd: Option<f64>,
 }
 
-/// A provider's finished requests.
+/// Finished requests for one provider, MCP server or client key.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct ProviderStats {
-    pub requests: u64,
-    pub errors: u64,
-    total_ms: u64,
-}
-
-impl ProviderStats {
-    pub fn avg_latency_ms(&self) -> Option<u64> {
-        (self.requests > 0).then(|| self.total_ms / self.requests)
-    }
-}
-
-/// A client key's finished requests, with what they spent.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ClientStats {
+pub struct RequestStats {
     pub requests: u64,
     pub errors: u64,
     total_ms: u64,
@@ -58,7 +44,20 @@ pub struct ClientStats {
     pub cost_usd: Option<f64>,
 }
 
-impl ClientStats {
+impl RequestStats {
+    fn add(&mut self, record: &RequestRecord, failed: bool) {
+        self.requests += 1;
+        self.errors += u64::from(failed);
+        self.total_ms += record.duration_ms.unwrap_or_default();
+        if let Some(usage) = record.usage {
+            self.input_tokens += usage.input_tokens;
+            self.output_tokens += usage.output_tokens;
+        }
+        if let Some(cost) = record.cost_usd {
+            *self.cost_usd.get_or_insert(0.0) += cost;
+        }
+    }
+
     pub fn avg_latency_ms(&self) -> Option<u64> {
         (self.requests > 0).then(|| self.total_ms / self.requests)
     }
@@ -106,8 +105,8 @@ struct Kept {
     format: LogFormat,
     recent: VecDeque<Arc<Entry>>,
     totals: Totals,
-    providers: HashMap<String, ProviderStats>,
-    clients: HashMap<String, ClientStats>,
+    providers: HashMap<String, RequestStats>,
+    clients: HashMap<String, RequestStats>,
 }
 
 #[derive(Debug)]
@@ -181,7 +180,7 @@ impl RequestLog {
         self.kept().totals
     }
 
-    pub fn provider_stats(&self, provider: &str) -> ProviderStats {
+    pub fn provider_stats(&self, provider: &str) -> RequestStats {
         self.kept()
             .providers
             .get(provider)
@@ -190,7 +189,7 @@ impl RequestLog {
     }
 
     /// Each client key's finished requests, by name.
-    pub fn clients(&self) -> Vec<(String, ClientStats)> {
+    pub fn clients(&self) -> Vec<(String, RequestStats)> {
         let kept = self.kept();
         let mut clients: Vec<_> = kept.clients.iter().map(|(n, s)| (n.clone(), *s)).collect();
         clients.sort_by(|a, b| a.0.cmp(&b.0));
@@ -280,23 +279,16 @@ impl RequestLog {
                 *totals.cost_usd.get_or_insert(0.0) += cost;
             }
             if let Some(provider) = &record.provider {
-                let stats = kept.providers.entry(provider.clone()).or_default();
-                stats.requests += 1;
-                stats.errors += u64::from(failed);
-                stats.total_ms += record.duration_ms.unwrap_or_default();
+                kept.providers
+                    .entry(provider.clone())
+                    .or_default()
+                    .add(&record, failed);
             }
             if let Some(client) = &record.client {
-                let stats = kept.clients.entry(client.clone()).or_default();
-                stats.requests += 1;
-                stats.errors += u64::from(failed);
-                stats.total_ms += record.duration_ms.unwrap_or_default();
-                if let Some(usage) = record.usage {
-                    stats.input_tokens += usage.input_tokens;
-                    stats.output_tokens += usage.output_tokens;
-                }
-                if let Some(cost) = record.cost_usd {
-                    *stats.cost_usd.get_or_insert(0.0) += cost;
-                }
+                kept.clients
+                    .entry(client.clone())
+                    .or_default()
+                    .add(&record, failed);
             }
             kept.format
         };
@@ -656,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn what_each_client_spent_is_summed_per_name() {
+    fn provider_usage_and_client_usage_are_summed_independently() {
         let config = crate::Config::parse("").unwrap_or_else(|e| panic!("{e}"));
         let log = RequestLog::new(&config);
         let request = || {
@@ -673,6 +665,7 @@ mod tests {
         let mut extensions = respan_gateway_core::Extensions::new();
         extensions.insert(Tracked(entry.clone()));
         attribute(&extensions, "ops");
+        entry.record().provider = Some("first".into());
         entry.record().usage = Some(Usage {
             input_tokens: 10,
             output_tokens: 40,
@@ -683,6 +676,7 @@ mod tests {
 
         let entry = log.start(&request());
         entry.record().client = Some("ops".into());
+        entry.record().provider = Some("second".into());
         entry.record().status = Some(500);
         entry.record().usage = Some(Usage {
             input_tokens: 5,
@@ -692,6 +686,8 @@ mod tests {
 
         let entry = log.start(&request());
         entry.record().client = Some("app".into());
+        entry.record().provider = Some("first".into());
+        entry.record().cost_usd = Some(0.001);
         entry.record().usage = Some(Usage {
             input_tokens: 1,
             output_tokens: 2,
@@ -717,6 +713,17 @@ mod tests {
         let (_, app) = &clients[0];
         assert_eq!(app.requests, 1);
         assert_eq!(app.errors, 0);
-        assert_eq!(app.cost_usd, None);
+        assert_eq!(app.cost_usd, Some(0.001));
+
+        let first = log.provider_stats("first");
+        assert_eq!(first.requests, 2);
+        assert_eq!(first.input_tokens, 11);
+        assert_eq!(first.output_tokens, 42);
+        assert_eq!(first.cost_usd, Some(0.0042 + 0.001));
+        let second = log.provider_stats("second");
+        assert_eq!(second.errors, 1);
+        assert_eq!(second.input_tokens, 5);
+        assert_eq!(second.output_tokens, 0);
+        assert_eq!(second.cost_usd, None);
     }
 }

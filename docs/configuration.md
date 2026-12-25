@@ -182,7 +182,11 @@ pricing = { input = 1.0, output = 2.0, cached_input = 0.5 }   # $ per million to
 ```
 
 A request's cost is the sum over its calls, retries and tool-loop steps
-included. The request log and the UI show it.
+included. The Providers page totals input tokens, output tokens and known
+costs since startup. Each request counts toward the provider named in the
+request log, including the full cost of any retries. A dash means no request
+has a known cost. The Tools page shows these totals for MCP servers when
+the gateway records tokens or a cost for them.
 
 ## Conversation state
 
