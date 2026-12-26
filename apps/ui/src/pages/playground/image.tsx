@@ -31,11 +31,33 @@ const examples = [
   { label: "Circuit city", prompt: "An isometric city made of circuit boards, neon edges" },
 ];
 
+/** PNG is supported by the browser clipboard regardless of the provider's image format. */
+async function clipboardImage(src: string): Promise<Blob> {
+  const response = await fetch(src);
+  if (!response.ok) throw new Error("Couldn't load the generated image");
+  const blob = await response.blob();
+  if (blob.type === "image/png") return blob;
+
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Couldn't prepare the image");
+    context.drawImage(bitmap, 0, 0);
+    return await canvas.convertToBlob({ type: "image/png" });
+  } finally {
+    bitmap.close();
+  }
+}
+
 function ImageCard({ src, caption, index }: { src: string; caption?: string; index: number }) {
   const copy = async () => {
     try {
-      const blob = await (await fetch(src)).blob();
-      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+      // Start the write during the click, before fetching or decoding the image.
+      const png = clipboardImage(src);
+      // A denied clipboard write may leave the data promise unconsumed.
+      void png.catch(() => {});
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
       toast.success("Image copied");
     } catch {
       toast.error("Couldn't copy the image");
