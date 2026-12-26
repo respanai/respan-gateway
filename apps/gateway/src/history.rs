@@ -9,7 +9,8 @@ use crate::requests::RequestRecord;
 #[derive(Debug, Default, Deserialize)]
 pub struct Filter {
     pub kind: Option<String>,
-    /// `ok`, `error`, `pending`, or a class such as `2xx`.
+    /// `ok`, `error`, `pending`, or a class such as `2xx`. A failed
+    /// request can match `error` without a response status.
     pub status: Option<String>,
     pub provider: Option<String>,
     /// The name of the client key.
@@ -63,10 +64,10 @@ fn since<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>
 
 fn status_is(want: &str, r: &RequestRecord) -> bool {
     match (want, r.status) {
-        ("pending", status) => status.is_none(),
+        ("pending", status) => status.is_none() && r.error.is_none(),
+        ("error", status) => r.error.is_some() || status.is_some_and(|s| s >= 400),
         (_, None) => false,
         ("ok", Some(s)) => s < 400 && r.error.is_none(),
-        ("error", Some(s)) => s >= 400 || r.error.is_some(),
         (class, Some(s)) => {
             class.len() == 3
                 && class.ends_with("xx")
