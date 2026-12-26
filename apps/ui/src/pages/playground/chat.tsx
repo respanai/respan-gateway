@@ -25,6 +25,7 @@ import { RequestError } from "./request-error";
 const suggestions = ["Explain how an API gateway works", "Write a haiku about latency", "Summarise HTTP/3 in three bullets"];
 
 interface Turn {
+  id: number;
   role: "user" | "assistant";
   content: string;
   stats?: ChatStats;
@@ -154,6 +155,7 @@ export function ChatTab() {
   const [system, setSystem] = useState("");
   const [input, setInput] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
+  const nextTurnId = useRef(0);
   const [controller, setController] = useState<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const streaming = controller !== null;
@@ -164,24 +166,22 @@ export function ChatTab() {
 
   useEffect(() => () => controller?.abort(), [controller]);
 
-  const updateAt = (index: number, patch: (t: Turn) => Turn) =>
-    setTurns((prev) => prev.map((t, i) => (i === index ? patch(t) : t)));
-
   const send = async (e?: FormEvent) => {
     e?.preventDefault();
     const text = input.trim();
     if (!text || streaming) return;
-    const history = [...turns, { role: "user", content: text } as Turn];
+    const history: Turn[] = [...turns, { id: nextTurnId.current++, role: "user", content: text }];
     const messages: ChatMessage[] = [
       ...(system.trim() ? [{ role: "system" as const, content: system.trim() }] : []),
       ...history.filter((t) => t.content.trim()).map(({ role, content }) => ({ role, content })),
     ];
     const ctrl = new AbortController();
+    const replyId = nextTurnId.current++;
     setInput("");
-    setTurns([...history, { role: "assistant", content: "" }]);
+    setTurns([...history, { id: replyId, role: "assistant", content: "" }]);
     setController(ctrl);
-    const index = history.length;
-    const updateLast = (patch: (t: Turn) => Turn) => updateAt(index, patch);
+    const updateLast = (patch: (turn: Turn) => Turn) =>
+      setTurns((previous) => previous.map((turn) => (turn.id === replyId ? patch(turn) : turn)));
     const since = Date.now();
     try {
       const stats = await streamChat({
@@ -268,7 +268,7 @@ export function ChatTab() {
             <div className="mx-auto grid w-full max-w-3xl grid-cols-[minmax(0,1fr)] gap-8">
               {turns.map((t, i) => (
                 <Message
-                  key={i}
+                  key={t.id}
                   turn={t}
                   streaming={streaming && i === turns.length - 1}
                   providers={providers}
