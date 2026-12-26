@@ -30,7 +30,7 @@ http.workspace = true
 http-body-util.workspace = true
 serde_json.workspace = true
 toml.workspace = true
-pyo3 = { version = "0.29", features = ["abi3-py310"] }
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
 tower = { version = "0.5", features = ["util"] }
 
