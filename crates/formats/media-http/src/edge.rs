@@ -508,6 +508,15 @@ pub(crate) fn whole_json(
     })
 }
 
+/// The error a provider's job answer `v`, of bytes `raw`, says in place of
+/// a job: one that names no job of its own (`id`) and says an error.
+pub(crate) fn job_refused(raw: &Bytes, v: &Value, id: Option<&str>) -> Result<(), Fault> {
+    match id.is_none() && says_error(v) {
+        true => Err(said_error(raw.clone())),
+        false => Ok(()),
+    }
+}
+
 /// The string at `v`, if it is non-empty.
 pub(crate) fn non_empty(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.is_empty())
