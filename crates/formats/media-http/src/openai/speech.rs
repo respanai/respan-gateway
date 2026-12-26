@@ -37,7 +37,9 @@ const SPEECH: &str = "/audio/speech";
 /// `speech.audio.delta`, and the usage of its `speech.audio.done`, failing
 /// `truncated` without one. A client is answered in the framing it asked
 /// for: the audio's bytes, labelled as their first bytes say, else as its
-/// `response_format` names, or a stream of events.
+/// `response_format` names, or a stream of events. Raw audio that ends
+/// without any audio in it is not answered as an empty success: it fails
+/// `upstream`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenAiSpeech;
 
@@ -192,6 +194,7 @@ fn respond(reply: Reply, asked: &Map<String, Value>) -> EventSink<Output> {
         unopened: Some((reply, head, named)),
         queued: VecDeque::new(),
         sink: None,
+        heard: false,
     })
 }
 
@@ -214,11 +217,14 @@ fn heard_type(named: &str, bytes: &[u8]) -> Option<&'static str> {
 
 /// A response of raw audio whose head waits for its first audio, to be
 /// labelled as [`heard_type`] says, else as the client `named` it. What
-/// comes before is queued; a response with none is labelled as named.
+/// comes before is queued; a response that ends with no audio at all fails
+/// `upstream`, not as a success of no bytes.
 struct Labelled {
     unopened: Option<(Reply, http::response::Parts, &'static str)>,
     queued: VecDeque<Result<Output, Fault>>,
     sink: Option<EventSink<Output>>,
+    /// Whether any audio has come.
+    heard: bool,
 }
 
 impl Labelled {
@@ -261,7 +267,10 @@ impl Sink<Result<Output, Fault>> for Labelled {
     fn start_send(self: Pin<&mut Self>, item: Result<Output, Fault>) -> Result<(), Fault> {
         let this = self.get_mut();
         match &item {
-            Ok(Output::Audio(bytes)) if !bytes.is_empty() => this.open(Some(bytes)),
+            Ok(Output::Audio(bytes)) if !bytes.is_empty() => {
+                this.heard = true;
+                this.open(Some(bytes));
+            }
             Ok(_) => {}
             Err(_) => this.open(None),
         }
@@ -280,6 +289,14 @@ impl Sink<Result<Output, Fault>> for Labelled {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Fault>> {
         let this = self.get_mut();
+        // Still unopened with no audio heard: the stream ended empty. Fail it
+        // as an error that arrived before any audio would, not as a 200 of
+        // no bytes.
+        if this.unopened.is_some() && !this.heard {
+            this.open(None);
+            this.queued
+                .push_back(Err(Fault::upstream("the provider's speech holds no audio")));
+        }
         this.open(None);
         ready!(this.poll_send(cx))?;
         match &mut this.sink {
