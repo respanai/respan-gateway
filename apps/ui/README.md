@@ -6,6 +6,9 @@ transcription, speech, embeddings and video through the gateway's own `/v1` endp
 TypeScript, React Router, TanStack Query, Tailwind and shadcn/ui) that talks
 only to the admin API under `/ui/api` and the standard `/v1` endpoints.
 
+If the video playground loses track of a job, **Try again** checks that
+job's status. **Create video** starts a new job.
+
 ## Develop
 
 ```bash

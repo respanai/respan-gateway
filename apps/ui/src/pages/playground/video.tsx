@@ -39,7 +39,7 @@ function useVideoJob(created: Created | undefined) {
     queryKey: ["video", api?.id, first?.id],
     queryFn: ({ signal }) => getJson<Json>(api!.poll(first!, created!.answer), signal),
     enabled: !!first,
-    // A failing poll (a 404 after a restart, say) is final: stop asking.
+    // Stop automatic polling after a failed status check.
     refetchInterval: (q) =>
       done(q.state.data && api?.read(q.state.data)) || q.state.error ? false : POLL_MS,
   });
@@ -187,7 +187,7 @@ export function VideoTab() {
         <Failure
           title="Lost track of the job"
           message={describeError(job.error)}
-          onRetry={submit}
+          onRetry={() => void job.refetch()}
         />
       ) : current?.status === "failed" ? (
         <Failure
