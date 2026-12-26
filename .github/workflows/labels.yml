@@ -21,6 +21,6 @@ jobs:
     if: github.repository_owner == 'respanai'
     steps:
       - uses: actions/checkout@v7
-      - uses: crazy-max/ghaction-github-labeler@v6
+      - uses: crazy-max/ghaction-github-labeler@v7
         with:
           yaml-file: .github/labels.yml
