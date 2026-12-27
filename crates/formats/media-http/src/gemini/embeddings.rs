@@ -317,7 +317,17 @@ fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     let input_type = input_type.filter(|t| requests.iter().all(|r| task(r) == Some(*t)));
     let mut items = Vec::with_capacity(requests.len());
     for (i, request) in requests.iter_mut().enumerate() {
-        request.remove("model");
+        if let Some(named) = request.remove("model")
+            && batch
+            && !named
+                .as_str()
+                .is_some_and(|id| id == model || id.strip_prefix("models/") == Some(&model))
+        {
+            return Err(invalid(
+                &format!("requests[{i}].model"),
+                "must match the model in the path",
+            ));
+        }
         if dimensions.is_some() {
             SIZE.iter().for_each(|key| drop(request.remove(*key)));
         }
@@ -596,6 +606,23 @@ mod tests {
             events[1],
             Output::Embedding(Embedding::new(0, finite.to_vec()))
         );
+    }
+
+    #[test]
+    fn a_batch_cannot_embed_an_item_with_a_different_model() {
+        let path = "/v1beta/models/m:batchEmbedContents";
+        let content = json!({"parts": [{"text": "a"}]});
+        let mut batch = json!({"requests": [
+            {"model": "models/m", "content": content},
+            {"model": "m", "content": content},
+            {"content": content}
+        ]});
+        assert!(request(path, batch.clone()).is_ok());
+        for model in [json!("models/other"), json!(42)] {
+            batch["requests"][1]["model"] = model;
+            let fault = request(path, batch.clone()).expect_err("another model");
+            assert!(fault.message().contains("requests[1].model"));
+        }
     }
 
     #[test]
