@@ -2,7 +2,7 @@
 //! `batchEmbedContents`: a format of the
 //! [`embedding`](respan_gateway_media::embedding) kind, [`GeminiEmbeddings`].
 
-use super::{is_segment, refusal};
+use super::{field, is_segment, refusal};
 use crate::edge::{bind_provider, float_vector, floats, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing};
@@ -266,15 +266,6 @@ impl Format<ClientIo, Input, Output> for GeminiEmbeddings {
                 Ok(reply.write(head, encoder))
             },
         ))
-    }
-}
-
-/// A field of `v` by its name in JSON, `camel`, or in the API's own, `snake`:
-/// Gemini reads both.
-fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> &'a Value {
-    match &v[camel] {
-        Value::Null => &v[snake],
-        said => said,
     }
 }
 

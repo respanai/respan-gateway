@@ -2,7 +2,7 @@
 //! a format of the [`image`](respan_gateway_media::image) kind,
 //! [`GeminiImages`].
 
-use super::{is_segment, refusal};
+use super::{field, is_segment, refusal};
 use crate::edge::{bind_provider, named_aspect, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid};
@@ -239,14 +239,19 @@ fn read_response(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
 
 /// The image of a part, if it holds one: its bytes inline, or a file's URL.
 fn media_of(part: &Value) -> Option<Media> {
-    if let Some(data) = part.get("inlineData") {
-        let mime = data["mimeType"].as_str().unwrap_or("image/png");
+    let data = field(part, "inlineData", "inline_data");
+    if !data.is_null() {
+        let mime = field(data, "mimeType", "mime_type")
+            .as_str()
+            .unwrap_or("image/png");
         let bytes = base64_bytes(data["data"].as_str()?)?;
         return Some(Media::new(mime, MediaSource::Bytes(bytes.into())));
     }
-    let file = part.get("fileData")?;
-    let mime = file["mimeType"].as_str().unwrap_or("image/png");
-    let url = file["fileUri"].as_str()?;
+    let file = field(part, "fileData", "file_data");
+    let mime = field(file, "mimeType", "mime_type")
+        .as_str()
+        .unwrap_or("image/png");
+    let url = field(file, "fileUri", "file_uri").as_str()?;
     Some(Media::new(mime, MediaSource::Url(url.to_owned())))
 }
 
@@ -334,11 +339,16 @@ fn read_turn(contents: Option<Value>) -> Result<(String, Vec<Media>), Fault> {
             (None, Some(media)) => images.push(media),
             (None, None) => {
                 let param = format!("contents[0].parts[{i}]");
-                return Err(match part.get("inlineData") {
+                let key = if part.get("inline_data").is_some() && part["inlineData"].is_null() {
+                    "inline_data"
+                } else {
+                    "inlineData"
+                };
+                return Err(match part.get(key) {
                     Some(data) if data["data"].is_string() => {
-                        invalid(&format!("{param}.inlineData.data"), "is not valid base64")
+                        invalid(&format!("{param}.{key}.data"), "is not valid base64")
                     }
-                    Some(_) => invalid(&format!("{param}.inlineData.data"), "is required"),
+                    Some(_) => invalid(&format!("{param}.{key}.data"), "is required"),
                     None => invalid(&param, "is neither text nor an image"),
                 });
             }
@@ -466,6 +476,32 @@ mod tests {
         let native = Value::Object(input.native.fields::<Key>().clone());
         let rest = json!({ "generationConfig": { "temperature": 1 }, "safetySettings": [] });
         assert_eq!(native, rest);
+    }
+
+    #[test]
+    fn image_parts_accept_proto_field_names() {
+        let path = "/v1beta/models/m:generateContent";
+        let body = json!({"contents": [{"parts": [
+            {"text": "combine"},
+            {"inline_data": {"mime_type": "image/jpeg", "data": "YQ=="}},
+            {"file_data": {"mimeType": "image/webp", "file_uri": "gs://bucket/image"}}
+        ]}]});
+        let mut invalid = body.clone();
+        invalid["contents"][0]["parts"][1]["inline_data"]["data"] = "!".into();
+        let error = request(path, invalid).expect_err("invalid base64");
+        assert!(
+            error
+                .message()
+                .contains("contents[0].parts[1].inline_data.data")
+        );
+        let input = request(path, body).expect("a request");
+        assert_eq!(
+            input.images,
+            [
+                Media::new("image/jpeg", MediaSource::Bytes(Bytes::from_static(b"a"))),
+                Media::new("image/webp", MediaSource::Url("gs://bucket/image".into()))
+            ]
+        );
     }
 
     #[test]
