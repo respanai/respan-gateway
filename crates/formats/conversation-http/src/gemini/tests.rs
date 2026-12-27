@@ -980,6 +980,33 @@ fn effort_thinking(model: &str, effort: &str) -> Result<Value, Fault> {
 }
 
 #[test]
+fn older_models_receive_no_translated_thinking_settings() {
+    for thinking in [
+        json!({"thinkingBudget": 2048}),
+        json!({"includeThoughts": true}),
+        json!({"thinkingLevel": "HIGH", "includeThoughts": false}),
+    ] {
+        let mut call = Map::from_iter([(
+            "generationConfig".into(),
+            json!({"temperature": 1, "thinkingConfig": thinking}),
+        )]);
+        let mut newer = call.clone();
+        super::request::effort_thinking("gemini-2.0-flash", &mut call);
+        assert_eq!(
+            Value::Object(call),
+            json!({"generationConfig": {"temperature": 1}})
+        );
+        super::request::effort_thinking("gemini-2.5-flash", &mut newer);
+        let expected = if thinking.get("thinkingLevel").is_some() {
+            json!({"thinkingBudget": 4096, "includeThoughts": false})
+        } else {
+            thinking
+        };
+        assert_eq!(newer["generationConfig"]["thinkingConfig"], expected);
+    }
+}
+
+#[test]
 fn a_chats_effort_is_the_thinking_its_gemini_has() {
     let budget = |n: u64, shown: bool| json!({ "thinkingBudget": n, "includeThoughts": shown });
     let level = |l: &str, shown: bool| json!({ "thinkingLevel": l, "includeThoughts": shown });
