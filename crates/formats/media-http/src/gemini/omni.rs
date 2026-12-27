@@ -2,7 +2,9 @@
 //! [`video`](respan_gateway_media::video) kind, [`GeminiOmni`].
 
 use super::{is_segment, refusal};
-use crate::edge::{bind_provider, content, derived, dimensions, sends, unsupported};
+use crate::edge::{
+    bind_provider, content, derived, dimensions, said_error, says_error, sends, unsupported,
+};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use respan_gateway_conversation::{Media, MediaSource};
@@ -346,6 +348,9 @@ fn read_response(sent: Option<&Call>) -> Box<dyn Decoder<Output>> {
 fn job_of_interaction(raw: &[u8]) -> Result<Job, Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's interaction {what}"));
     let v = serde_json::from_slice::<Value>(raw).map_err(|_| unreadable("is not JSON"))?;
+    if says_error(&v) {
+        return Err(said_error(Bytes::copy_from_slice(raw)));
+    }
     let steps = v["steps"].as_array().into_iter().flatten();
     let contents = steps.flat_map(|s| s["content"].as_array().into_iter().flatten());
     let file = contents
@@ -375,9 +380,13 @@ fn file_of(uri: &str) -> Option<String> {
 fn job_of_file(raw: &[u8]) -> Result<Job, Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's file {what}"));
     let v = serde_json::from_slice::<Value>(raw).map_err(|_| unreadable("is not JSON"))?;
-    let name = v["name"]
-        .as_str()
-        .ok_or_else(|| unreadable("has no name"))?;
+    let Some(name) = v["name"].as_str() else {
+        return Err(if says_error(&v) {
+            said_error(Bytes::copy_from_slice(raw))
+        } else {
+            unreadable("has no name")
+        });
+    };
     let mut job = Job::new(GeminiOmni::job_id(name), Status::InProgress);
     match v["state"].as_str() {
         Some("ACTIVE") => {
@@ -680,6 +689,31 @@ fn operation_of_job(job: &Job, base: &str, model: Option<&str>) -> Value {
 mod tests {
     use super::*;
     use crate::Natives;
+
+    #[test]
+    fn a_video_refusal_is_distinct_from_a_failed_file() {
+        let error =
+            json!({"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"});
+        let body = json!({"error": error}).to_string();
+        for result in [
+            job_of_interaction(body.as_bytes()),
+            job_of_file(body.as_bytes()),
+        ] {
+            let fault = result.expect_err("a refusal");
+            assert!(
+                fault.message().contains("quota exceeded"),
+                "{}",
+                fault.message()
+            );
+        }
+        let file = json!({"name": "files/a", "state": "FAILED", "error": error});
+        let job = job_of_file(file.to_string().as_bytes()).expect("a failed job");
+        assert_eq!(job.status, Status::Failed);
+        assert_eq!(
+            job.error.expect("the job's error").message,
+            "quota exceeded"
+        );
+    }
 
     /// Regression: this format's own copy of Google's names lacked 409 and
     /// 499, and read `UNIMPLEMENTED` back as 500.
