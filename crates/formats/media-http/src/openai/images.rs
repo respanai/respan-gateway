@@ -282,11 +282,14 @@ impl Decoder<Output> for Streamed {
 /// The events of a whole JSON response.
 pub(crate) fn decode_whole(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let v = whole_json(NAME, raw, |v| v["data"].is_array())?;
+    let Some(images) = v["data"].as_array().filter(|images| !images.is_empty()) else {
+        return Err(unreadable(NAME, "holds no images"));
+    };
     let format = v["output_format"].as_str();
     let mut start = Start::default();
     start.native = Native::json::<Key>(rest_of(&v, &["data", "usage"]));
     out.push(Output::Start(start));
-    for item in v["data"].as_array().into_iter().flatten() {
+    for item in images {
         let mut image = Image::new(media_of(item, format)?);
         image.native = Native::json::<Key>(rest_of(item, &["b64_json", "url"]));
         out.push(Output::Image(image));
@@ -540,6 +543,20 @@ mod tests {
     use futures::{SinkExt, StreamExt, TryStreamExt, executor::block_on, stream};
     use respan_gateway_core::{EventStream, Extensions, FaultKind};
     use respan_gateway_http::{Body, connect};
+
+    #[test]
+    fn a_whole_response_without_images_is_an_upstream_fault() {
+        for body in [
+            json!({"created": 1, "data": []}),
+            json!({"created": 1, "data": [], "usage": {"input_tokens": 4, "output_tokens": 0}}),
+        ] {
+            let mut events = Vec::new();
+            let fault = decode_whole(Bytes::from(body.to_string()), &mut events)
+                .expect_err("a response without images must fail");
+            assert!(fault.is(FaultKind::Provider));
+            assert!(events.is_empty());
+        }
+    }
 
     fn edit(body: Value) -> Result<Input, Fault> {
         request(EDITS, body)
