@@ -45,12 +45,13 @@ standalone gateway serves them at `/openai/v1/decisions`, beside `decisions`.
 - An answer is read against the question at its position: one out of turn,
   of another type than the question's but a `refusal`, or unreadable is the
   provider's fault. A client is answered from its own request, so its names
-  and levels' labels are as it asked them. An answer from another format
-  must also match the type of the client’s question.
+  and levels' labels are as it asked them.
 - The kind's choices are strings: a boolean is `"true"` or `"false"`, and
   keeps its type only between this format's client and provider, or where
   the client asked it as one. A `refusal` answer is this format's own, so
   a `decisions` client gets the rest of its answers without it.
+- When writing an answer from another format to an `openai-decisions`
+  client, a mismatched answer type is an upstream fault.
 - Azure (`vendor = "azure"`) serves it in its dialect: the key in `api-key`,
   called at `/decisions` under the configured v1 base.
 
