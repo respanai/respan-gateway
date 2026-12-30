@@ -230,7 +230,9 @@ fn read_job(
 ) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let made = v["polling_url"].as_str().zip(v["id"].as_str());
+    let id = crate::edge::non_empty(&v["id"]);
+    crate::edge::job_refused(&raw, &v, id)?;
+    let made = crate::edge::non_empty(&v["polling_url"]).zip(id);
     let (id, seconds) = match (made, asked) {
         (Some((at, id)), _) => {
             let id = issued(at, id).ok_or_else(|| unreadable("is polled outside its hosts"))?;
@@ -423,5 +425,19 @@ mod tests {
         let mut out = Vec::new();
         let bare = json!({ "id": "76da", "status": "Ready" });
         assert!(read_job(Bytes::from(bare.to_string()), asked, None, &mut out).is_err());
+    }
+
+    #[test]
+    fn an_error_said_in_a_success_is_no_job() {
+        let said = json!({ "error": { "message": "Insufficient credits" } });
+        for asked in [None, Some("bfl_api.us7_76da")] {
+            let mut out = Vec::new();
+            let refused =
+                read_job(Bytes::from(said.to_string()), asked, None, &mut out).expect_err("no job");
+            assert_eq!(refused.message(), "Insufficient credits");
+            let status = refused.get::<respan_gateway_http_faults::Status>();
+            assert_eq!(status.map(|s| s.0.as_u16()), Some(502));
+            assert!(out.is_empty());
+        }
     }
 }
