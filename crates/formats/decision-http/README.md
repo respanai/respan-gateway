@@ -45,7 +45,9 @@ standalone gateway serves them at `/openai/v1/decisions`, beside `decisions`.
 - An answer is read against the question at its position: one out of turn,
   of another type than the question's but a `refusal`, or unreadable is the
   provider's fault. A client is answered from its own request, so its names
-  and levels' labels are as it asked them.
+  and levels' labels are as it asked them. For choice and score answers,
+  the highest outcome probability supplies confidence when the provider
+  omits it.
 - The kind's choices are strings: a boolean is `"true"` or `"false"`, and
   keeps its type only between this format's client and provider, or where
   the client asked it as one. A `refusal` answer is this format's own, so
