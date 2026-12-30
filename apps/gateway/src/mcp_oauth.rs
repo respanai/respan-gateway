@@ -444,7 +444,12 @@ mod tests {
 
     #[test]
     fn token_lifetime_observes_the_cache_cap() {
-        for value in [serde_json::json!(172800), serde_json::json!("172800")] {
+        for value in [
+            serde_json::json!(172800),
+            serde_json::json!("172800"),
+            serde_json::json!(f64::MAX),
+            serde_json::json!(f64::MAX.to_string()),
+        ] {
             assert_eq!(token_lifetime(&value), MAX_LIFETIME);
         }
     }
