@@ -86,6 +86,12 @@ impl OpenAiDecisions {
             } => {
                 v.insert("score".into(), (*score).into());
                 let levels = question["levels"].as_array();
+                if question["type"] == "score" && probabilities.len() != levels.map_or(0, Vec::len)
+                {
+                    return Err(Fault::upstream(
+                        "the provider's score does not match the question's level count",
+                    ));
+                }
                 let by_level = probabilities.iter().enumerate().map(|(i, p)| {
                     let label = levels.and_then(|l| l.get(i)).map(|l| l["label"].clone());
                     json!({ "label": label.unwrap_or_default(), "value": i, "probability": p })
@@ -850,6 +856,24 @@ mod tests {
             matches!(&input.questions[1].ask, Ask::Choice { options } if options.iter().all(|(v, _)| v == "true"))
         );
         assert_eq!(Value::Object(encode_request(&input).expect("call")), raw);
+    }
+
+    #[test]
+    fn a_cross_format_score_must_match_the_number_of_asked_levels() {
+        let asked = json!([
+            {"type": "score", "name": "urgency", "levels": [{"label": "low"}, {"label": "high"}]}
+        ]);
+        for probabilities in [json!({"0": 1.0}), json!({"0": 0.1, "1": 0.2, "2": 0.7})] {
+            let upstream = json!({"answers": {
+                "urgency": {"type": "score", "score": 0.8, "confidence": 0.7,
+                            "probabilities": probabilities}
+            }});
+            let mut events = Vec::new();
+            super::super::decode_response(Bytes::from(upstream.to_string()), &mut events)
+                .expect("provider response");
+            let fault = encode_response(&events, &asked).expect_err("wrong level count");
+            assert_eq!(fault.kind(), respan_gateway_core::FaultKind::Provider);
+        }
     }
 
     #[test]
