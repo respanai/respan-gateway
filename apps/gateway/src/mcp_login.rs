@@ -667,7 +667,7 @@ fn heard(query: &str, state: &str) -> Heard {
     }
     if let Some(error) = get("error") {
         let what = get("error_description").unwrap_or_default();
-        return Heard::Refused(format!("{error} {what}").trim().to_owned());
+        return Heard::Refused(printable(format!("{error} {what}").trim()));
     }
     match get("code") {
         Some(code) => Heard::Code(code.to_owned()),
@@ -888,6 +888,17 @@ mod tests {
         assert_eq!(
             pasted("http://127.0.0.1:4321/callback?state=s1", "s1"),
             None
+        );
+    }
+
+    #[test]
+    fn a_login_refusal_uses_printable_text() {
+        assert_eq!(
+            heard(
+                "error=access_denied&error_description=Please%20try%20again%09%20later&state=s1",
+                "s1"
+            ),
+            Heard::Refused("access_denied Please try again later".into())
         );
     }
 
