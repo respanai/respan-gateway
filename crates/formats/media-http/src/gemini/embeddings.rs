@@ -308,7 +308,7 @@ fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     let input_type = input_type.filter(|t| requests.iter().all(|r| task(r) == Some(*t)));
     let mut items = Vec::with_capacity(requests.len());
     for (i, request) in requests.iter_mut().enumerate() {
-        if let Some(named) = request.remove("model")
+        if let Some(named) = request.remove("model").filter(|v| !v.is_null())
             && batch
             && !named
                 .as_str()
@@ -606,6 +606,7 @@ mod tests {
         let mut batch = json!({"requests": [
             {"model": "models/m", "content": content},
             {"model": "m", "content": content},
+            {"model": null, "content": content},
             {"content": content}
         ]});
         assert!(request(path, batch.clone()).is_ok());
