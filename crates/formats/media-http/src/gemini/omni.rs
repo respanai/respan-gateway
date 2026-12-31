@@ -3,7 +3,7 @@
 
 use super::{is_segment, refusal};
 use crate::edge::{
-    bind_provider, content, derived, dimensions, said_error, says_error, sends, unsupported,
+    bind_provider, content, derived, dimensions, job_refused, non_empty, sends, unsupported,
 };
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -348,16 +348,16 @@ fn read_response(sent: Option<&Call>) -> Box<dyn Decoder<Output>> {
 fn job_of_interaction(raw: &[u8]) -> Result<Job, Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's interaction {what}"));
     let v = serde_json::from_slice::<Value>(raw).map_err(|_| unreadable("is not JSON"))?;
-    if says_error(&v) {
-        return Err(said_error(Bytes::copy_from_slice(raw)));
-    }
     let steps = v["steps"].as_array().into_iter().flatten();
     let contents = steps.flat_map(|s| s["content"].as_array().into_iter().flatten());
     let file = contents
         .filter(|c| c["type"] == "video")
         .find_map(|c| file_of(c["uri"].as_str()?));
     // Its filters took the video, or it answered in words alone.
-    let file = file.ok_or_else(|| unreadable("holds no video"))?;
+    let Some(file) = file else {
+        job_refused(&Bytes::copy_from_slice(raw), &v, None)?;
+        return Err(unreadable("holds no video"));
+    };
     let mut job = Job::new(GeminiOmni::job_id(&file), Status::InProgress);
     job.model = v["model"].as_str().map(str::to_owned);
     if let Some(usage) = v.get("usage").filter(|usage| usage.is_object()) {
@@ -380,12 +380,9 @@ fn file_of(uri: &str) -> Option<String> {
 fn job_of_file(raw: &[u8]) -> Result<Job, Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's file {what}"));
     let v = serde_json::from_slice::<Value>(raw).map_err(|_| unreadable("is not JSON"))?;
-    let Some(name) = v["name"].as_str() else {
-        return Err(if says_error(&v) {
-            said_error(Bytes::copy_from_slice(raw))
-        } else {
-            unreadable("has no name")
-        });
+    let Some(name) = non_empty(&v["name"]) else {
+        job_refused(&Bytes::copy_from_slice(raw), &v, None)?;
+        return Err(unreadable("has no name"));
     };
     let mut job = Job::new(GeminiOmni::job_id(name), Status::InProgress);
     match v["state"].as_str() {
@@ -695,9 +692,11 @@ mod tests {
         let error =
             json!({"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"});
         let body = json!({"error": error}).to_string();
+        let empty_name = json!({"name": "", "error": error}).to_string();
         for result in [
             job_of_interaction(body.as_bytes()),
             job_of_file(body.as_bytes()),
+            job_of_file(empty_name.as_bytes()),
         ] {
             let fault = result.expect_err("a refusal");
             assert!(

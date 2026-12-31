@@ -471,7 +471,7 @@ pub(crate) fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fau
 
 /// Whether a provider's JSON says an error: an `error` type, or an `error`
 /// that says something.
-pub(crate) fn says_error(v: &Value) -> bool {
+fn says_error(v: &Value) -> bool {
     v["type"] == "error"
         || match &v["error"] {
             Value::Object(o) => !o.is_empty(),
@@ -482,7 +482,7 @@ pub(crate) fn says_error(v: &Value) -> bool {
 
 /// The fault of an error a provider said in a success: read
 /// as its error answers are, a 502 unless it says another status.
-pub(crate) fn said_error(raw: Bytes) -> Fault {
+fn said_error(raw: Bytes) -> Fault {
     let mut answer = http::Response::new(raw);
     let json = HeaderValue::from_static("application/json");
     answer.headers_mut().insert(CONTENT_TYPE, json);
