@@ -94,7 +94,16 @@ impl OpenAiDecisions {
             }
             _ => {}
         }
-        set(&mut v, "confidence", answer.confidence);
+        let confidence = answer.confidence.or_else(|| match &answer.verdict {
+            Verdict::Choice { probabilities, .. } => {
+                Some(probabilities.iter().map(|(_, p)| *p).fold(0.0, f64::max))
+            }
+            Verdict::Score { probabilities, .. } => {
+                Some(probabilities.iter().copied().fold(0.0, f64::max))
+            }
+            _ => None,
+        });
+        set(&mut v, "confidence", confidence);
         Ok(Value::Object(v))
     }
 }
@@ -746,6 +755,41 @@ mod tests {
     }
 
     #[test]
+    fn missing_confidence_is_derived_for_choice_and_score_answers() {
+        let choice = Verdict::Choice {
+            choice: "yes".into(),
+            probabilities: vec![("no".into(), 0.2), ("yes".into(), 0.8)],
+        };
+        let score = Verdict::Score {
+            score: 0.7,
+            probabilities: vec![0.3, 0.7],
+        };
+        for (verdict, asked, confidence) in [
+            (
+                choice,
+                json!({"type": "choice", "name": "test", "choices": [{"value": "no"}, {"value": "yes"}]}),
+                0.8,
+            ),
+            (
+                score,
+                json!({"type": "score", "name": "test", "levels": [{"label": "low"}, {"label": "high"}]}),
+                0.7,
+            ),
+        ] {
+            let mut answer = Answer::new("test", verdict);
+            let written = OpenAiDecisions::answer_value(&answer, &asked).expect("written");
+            assert_eq!(written["confidence"], confidence);
+            assert!(
+                events_of(&json!({"answers": [written]}), std::slice::from_ref(&asked)).is_ok()
+            );
+
+            answer.confidence = Some(0.0);
+            let written = OpenAiDecisions::answer_value(&answer, &asked).expect("written");
+            assert_eq!(written["confidence"], 0.0);
+        }
+    }
+
+    #[test]
     fn image_media_from_another_format_is_translated_and_non_image_is_refused() {
         let img = Media::new("image/png", MediaSource::Bytes(b"hi".to_vec().into()));
         let input = Input::new(
@@ -932,7 +976,7 @@ mod tests {
         );
         let answers = json!({"model": "jev-1", "answers": {
             "spam": {"type": "noul", "noul": 0.9},
-            "1": {"type": "score", "score": 1.0, "confidence": 0.6, "probabilities": {"0": 0.4, "1": 0.6},
+            "1": {"type": "score", "score": 1.0, "probabilities": {"0": 0.4, "1": 0.6},
                   "legend": {"0": {"label": "low"}, "1": {"label": "high"}}},
             "refund": {"type": "choice", "choice": "true", "confidence": 0.8, "probabilities": {"true": 0.8, "false": 0.2}},
         }});

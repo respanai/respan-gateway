@@ -181,6 +181,10 @@ from a price you declare:
 pricing = { input = 1.0, output = 2.0, cached_input = 0.5 }   # $ per million tokens
 ```
 
+Tokens written to a cache cost `cache_write`, or `input` if unset, and those
+written for the longer of a provider's two lifetimes, such as Anthropic's
+hour, cost `cache_write_long`, or `cache_write` if unset.
+
 A request's cost is the sum over its calls, retries and tool-loop steps
 included. The request log and the UI show it.
 

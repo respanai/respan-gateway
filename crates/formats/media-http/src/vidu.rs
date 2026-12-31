@@ -189,9 +189,9 @@ fn create_body(create: &Create, vendor: Option<&str>) -> Result<Map<String, Valu
 fn read_job(raw: Bytes, asked: Option<&str>, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = crate::edge::non_empty(&v["task_id"])
-        .or_else(|| crate::edge::non_empty(&v["id"]))
-        .or(asked);
+    let id = crate::edge::non_empty(&v["task_id"]).or_else(|| crate::edge::non_empty(&v["id"]));
+    crate::edge::job_refused(&raw, &v, id)?;
+    let id = id.or(asked);
     let id = id.ok_or_else(|| unreadable("has no id"))?;
     let status = match v["state"].as_str() {
         Some("created" | "queueing") => Status::Queued,
@@ -339,6 +339,19 @@ mod tests {
         };
         let refused = call(&mut head, &content, None).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
+    }
+
+    #[test]
+    fn an_error_said_in_a_success_is_no_job() {
+        let said =
+            json!({ "error": { "code": "CreditInsufficient", "message": "credit not enough" } });
+        let mut out = Vec::new();
+        let refused =
+            read_job(Bytes::from(said.to_string()), Some("8868"), &mut out).expect_err("no job");
+        assert_eq!(refused.message(), "credit not enough");
+        let status = refused.get::<respan_gateway_http_faults::Status>();
+        assert_eq!(status.map(|s| s.0.as_u16()), Some(502));
+        assert!(out.is_empty());
     }
 
     #[test]

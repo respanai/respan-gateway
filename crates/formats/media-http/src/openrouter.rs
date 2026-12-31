@@ -135,7 +135,9 @@ fn provider_of(provider: &Value) -> Result<Value, Fault> {
 fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = crate::edge::non_empty(&v["id"]).ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&v["id"]);
+    crate::edge::job_refused(&raw, &v, id)?;
+    let id = id.ok_or_else(|| unreadable("has no id"))?;
     let mut error = v["error"].as_str();
     let status = match v["status"].as_str() {
         Some("pending") => Status::Queued,
@@ -244,6 +246,17 @@ mod tests {
         };
         let refused = call(&mut head, &remix).err().expect("refused");
         assert_eq!(refused.code(), "unsupported");
+    }
+
+    #[test]
+    fn an_error_said_in_a_success_is_no_job() {
+        let said = json!({ "error": { "message": "Model not found", "code": 404 } });
+        let mut out = Vec::new();
+        let refused = read_job(Bytes::from(said.to_string()), &mut out).expect_err("no job");
+        assert_eq!(refused.message(), "Model not found");
+        let status = refused.get::<respan_gateway_http_faults::Status>();
+        assert_eq!(status.map(|s| s.0.as_u16()), Some(502));
+        assert!(out.is_empty());
     }
 
     #[test]

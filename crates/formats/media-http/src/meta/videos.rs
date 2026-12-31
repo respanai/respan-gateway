@@ -157,7 +157,9 @@ fn create_body(create: &Create, vendor: &str) -> Result<Map<String, Value>, Faul
 fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's {NAME} job {what}"));
     let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let id = v["id"].as_str().ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&v["id"]);
+    crate::edge::job_refused(&raw, &v, id)?;
+    let id = id.ok_or_else(|| unreadable("has no id"))?;
     let status = match v["status"].as_str() {
         Some("queued") => Status::Queued,
         Some("in_progress") => Status::InProgress,
@@ -396,5 +398,18 @@ mod tests {
         let mut out = Vec::new();
         assert!(read_job(Bytes::from_static(br#"{"status":"queued"}"#), &mut out).is_err());
         assert!(read_job(Bytes::from_static(br#"{"id":"video_abc"}"#), &mut out).is_err());
+    }
+
+    #[test]
+    fn an_error_said_in_a_success_is_no_job() {
+        let said = json!({
+            "error": { "message": "Insufficient balance", "type": "invalid_request_error" }
+        });
+        let mut out = Vec::new();
+        let refused = read_job(Bytes::from(said.to_string()), &mut out).expect_err("no job");
+        assert_eq!(refused.message(), "Insufficient balance");
+        let status = refused.get::<respan_gateway_http_faults::Status>();
+        assert_eq!(status.map(|s| s.0.as_u16()), Some(502));
+        assert!(out.is_empty());
     }
 }

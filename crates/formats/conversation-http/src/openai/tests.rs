@@ -117,6 +117,29 @@ fn a_start_is_pushed_only_with_the_first_content_and_dropped_at_a_failure() {
         matches!(held, Output::Usage(u) if u.input_tokens == 2),
         "{held:?}"
     );
+    // A successful end releases what is held even without text or EOF.
+    let done = batches(&[role, "data: [DONE]\n\n"]);
+    assert!(
+        matches!(done[1].0.as_slice(), [Output::Start(_), Output::Usage(u)] if u.input_tokens == 2)
+    );
+}
+
+#[test]
+fn a_finish_still_leaves_room_for_usage_before_done() {
+    let mut reader = Sse::new(Held::new(OpenAiChat.decoder()));
+    let mut out = Vec::new();
+    let finish = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+    reader
+        .decode(Bytes::from(finish), &mut out)
+        .expect("finish");
+    assert!(!reader.done());
+    let usage = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+    reader.decode(Bytes::from(usage), &mut out).expect("usage");
+    assert!(reader.done());
+    assert!(
+        out.iter()
+            .any(|e| matches!(e, Output::Usage(u) if u.output_tokens == 3))
+    );
 }
 
 #[test]

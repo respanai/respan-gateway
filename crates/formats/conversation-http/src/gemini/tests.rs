@@ -477,6 +477,46 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
 }
 
 #[test]
+fn a_finish_keeps_the_whole_last_response_and_ignores_later_events() {
+    let mut last = last_chunk("Hi", "STOP");
+    let other = json!({"index": 1, "finishReason": "MAX_TOKENS"});
+    last["candidates"] = json!([last["candidates"][0], other]);
+    let error = json!({"error": {"message": "overloaded"}});
+    assert!(decode(std::slice::from_ref(&error)).is_err());
+    let events = decode(&[
+        last,
+        text_chunk("late"),
+        json!({"usageMetadata": {"candidatesTokenCount": 20}}),
+        error,
+    ])
+    .expect("complete");
+    assert!(events.contains(&Output::text(0, "Hi")));
+    assert!(!events.contains(&Output::text(1, "late")));
+    let tokens: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Output::Usage(u) => Some(u.output_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens, [5]);
+    let extra = events.iter().find_map(|e| match e {
+        Output::Native(n) => GeminiGenerate::value(n)?.get("candidate"),
+        _ => None,
+    });
+    assert_eq!(extra, Some(&other));
+}
+
+#[test]
+fn an_empty_finish_reason_does_not_end_the_stream() {
+    let mut first = text_chunk("Hi");
+    first["candidates"][0]["finishReason"] = "".into();
+    let empty = json!({"promptFeedback": {"blockReason": ""}});
+    let events = decode(&[empty, first, last_chunk("!", "STOP")]).expect("complete");
+    assert!(events.contains(&Output::text(0, "!")));
+}
+
+#[test]
 fn a_stream_that_ends_without_a_finish_was_cut() {
     let cut = decode(&[text_chunk("Hel")]);
     assert!(cut.is_err());
@@ -757,12 +797,28 @@ fn signed_for(model: &str) -> Value {
 
 #[test]
 fn a_gemini_3_turns_first_call_without_a_signature_takes_the_placeholder() {
-    let parts = &signed_for("gemini-3-flash-preview")["contents"][1]["parts"];
-    assert_eq!(parts[0]["thoughtSignature"], SIGNATURE_PLACEHOLDER);
-    assert_eq!(parts[1]["thoughtSignature"], "own");
-
-    let parts = &signed_for("models/gemini-2.5-flash")["contents"][1]["parts"];
-    assert!(parts[0].get("thoughtSignature").is_none(), "{parts}");
+    for model in [
+        "models/gemini-2.5-flash",
+        "google/gemini-2.5-flash",
+        "Gemini-2.5-Flash",
+        "google/models/GEMINI-1-5-pro",
+    ] {
+        let parts = &signed_for(model)["contents"][1]["parts"];
+        assert!(
+            parts[0].get("thoughtSignature").is_none(),
+            "{model}: {parts}"
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "own");
+    }
+    for model in ["gemini-3-flash-preview", "gemini-10-flash", "other"] {
+        let parts = &signed_for(model)["contents"][1]["parts"];
+        assert_eq!(
+            parts[0]["thoughtSignature"], SIGNATURE_PLACEHOLDER,
+            "{model}"
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "own");
+    }
+    assert!(needs_signatures(None));
 }
 
 /// The signatures of the `model` contents of `contents`, written for a Gemini 3
@@ -1028,8 +1084,20 @@ fn a_chats_effort_is_the_thinking_its_gemini_has() {
         ("gemini-3-flash-preview", "medium", level("MEDIUM", true)),
         ("gemini-3.1-pro-preview", "minimal", level("LOW", true)),
         ("gemini-3.1-pro-preview", "medium", level("MEDIUM", true)),
+        ("gemini-3-1-flash", "minimal", level("MINIMAL", true)),
+        (
+            "google/models/Gemini-3-1-Pro-Preview",
+            "medium",
+            level("MEDIUM", true),
+        ),
+        ("gemini-3-5-flash-lite", "medium", level("HIGH", true)),
         ("gemini-4-neon", "xhigh", level("XHIGH", true)),
+        ("gemini-4.0-neon", "xhigh", level("XHIGH", true)),
+        ("gemini-4-0-neon", "xhigh", level("XHIGH", true)),
+        ("gemini-4.1-neon", "xhigh", level("HIGH", true)),
         ("gemini-2.0-flash", "high", Value::Null),
+        ("google/GEMINI-2-0-FLASH", "high", Value::Null),
+        ("models/gemini-2-5-flash", "minimal", budget(1, true)),
     ];
     for (model, effort, want) in cases {
         assert_eq!(
