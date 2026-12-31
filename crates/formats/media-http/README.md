@@ -459,7 +459,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   rewritten with JSON `null` components.
 - A client speaks it too, of any provider of the kind: a `POST` to
   `.../models/{model}:embedContent`, one request, or
-  `:batchEmbedContents`, its `requests`. A request's `content` is an item:
+  `:batchEmbedContents`, its `requests`. Each batch entry may omit `model` or
+  name the model in the path, with or without `models/`. A different model
+  is refused before the call. A request's `content` is an item:
   a text if it is one `text` part and says no more, else parts (`text`,
   `inlineData`, `fileData`). An `outputDimensionality` every request says
   is the `dimensions`, and a `taskType` every request says, if the kind has
