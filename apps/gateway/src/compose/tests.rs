@@ -958,6 +958,37 @@ async fn routed(route: &str, first: Answer) -> (Gateway, FakeOpenAi, FakeOpenAi)
 }
 
 #[tokio::test]
+async fn a_gateway_fault_does_not_cool_a_provider() {
+    struct Refuse;
+
+    #[respan_gateway_core::async_trait]
+    impl respan_gateway_core::Plugin for Refuse {
+        async fn on_provider(
+            &self,
+            _: &mut respan_gateway_core::ProviderContext,
+        ) -> Result<(), Fault> {
+            Err(Fault::internal("local plugin failed"))
+        }
+    }
+
+    let route = "to = [\"a\", \"b\"]\nfallback = false";
+    let (gateway, a, b) = routed(route, Answer::text("a")).await;
+    let refusing = gateway.clone().plugin(Refuse);
+    for _ in 0..3 {
+        let body = r#"{"model":"gpt-x","messages":[{"role":"user","content":"hi"}]}"#;
+        let (response, _) = serve(&refusing, post("/v1/chat/completions", body)).await;
+        let (status, _, _) = read_whole(response).await;
+        assert!(status.is_server_error());
+        refusing.idle().await;
+    }
+    assert!(a.requests().is_empty() && b.requests().is_empty());
+
+    request(&gateway, "gpt-x").await;
+    assert_eq!(models_asked(&a), ["gpt-x"]);
+    assert!(b.requests().is_empty());
+}
+
+#[tokio::test]
 async fn a_route_falls_back_to_its_next_candidate() {
     let refused = Answer::error(503).message("overloaded");
     let (gateway, a, b) = routed("to = [\"a\", \"b/gpt-y\"]", refused).await;
