@@ -161,6 +161,8 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 - A client of it, served by any provider of the kind: a `POST` to
   `.../models/{model}:generateContent` or `:streamGenerateContent`, one
   user turn of text and images; a history is refused, 400.
+  Image parts accept both JSON and proto field names (`inlineData` or
+  `inline_data`, `fileData` or `file_data`, likewise for MIME type and file URI).
   `generationConfig`'s `candidateCount` is the count, its `imageConfig`'s
   `aspectRatio` and `imageSize` the `aspect_ratio` and `resolution`, and, of
   one of those aspect ratios (and `1K`, `2K` or `4K`), a size too, about
@@ -273,9 +275,10 @@ in `x-goog-api-key`.
   (`audio/l16`, 16-bit at 24 kHz). Another format, a `speed` and
   `instructions` with no voice (Gemini refuses a style without one) are
   refused, 400, before the call.
-- The audio is the answer's base64 `audio` content, the whole of it at once;
-  usage is its input and output tokens, the rest, such as the tokens of each
-  modality, a native `{"usage": {..}}`.
+- The audio is the answer's base64 `audio` content, the whole of it at once.
+  Empty parts are skipped. An answer with no audio bytes is a provider fault.
+  Usage counts input and output tokens. Other counts, such as tokens by
+  modality, stay in the native `{"usage": {..}}`.
 
 `gemini::GeminiTranscriptions`, named `gemini-transcriptions`: Gemini's
 transcription models (`gemini-3.5-transcribe`) on

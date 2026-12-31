@@ -233,10 +233,13 @@ fn used(usage: &Usage) -> Option<Used> {
 pub fn charge(price: &Price, usage: &Usage) -> f64 {
     let cached = usage.cached_input_tokens.min(usage.input_tokens);
     let written = (usage.cache_write_input_tokens).min(usage.input_tokens - cached);
+    let long = usage.cache_write_long_input_tokens.min(written);
     let plain = usage.input_tokens - cached - written;
+    let write = price.cache_write.unwrap_or(price.input);
     let dollars = plain as f64 * price.input
         + cached as f64 * price.cached_input.unwrap_or(price.input)
-        + written as f64 * price.cache_write.unwrap_or(price.input)
+        + (written - long) as f64 * write
+        + long as f64 * price.cache_write_long.unwrap_or(write)
         + usage.output_tokens as f64 * price.output;
     dollars / 1e6
 }
@@ -334,6 +337,29 @@ mod tests {
         };
         let cost = charge(&price, &usage);
         assert!((cost - (0.5 * 2.0 + 0.2 * 0.5 + 0.3 * 2.5)).abs() < 1e-9);
+    }
+
+    /// Regression: tokens written to a cache for its longer lifetime, which
+    /// Anthropic bills at twice the input rate, were charged as the shorter.
+    #[test]
+    fn long_cache_writes_cost_their_own_rate() {
+        let price = Price {
+            cache_write: Some(2.5),
+            cache_write_long: Some(4.0),
+            ..Price::new(2.0, 8.0, Some(0.5))
+        };
+        let usage = Usage {
+            cache_write_input_tokens: 300_000,
+            cache_write_long_input_tokens: 200_000,
+            ..Usage::new(1_000_000, 0)
+        };
+        let cost = charge(&price, &usage);
+        assert!((cost - (0.7 * 2.0 + 0.1 * 2.5 + 0.2 * 4.0)).abs() < 1e-9);
+        let one_rate = Price {
+            cache_write_long: None,
+            ..price
+        };
+        assert!((charge(&one_rate, &usage) - (0.7 * 2.0 + 0.3 * 2.5)).abs() < 1e-9);
     }
 
     #[test]

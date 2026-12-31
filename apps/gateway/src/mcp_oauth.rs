@@ -311,7 +311,6 @@ impl OAuth {
         }
         state.access = None;
         let (token, lifetime, rotated) = self.fetch(state.refresh.as_deref()).await?;
-        let lifetime = lifetime.min(MAX_LIFETIME);
         state.access = Some((
             token.clone(),
             Instant::now() + lifetime.saturating_sub(SKEW),
@@ -416,14 +415,7 @@ impl OAuth {
                 "the OAuth token endpoint gave a token that is not a bearer token",
             ));
         }
-        let seconds = match &json["expires_in"] {
-            Value::Number(n) => n.as_f64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        };
-        let lifetime = seconds
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map_or(DEFAULT_LIFETIME, Duration::from_secs_f64);
+        let lifetime = token_lifetime(&json["expires_in"]);
         let rotated = json["refresh_token"]
             .as_str()
             .filter(|t| !t.is_empty())
@@ -432,9 +424,52 @@ impl OAuth {
     }
 }
 
+/// The endpoint's lifetime, bounded before converting it to a duration.
+fn token_lifetime(expires_in: &Value) -> Duration {
+    let seconds = match expires_in {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    };
+    seconds
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map_or(DEFAULT_LIFETIME, |s| {
+            Duration::from_secs_f64(s.min(MAX_LIFETIME.as_secs_f64()))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_lifetime_observes_the_cache_cap() {
+        for value in [
+            serde_json::json!(172800),
+            serde_json::json!("172800"),
+            serde_json::json!(f64::MAX),
+            serde_json::json!(f64::MAX.to_string()),
+        ] {
+            assert_eq!(token_lifetime(&value), MAX_LIFETIME);
+        }
+    }
+
+    #[test]
+    fn token_lifetime_preserves_valid_values_and_invalid_defaults() {
+        assert_eq!(token_lifetime(&serde_json::json!(0)), Duration::ZERO);
+        assert_eq!(
+            token_lifetime(&serde_json::json!("0.5")),
+            Duration::from_millis(500)
+        );
+        for value in [
+            Value::Null,
+            serde_json::json!(-1),
+            serde_json::json!("NaN"),
+            serde_json::json!("invalid"),
+        ] {
+            assert_eq!(token_lifetime(&value), DEFAULT_LIFETIME);
+        }
+    }
 
     fn config(text: &str) -> Result<OAuth, String> {
         let config: OAuthConfig = toml::from_str(text).map_err(|e| e.to_string())?;
