@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Explained, Provider, Routes } from "@/lib/api";
@@ -123,6 +123,41 @@ describe("RoutesPage", () => {
       expect(screen.getByText("lacks tools", { exact: false })).toBeInTheDocument();
       expect(asked.at(-1)).toContain("model=smart");
       expect(asked.at(-1)).toContain("kind=chat");
+    });
+
+    it("does not show another model's route while a new lookup is pending", async () => {
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => { finish = resolve; });
+      let requested = false;
+      serve({
+        "GET /ui/api/routes": () => json(routes),
+        "GET /ui/api/routes/explain": ({ path }) => {
+          if (new URL(path, "http://localhost").searchParams.get("model") === "llama-x") {
+            requested = true;
+            return pending;
+          }
+          return json(explained);
+        },
+        "GET /ui/api/providers": () => json({ providers: [] }),
+      });
+      renderApp(<RoutesPage />);
+      const examples = await screen.findByRole("group", { name: "Example models" });
+      await userEvent.click(within(examples).getByRole("button", { name: "smart" }));
+      expect(await screen.findByText("route smart")).toBeInTheDocument();
+      await userEvent.click(within(examples).getByRole("button", { name: "llama-x" }));
+      await waitFor(() => expect(requested).toBe(true));
+      try {
+        expect(screen.getByLabelText("Model", { exact: true })).toHaveValue("llama-x");
+        expect(screen.queryByRole("list", { name: "Where it goes" })).not.toBeInTheDocument();
+        expect(screen.getByText("Checking route…")).toBeInTheDocument();
+      } finally {
+        finish(json({
+          by: { type: "rule", name: "llama-*" },
+          to: [{ provider: "groq", model: "llama-x", price: null, seen: null }],
+        }));
+      }
+      expect(await screen.findByText("route llama-*")).toBeInTheDocument();
+      expect(screen.queryByText("route smart")).not.toBeInTheDocument();
     });
 
     it("says when no provider serves the kind", async () => {
