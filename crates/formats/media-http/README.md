@@ -273,9 +273,10 @@ in `x-goog-api-key`.
   (`audio/l16`, 16-bit at 24 kHz). Another format, a `speed` and
   `instructions` with no voice (Gemini refuses a style without one) are
   refused, 400, before the call.
-- The audio is the answer's base64 `audio` content, the whole of it at once;
-  usage is its input and output tokens, the rest, such as the tokens of each
-  modality, a native `{"usage": {..}}`.
+- The audio is the answer's base64 `audio` content, the whole of it at once.
+  Empty parts are skipped. An answer with no audio bytes is a provider fault.
+  Usage counts input and output tokens. Other counts, such as tokens by
+  modality, stay in the native `{"usage": {..}}`.
 
 `gemini::GeminiTranscriptions`, named `gemini-transcriptions`: Gemini's
 transcription models (`gemini-3.5-transcribe`) on
