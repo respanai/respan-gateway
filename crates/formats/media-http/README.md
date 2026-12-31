@@ -161,6 +161,8 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 - A client of it, served by any provider of the kind: a `POST` to
   `.../models/{model}:generateContent` or `:streamGenerateContent`, one
   user turn of text and images; a history is refused, 400.
+  Image parts accept both JSON and proto field names (`inlineData` or
+  `inline_data`, `fileData` or `file_data`, likewise for MIME type and file URI).
   `generationConfig`'s `candidateCount` is the count, its `imageConfig`'s
   `aspectRatio` and `imageSize` the `aspect_ratio` and `resolution`, and, of
   one of those aspect ratios (and `1K`, `2K` or `4K`), a size too, about
