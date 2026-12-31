@@ -194,7 +194,9 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
   same, so jobs issued so still poll and fetch; another id is not found, 404.
   A job is retrieved by `GET /files/{id}`, `in_progress` until the file is
   `ACTIVE`, `completed` then with the file's download URI as its video,
-  `failed` if `FAILED`. An answer with no video is the provider's fault, 502.
+  `failed` if `FAILED`. An error in place of an interaction or file is
+  reported even on HTTP 200. An answer with no video or error is the
+  provider's fault, 502.
   The interaction's `usage`, its tokens by modality, is the created job's
   native `usage`; a file reports none.
 - Content is a `GET` of the URL its job names at the provider's base, its
