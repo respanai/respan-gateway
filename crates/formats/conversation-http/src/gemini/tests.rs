@@ -289,7 +289,6 @@ fn a_request_reads_the_same_in_the_apis_own_field_names() {
             "thinkingConfig": { "thinkingBudget": 100 } },
         "safetySettings": [{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF" }],
     });
-    assert_eq!(*in_camel_case(&own), json);
     let read = |body: &Value| GeminiGenerate.decode_json(body).expect("read");
 
     // Another format's provider gets all of it.
@@ -308,7 +307,60 @@ fn a_request_reads_the_same_in_the_apis_own_field_names() {
         GeminiGenerate::respell(body, &mut v);
         v
     };
-    assert_eq!(written(&own), written(&json));
+    // What only Gemini reads goes back in the spelling it came in.
+    let mut expected = written(&json);
+    let safety = expected.shift_remove("safetySettings");
+    expected.insert("safety_settings".into(), safety.expect("settings"));
+    expected["tools"][0]["functionDeclarations"][0]["parameters"] =
+        own["tools"][0]["function_declarations"][0]["parameters"].clone();
+    assert_eq!(written(&own), expected);
+}
+
+#[test]
+fn a_name_that_is_not_geminis_keeps_its_spelling() {
+    let schema = json!({
+        "type": "object",
+        "$defs": { "max_length": { "type": "integer" } },
+        "properties": { "any_of": { "$ref": "#/$defs/max_length" } },
+        "patternProperties": { "^min_items": { "type": "string" } },
+        "dependentRequired": { "max_items": ["any_of"] },
+        "const": { "any_of": 1 },
+        "enum": [{ "min_length": 1, "nullable": true }],
+    });
+    let body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "tools": [{ "functionDeclarations": [{ "name": "f", "parameters": schema }] }],
+        "generationConfig": {
+            "responseMimeType": "application/json", "responseSchema": schema, "host_option": 1 },
+        "host_trace_id": "t",
+        "labels": { "cost_center": "a" },
+    });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let native = GeminiGenerate::fields(&input.native);
+    assert_eq!(native["host_trace_id"], "t");
+    assert_eq!(native["labels"], json!({ "cost_center": "a" }));
+    assert_eq!(native["generationConfig"], json!({ "host_option": 1 }));
+    assert_eq!(input.tools[0].parameters, schema);
+
+    let mut written = GeminiGenerate.encode_request(&input).expect("a request");
+    GeminiGenerate::respell(&body, &mut written);
+    assert_eq!(Value::from(written), body);
+}
+
+#[test]
+fn a_call_signed_in_the_apis_own_spelling_is_not_signed_again() {
+    let call = json!({
+        "function_call": { "name": "f", "args": {}, "will_continue": false },
+        "thought_signature": "sig",
+    });
+    let body = json!({ "contents": [
+        { "role": "user", "parts": [{ "text": "hi" }] },
+        { "role": "model", "parts": [call] },
+    ] });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let mut written = GeminiGenerate.encode_request(&input).expect("a request");
+    request::sign_calls(&mut written);
+    assert_eq!(written["contents"][1]["parts"][0], call);
 }
 
 #[test]

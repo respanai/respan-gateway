@@ -189,7 +189,8 @@ The model is in the path, not the body: a client's request names it there
 (with no `models/`), and a call to a provider writes it from the input's
 model. Whether to stream is the method, not a field. A request's fields are
 read in either of Gemini's spellings (`systemInstruction` or
-`system_instruction`) and written in the first. `contents` are
+`system_instruction`); one the kind has no form for goes back to Gemini in
+the spelling it came in. `contents` are
 messages (`model` is the assistant), `systemInstruction` a leading system
 message, `thought` parts reasoning, `inlineData` and `fileData` an image,
 audio or document by MIME type, and `functionCall` and `functionResponse` the

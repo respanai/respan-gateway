@@ -12,7 +12,8 @@
 //! # Requests
 //!
 //! A field is read in JSON's spelling (`systemInstruction`) and in the API's
-//! own (`system_instruction`), as Gemini reads it, and written in JSON's.
+//! own (`system_instruction`), as Gemini does. One the kind has no form for
+//! goes back in the spelling it came in.
 //!
 //! `contents` are messages (`user`; `model` is the assistant), their parts
 //! the kind's: `text`, a `thought` part as reasoning, `inlineData` and
@@ -106,7 +107,7 @@ use std::marker::PhantomData;
 
 use decode::GeminiDecoder;
 use encode::{EventStream, JsonArray, ResponseFields, part_of};
-use names::in_camel_case;
+use names::{field, field_at};
 use request::{
     effort_thinking, fit_call, read_config, read_messages, read_tools, sign_calls, split_system,
     write_config, write_messages, write_tools,
@@ -255,9 +256,12 @@ impl Format<ProviderIo, Output, Input> for GeminiGenerate {
 const KNOWN: &[&str] = &[
     "contents",
     "systemInstruction",
+    "system_instruction",
     "tools",
     "toolConfig",
+    "tool_config",
     "generationConfig",
+    "generation_config",
     "model",
 ];
 
@@ -376,9 +380,9 @@ impl Schema for GeminiGenerate {
     }
 
     fn decode_json(&self, v: &Value) -> Result<Input, Fault> {
-        let v = &*in_camel_case(v);
         let mut chat = Input::default();
-        let rest = crate::schema::unsupported_fields(v, KNOWN, &[]);
+        let mut rest = crate::schema::unsupported_fields(v, KNOWN, &[]);
+        names::respell(&mut rest, &["serviceTier"]);
         chat.native = GeminiGenerate::native(rest);
         read_messages(v, &mut chat)?;
         read_tools(v, &mut chat);
@@ -487,10 +491,9 @@ impl Schema for GeminiGenerate {
     /// `responseMimeType: "text/plain"`, `responseSchema`, and tool
     /// `functionDeclarations[].parameters` when untouched by translation.
     fn respell(original: &Value, v: &mut Map<String, Value>) {
-        let original = &*in_camel_case(original);
-        if let Some(original_level) = original
-            .pointer("/generationConfig/thinkingConfig/thinkingLevel")
-            .and_then(Value::as_str)
+        let config_of = |path: &[&str]| field_at(field(original, "generationConfig")?, path);
+        if let Some(original_level) =
+            config_of(&["thinkingConfig", "thinkingLevel"]).and_then(Value::as_str)
             && let Some(thinking) = v
                 .get_mut("generationConfig")
                 .and_then(|c| c.get_mut("thinkingConfig"))
@@ -502,7 +505,7 @@ impl Schema for GeminiGenerate {
         {
             thinking.insert("thinkingLevel".into(), original_level.into());
         }
-        if original.pointer("/generationConfig/responseMimeType") == Some(&json!("text/plain")) {
+        if config_of(&["responseMimeType"]) == Some(&json!("text/plain")) {
             let config = v.entry("generationConfig").or_insert_with(|| json!({}));
             if let Some(config) = config.as_object_mut() {
                 config
@@ -510,7 +513,7 @@ impl Schema for GeminiGenerate {
                     .or_insert_with(|| "text/plain".into());
             }
         }
-        if let Some(orig_schema) = original.pointer("/generationConfig/responseSchema")
+        if let Some(orig_schema) = config_of(&["responseSchema"])
             && let Some(config) = v.get_mut("generationConfig").and_then(Value::as_object_mut)
             && config.get("responseJsonSchema") == Some(&request::json_schema(orig_schema))
         {
@@ -524,7 +527,7 @@ impl Schema for GeminiGenerate {
             let orig_params = |name: &str| {
                 orig_tools
                     .iter()
-                    .filter_map(|t| t.get("functionDeclarations").and_then(Value::as_array))
+                    .filter_map(|t| field(t, "functionDeclarations").and_then(Value::as_array))
                     .flatten()
                     .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
                     .and_then(|d| d.get("parameters"))
