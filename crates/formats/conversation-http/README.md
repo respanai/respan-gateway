@@ -80,6 +80,10 @@ that reasons, is read as its text and reasoning, so a client gets strings;
 content with any other part stays native. A part Chat has no form for
 (audio but WAV or MP3, a document by URL) is dropped.
 
+Chat tool calls can interleave. A streamed argument follows its call's
+`index` or, when that is absent, its `id`, even if the entry omits the
+function name. An entry with neither continues the last open call.
+
 A block is any number unique in a response, such as a plugin's own: both
 formats' encoders write blocks in the order they open.
 

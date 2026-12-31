@@ -241,6 +241,66 @@ fn calls_without_an_index_are_told_apart_by_their_id() {
     );
 }
 
+fn call_chunk(calls: Value) -> String {
+    let chunk = json!({ "id": "c", "choices": [{ "index": 0, "delta": { "tool_calls": calls } }] });
+    format!("data: {chunk}\n\n")
+}
+
+#[test]
+fn interleaved_calls_without_an_index_keep_their_own_arguments() {
+    let first = call_chunk(json!([
+        { "id": "a", "function": { "name": "f", "arguments": "{\"x\":" } },
+        { "id": "b", "function": { "name": "g", "arguments": "{\"y\":" } },
+    ]));
+    // A later entry can repeat the id alone, the id and name, or give the call's position.
+    for continued in [
+        json!({ "id": "a", "function": { "arguments": "1}" } }),
+        json!({ "id": "a", "function": { "name": "f", "arguments": "1}" } }),
+        json!({ "index": 0, "function": { "arguments": "1}" } }),
+    ] {
+        let (out, end) = decode_all(&[
+            &first,
+            &call_chunk(json!([continued])),
+            &call_chunk(json!([{ "id": "b", "function": { "arguments": "2}" } }])),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        ]);
+        end.expect("complete stream");
+        let body = body_of(&out).expect("a Chat response");
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"],
+            json!([
+                { "id": "a", "type": "function", "function": { "name": "f", "arguments": "{\"x\":1}" } },
+                { "id": "b", "type": "function", "function": { "name": "g", "arguments": "{\"y\":2}" } },
+            ])
+        );
+    }
+}
+
+#[test]
+fn a_call_without_an_index_does_not_close_a_numbered_call() {
+    let (out, end) = decode_all(&[
+        &call_chunk(
+            json!([{ "index": 1, "id": "a", "function": { "name": "f", "arguments": "{" } }]),
+        ),
+        &call_chunk(json!([{ "id": "b", "function": { "name": "g", "arguments": "{}" } }])),
+        &call_chunk(json!([{ "index": 1, "function": { "arguments": "}" } }])),
+        "data: [DONE]\n\n",
+    ]);
+    end.expect("complete stream");
+    assert_eq!(
+        out[1..],
+        [
+            Output::block_start(0, call("a", "f")),
+            Output::arguments(0, "{"),
+            Output::block_start(1, call("b", "g")),
+            Output::arguments(1, "{}"),
+            Output::arguments(0, "}"),
+            Output::block_end(0),
+            Output::block_end(1),
+        ]
+    );
+}
+
 #[test]
 fn calls_of_one_index_are_told_apart_by_their_id() {
     let (out, _) = decode_all(&[
