@@ -228,6 +228,90 @@ fn a_request_reads_as_the_conversation_it_says_and_writes_back() {
 }
 
 #[test]
+fn a_request_reads_the_same_in_the_apis_own_field_names() {
+    let own = json!({
+        "system_instruction": { "parts": [{ "text": "be brief" }] },
+        "contents": [
+            { "role": "user", "parts": [
+                { "text": "weather here?" },
+                { "inline_data": { "mime_type": "image/png", "data": "aGk=" } },
+                { "file_data": { "mime_type": "application/pdf", "file_uri": "gs://b/f" } },
+            ] },
+            { "role": "model", "parts": [
+                { "function_call": { "name": "weather", "args": { "zip_code": "75001" } },
+                  "thought_signature": "sig" },
+            ] },
+            { "role": "user", "parts": [
+                { "function_response": { "name": "weather", "response": { "temp_c": 21 } } },
+            ] },
+        ],
+        "tools": [{ "function_declarations": [{
+            "name": "weather",
+            "parameters": { "type": "OBJECT", "properties": { "zip_code": {
+                "any_of": [{ "type": "STRING", "max_length": 5 }], "default": { "a_b": 1 },
+            } } },
+        }] }],
+        "tool_config": { "function_calling_config": {
+            "mode": "ANY", "allowed_function_names": ["weather"] } },
+        "generation_config": { "top_p": 0.9, "max_output_tokens": 50, "stop_sequences": ["END"],
+            "response_mime_type": "application/json",
+            "response_json_schema": { "properties": { "in_c": { "type": "number" } } },
+            "thinking_config": { "thinking_budget": 100 } },
+        "safety_settings": [{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF" }],
+    });
+    let json = json!({
+        "systemInstruction": { "parts": [{ "text": "be brief" }] },
+        "contents": [
+            { "role": "user", "parts": [
+                { "text": "weather here?" },
+                { "inlineData": { "mimeType": "image/png", "data": "aGk=" } },
+                { "fileData": { "mimeType": "application/pdf", "fileUri": "gs://b/f" } },
+            ] },
+            { "role": "model", "parts": [
+                { "functionCall": { "name": "weather", "args": { "zip_code": "75001" } },
+                  "thoughtSignature": "sig" },
+            ] },
+            { "role": "user", "parts": [
+                { "functionResponse": { "name": "weather", "response": { "temp_c": 21 } } },
+            ] },
+        ],
+        "tools": [{ "functionDeclarations": [{
+            "name": "weather",
+            "parameters": { "type": "OBJECT", "properties": { "zip_code": {
+                "anyOf": [{ "type": "STRING", "maxLength": 5 }], "default": { "a_b": 1 },
+            } } },
+        }] }],
+        "toolConfig": { "functionCallingConfig": {
+            "mode": "ANY", "allowedFunctionNames": ["weather"] } },
+        "generationConfig": { "topP": 0.9, "maxOutputTokens": 50, "stopSequences": ["END"],
+            "responseMimeType": "application/json",
+            "responseJsonSchema": { "properties": { "in_c": { "type": "number" } } },
+            "thinkingConfig": { "thinkingBudget": 100 } },
+        "safetySettings": [{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF" }],
+    });
+    assert_eq!(*in_camel_case(&own), json);
+    let read = |body: &Value| GeminiGenerate.decode_json(body).expect("read");
+
+    // Another format's provider gets all of it.
+    let chat = OpenAiChat.encode_json(&read(&own)).expect("a request");
+    assert_eq!(chat["messages"][0]["content"], "be brief");
+    assert_eq!(chat["tools"][0]["function"]["name"], "weather");
+    assert_eq!(chat["messages"][1]["content"][1]["type"], "image_url");
+    let call = &chat["messages"][2]["tool_calls"][0]["function"];
+    assert_eq!(call["arguments"], r#"{"zip_code":"75001"}"#);
+
+    // And Gemini gets each field once, its tools as the client wrote them.
+    let written = |body: &Value| {
+        let mut v = GeminiGenerate
+            .encode_request(&read(body))
+            .expect("a request");
+        GeminiGenerate::respell(body, &mut v);
+        v
+    };
+    assert_eq!(written(&own), written(&json));
+}
+
+#[test]
 fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     let body = json!({
         "contents": [{ "role": "user", "parts": [

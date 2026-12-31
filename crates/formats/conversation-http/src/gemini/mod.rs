@@ -11,6 +11,9 @@
 //!
 //! # Requests
 //!
+//! A field is read in JSON's spelling (`systemInstruction`) and in the API's
+//! own (`system_instruction`), as Gemini reads it, and written in JSON's.
+//!
 //! `contents` are messages (`user`; `model` is the assistant), their parts
 //! the kind's: `text`, a `thought` part as reasoning, `inlineData` and
 //! `fileData` as an image, audio or document by their MIME type,
@@ -82,6 +85,7 @@
 
 mod decode;
 mod encode;
+mod names;
 mod request;
 #[cfg(test)]
 mod tests;
@@ -102,6 +106,7 @@ use std::marker::PhantomData;
 
 use decode::GeminiDecoder;
 use encode::{EventStream, JsonArray, ResponseFields, part_of};
+use names::in_camel_case;
 use request::{
     effort_thinking, fit_call, read_config, read_messages, read_tools, sign_calls, split_system,
     write_config, write_messages, write_tools,
@@ -371,6 +376,7 @@ impl Schema for GeminiGenerate {
     }
 
     fn decode_json(&self, v: &Value) -> Result<Input, Fault> {
+        let v = &*in_camel_case(v);
         let mut chat = Input::default();
         let rest = crate::schema::unsupported_fields(v, KNOWN, &[]);
         chat.native = GeminiGenerate::native(rest);
@@ -481,6 +487,7 @@ impl Schema for GeminiGenerate {
     /// `responseMimeType: "text/plain"`, `responseSchema`, and tool
     /// `functionDeclarations[].parameters` when untouched by translation.
     fn respell(original: &Value, v: &mut Map<String, Value>) {
+        let original = &*in_camel_case(original);
         if let Some(original_level) = original
             .pointer("/generationConfig/thinkingConfig/thinkingLevel")
             .and_then(Value::as_str)
