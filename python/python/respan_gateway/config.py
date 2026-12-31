@@ -183,6 +183,7 @@ class Price(_Rates, total=False):
 
     cached_input: float  # for input tokens read from a cache; `input` if unset
     cache_write: float  # for input tokens written to a cache; `input` if unset
+    cache_write_long: float  # for those written for the longer lifetime; `cache_write` if unset
     per_second: float  # for a model billed by the second of audio
 
 

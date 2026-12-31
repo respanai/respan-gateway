@@ -913,6 +913,7 @@ fn models<'de, D: Deserializer<'de>>(d: D) -> Result<IndexMap<String, Model>, D:
                 Some(p.output),
                 p.cached_input,
                 p.cache_write,
+                p.cache_write_long,
                 p.per_second,
             ];
             if rates.iter().flatten().any(|r| !r.is_finite() || *r < 0.0) {
