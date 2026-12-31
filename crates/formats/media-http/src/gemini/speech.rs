@@ -140,6 +140,9 @@ fn read_response(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         let data = audio["data"].as_str().and_then(base64_bytes);
         let data =
             data.ok_or_else(|| Fault::upstream("Gemini's speech holds audio not in base64"))?;
+        if data.is_empty() {
+            continue;
+        }
         out.push(Output::Audio(Bytes::from(data)));
         heard = true;
     }
@@ -216,6 +219,24 @@ mod tests {
         assert_eq!(out[0], Output::Audio(Bytes::from_static(b"ID3")));
         assert_eq!(out[1], Output::Usage(Usage::new(9, 66)));
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn empty_audio_parts_do_not_count_as_speech() {
+        let answer = |data: &str| {
+            let v = json!({"steps": [{"content": [
+                {"type": "audio", "data": " "},
+                {"type": "audio", "data": data}
+            ]}], "usage": {"total_input_tokens": 3}});
+            Bytes::from(v.to_string())
+        };
+        let mut out = Vec::new();
+        let fault = read_response(answer(""), &mut out).expect_err("no bytes");
+        assert_eq!(fault.message(), "Gemini's speech answer holds no audio");
+        assert!(out.is_empty());
+        read_response(answer("SUQz"), &mut out).expect("audio");
+        assert_eq!(out[0], Output::Audio(Bytes::from_static(b"ID3")));
+        assert_eq!(out[1], Output::Usage(Usage::new(3, 0)));
     }
 
     #[test]
