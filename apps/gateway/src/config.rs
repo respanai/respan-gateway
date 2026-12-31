@@ -192,7 +192,7 @@ pub struct Config {
     pub listen: Option<SocketAddr>,
     /// The most bytes of a client's request, and of a provider's answer
     /// held at once, past which the request fails 413 or the answer 502; a
-    /// number of bytes or a size such as `32MiB`; 32 MiB if unset.
+    /// number of bytes or a size such as `32MiB`; 128 MiB if unset.
     #[serde(default, deserialize_with = "size")]
     pub body_limit: Option<usize>,
     /// The largest WebSocket message of a session, from the client or the
