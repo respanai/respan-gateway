@@ -942,6 +942,13 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     let Some(Value::Object(config)) = v.get_mut("generationConfig") else {
         return;
     };
+    if major < 2 || (major, minor) == (2, 0) {
+        config.shift_remove("thinkingConfig");
+        if config.is_empty() {
+            v.shift_remove("generationConfig");
+        }
+        return;
+    }
     let Some(Value::Object(thinking)) = config.get_mut("thinkingConfig") else {
         return;
     };
@@ -954,11 +961,7 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
         _ => return,
     };
     let none = effort == "none";
-    let older = major < 2 || (major, minor) == (2, 0);
-    if older {
-        thinking.shift_remove("thinkingLevel");
-        thinking.shift_remove("thinkingBudget");
-    } else if major >= 3 {
+    if major >= 3 {
         let flash = major == 3 && minor <= 1 && line.starts_with("flash");
         let medium = flash || (major, minor) == (3, 1) && line.starts_with("pro-preview");
         let floor = if flash { "MINIMAL" } else { "LOW" };
@@ -983,15 +986,7 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
         thinking.shift_remove("thinkingLevel");
         thinking.insert("thinkingBudget".into(), budget.into());
     }
-    if !older {
-        thinking.entry("includeThoughts").or_insert((!none).into());
-    }
-    if thinking.is_empty() {
-        config.shift_remove("thinkingConfig");
-    }
-    if config.is_empty() {
-        v.shift_remove("generationConfig");
-    }
+    thinking.entry("includeThoughts").or_insert((!none).into());
 }
 
 /// The call `v` to `model` of a client of another format, as Gemini takes
