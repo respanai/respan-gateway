@@ -682,7 +682,13 @@ fn encode_response(events: &[Output], asked: &Value) -> Result<Bytes, Fault> {
     let mut written = Vec::with_capacity(asked.len());
     for (id, q) in ids(asked).iter().zip(asked) {
         if let Some(answer) = answers.iter().find(|a| &a.id == id) {
-            written.push(OpenAiDecisions::answer_value(answer, q)?);
+            let value = OpenAiDecisions::answer_value(answer, q)?;
+            if value["type"] != q["type"] {
+                return Err(Fault::upstream(format!(
+                    "the provider answers '{id}' as another type"
+                )));
+            }
+            written.push(value);
         } else if let Some(Value::Object(refusal)) = refusals.iter().find(|r| r["name"] == **id) {
             // A refusal names the question as it was sent, by its id.
             let mut v = refusal.clone();
@@ -995,6 +1001,22 @@ mod tests {
                     {"value": true, "probability": 0.8}, {"value": false, "probability": 0.2}]},
             ])
         );
+    }
+
+    #[test]
+    fn a_cross_format_answer_must_match_the_question_type() {
+        let asked = json!([
+            {"type": "predicate", "name": "spam", "instructions": "Is it spam?"}
+        ]);
+        let upstream = json!({"answers": {
+            "spam": {"type": "score", "score": 1.0, "confidence": 0.8,
+                     "probabilities": {"0": 0.2, "1": 0.8}}
+        }});
+        let mut events = Vec::new();
+        super::super::decode_response(Bytes::from(upstream.to_string()), &mut events)
+            .expect("provider response");
+        let err = encode_response(&events, &asked).expect_err("wrong answer type");
+        assert!(err.to_string().contains("answers 'spam' as another type"));
     }
 
     #[test]
