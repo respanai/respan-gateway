@@ -64,6 +64,9 @@ pub struct Vendor {
     /// The format a request for a model goes in, if not the usual: the
     /// client's own, else its first of the kind.
     pub format_for: Option<FormatFor>,
+    /// Default HTTP headers sent on calls to the vendor's default host unless
+    /// already present on the provider's headers.
+    pub default_headers: &'static [(&'static str, &'static str)],
 }
 
 impl std::fmt::Debug for Vendor {
@@ -84,6 +87,7 @@ impl Vendor {
         formats: &[],
         models: models::openai,
         format_for: None,
+        default_headers: &[],
     };
 
     /// Its format `name`, and that format's base URL, if it speaks it.

@@ -217,14 +217,26 @@ impl VendorProvider {
             let at = at.as_ref().ok_or_else(|| {
                 Fault::config(format!("format {} needs a `base_url`", format.name()))
             })?;
+            let base = base_url(*format, at);
+            let mut headers = self.auth(format.key())?;
+            if let Some((_, Some(default_url))) = self.vendor.format(format.name()) {
+                if host_of(&base).eq_ignore_ascii_case(host_of(default_url)) {
+                    for &(name, value) in self.vendor.default_headers {
+                        let header_name = HeaderName::from_static(name);
+                        if !headers.contains_key(&header_name) {
+                            headers.insert(header_name, HeaderValue::from_static(value));
+                        }
+                    }
+                }
+            }
             Ok(Part {
                 name: match i {
                     0 => self.name.clone(),
                     _ => format!("{}:{}", self.name, format.name()),
                 },
                 format: *format,
-                base_url: base_url(*format, at),
-                headers: self.auth(format.key())?,
+                base_url: base,
+                headers,
             })
         };
         self.formats.iter().enumerate().map(part).collect()
@@ -375,6 +387,13 @@ fn of_api(format: &dyn Upstream) -> bool {
 /// `format`'s base URL, at `at`: its own as it is, a shared one at its
 /// origin if its paths are whole; in its scheme, a session's `ws`/`wss`,
 /// another's `http`/`https`.
+fn host_of(url: &str) -> &str {
+    let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, rest)| rest);
+    host_port.split(':').next().unwrap_or_default()
+}
+
 fn base_url(format: &dyn Upstream, at: &At) -> String {
     let base = at.url().trim_end_matches('/');
     let base = match (at, format.at_origin()) {
