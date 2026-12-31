@@ -244,23 +244,7 @@ impl OAuth {
         network: &Network,
     ) -> Result<Self, Fault> {
         let bad = |e: &str| Fault::config(format!("{owner}: oauth: {e}"));
-        let token_url =
-            reqwest::Url::parse(token_url.trim()).map_err(|_| bad("`token_url` is not a URL"))?;
-        if !matches!(token_url.scheme(), "http" | "https") || token_url.fragment().is_some() {
-            return Err(bad("`token_url` is an http(s) URL with no fragment"));
-        }
-        let host = token_url.host_str().unwrap_or_default();
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-        if token_url.scheme() == "http" && !loopback {
-            return Err(bad(
-                "`token_url` must be https: the client secret would be sent in clear \
-                 (plain http is for localhost only)",
-            ));
-        }
+        let token_url = parse_token_url(token_url).map_err(bad)?;
         if scopes.iter().any(|s| {
             s.is_empty() || s.contains(char::is_whitespace) || s.chars().any(char::is_control)
         }) {
@@ -438,9 +422,51 @@ fn token_lifetime(expires_in: &Value) -> Duration {
         })
 }
 
+/// Validate the token endpoint before login or refresh sends credentials.
+pub(crate) fn parse_token_url(token_url: &str) -> Result<reqwest::Url, &'static str> {
+    let token_url =
+        reqwest::Url::parse(token_url.trim()).map_err(|_| "`token_url` is not a URL")?;
+    if !matches!(token_url.scheme(), "http" | "https") || token_url.fragment().is_some() {
+        return Err("`token_url` is an http(s) URL with no fragment");
+    }
+    let host = token_url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if token_url.scheme() == "http" && !loopback {
+        return Err(
+            "`token_url` must be https: the client secret would be sent in clear \
+             (plain http is for localhost only)",
+        );
+    }
+    Ok(token_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_url_is_https_unless_it_is_loopback() {
+        for url in [
+            "http://auth.example/token",
+            "ftp://auth.example/token",
+            "https://auth.example/token#fragment",
+            "not a URL",
+        ] {
+            assert!(parse_token_url(url).is_err(), "{url}");
+        }
+        for url in [
+            "https://auth.example/token",
+            "http://localhost/token",
+            "http://127.0.0.1:8080/token",
+            "http://[::1]/token",
+        ] {
+            assert!(parse_token_url(url).is_ok(), "{url}");
+        }
+    }
 
     #[test]
     fn token_lifetime_observes_the_cache_cap() {
