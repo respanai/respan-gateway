@@ -11,7 +11,7 @@ use respan_gateway_sse::event_data;
 use serde_json::{Map, Value, json};
 
 use super::encode::rekey;
-use super::{FINISH, Fields, SIGNED, extra_usage, take_signature, usage_of};
+use super::{Fields, SIGNED, extra_usage, finish_of, take_signature, usage_of};
 
 /// Decodes chunks and whole bodies of OpenAI Chat into events, as the
 /// module says.
@@ -52,8 +52,8 @@ enum Key {
     /// `reasoning_content`, else `reasoning`.
     Reasoning,
     Text,
-    /// The tool call numbered so by `index`.
-    Call(u64),
+    /// The tool call, with its wire index if it has one.
+    Call(Option<u64>),
 }
 
 impl OpenAiDecoder {
@@ -77,7 +77,9 @@ impl OpenAiDecoder {
 struct Call {
     /// The entry's `index`, if it names one.
     index: Option<u64>,
-    start: Option<(String, String)>,
+    /// A continuation may repeat the id without the function's name.
+    id: Option<String>,
+    name: Option<String>,
     arguments: String,
     /// The entry's fields, and its function's, that the kind has no place
     /// for, even null or empty ones.
@@ -107,23 +109,44 @@ impl OpenAiDecoder {
         at.and_then(|at| u32::try_from(at).ok())
     }
 
-    /// The number of the tool call `call` is of: its `index`, else, for a
-    /// vendor that sends none, the open call it continues (it names no id,
-    /// or the open call's own) or a new one.
-    fn call_index(&self, call: &Call) -> u64 {
-        if let Some(index) = call.index {
-            return index;
+    /// End the open call of `key` if it is another call than `id`: a vendor
+    /// may start each call at the same `index`, telling them apart by id
+    /// alone. A call's later entries name no id, so they go to the new one.
+    fn end_call_of_other_id(&mut self, key: &Key, id: &str, out: &mut Vec<Output>) {
+        let Some(block) = self.open_block(key) else {
+            return;
+        };
+        if let Some(open) = self.blocks.get_mut(block as usize)
+            && open.call_id.as_deref().is_some_and(|open_id| open_id != id)
+        {
+            open.open = false;
+            out.push(Output::block_end(block));
         }
-        let calls = self.blocks.iter().filter(|b| matches!(b.key, Key::Call(_)));
-        let named = call.start.as_ref().map(|(id, _)| id);
-        match calls.clone().rfind(|b| b.open) {
-            Some(Opened {
-                key: Key::Call(index),
-                call_id,
-                ..
-            }) if named.is_none() || named == call_id.as_ref() => *index,
-            _ => u64::try_from(calls.count()).unwrap_or(u64::MAX),
-        }
+    }
+
+    /// Without an index, continue the open call with this id. Only an
+    /// entry with neither an index nor an id follows the last open call.
+    fn call_block(&self, call: &Call) -> Option<u32> {
+        let id = call.id.as_deref().filter(|id| !id.is_empty());
+        let mut calls = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.call_id.is_some());
+        let matches = |b: &Opened| b.open && (id.is_none() || id == b.call_id.as_deref());
+        let (at, _) = match call.index {
+            Some(index) => {
+                if let Some(block) = self.open_block(&Key::Call(Some(index))) {
+                    return Some(block);
+                }
+                // A call can start unnumbered and continue by its position.
+                calls
+                    .nth(usize::try_from(index).ok()?)
+                    .filter(|(_, b)| b.key == Key::Call(None) && matches(b))
+            }
+            None => calls.rfind(|(_, b)| matches(b)),
+        }?;
+        u32::try_from(at).ok()
     }
 
     /// Open a block of `key` as `kind`, ending the open reasoning or text.
@@ -221,6 +244,12 @@ impl OpenAiDecoder {
         let Some(first) = first_choice(v) else {
             return Ok(());
         };
+        if first["error"].is_object() {
+            // The chunk goes as it came, as an event's data does.
+            let raw = respan_gateway_sse::event(None, v.to_string());
+            let wrapped = json!({ "error": first["error"] });
+            return Err(error_event(raw.as_bytes(), &wrapped));
+        }
         let body = &first[key];
         let calls = tool_calls(body);
         if let Some(rest) = choice_leftovers(first, key, calls.is_some()) {
@@ -260,8 +289,14 @@ impl OpenAiDecoder {
             out.push(Output::signature(Some(block), s));
         }
         for call in calls.into_iter().flatten() {
-            let key = Key::Call(self.call_index(&call));
-            let block = match (call.start, self.open_block(&key)) {
+            let key = Key::Call(call.index);
+            if call.index.is_some()
+                && let (Some(id), Some(_)) = (&call.id, &call.name)
+            {
+                self.end_call_of_other_id(&key, id, out);
+            }
+            let existing = self.call_block(&call);
+            let block = match (call.id.zip(call.name), existing) {
                 (Some((id, name)), None) => {
                     let next = u32::try_from(self.blocks.len()).unwrap_or(u32::MAX);
                     out.extend(call_fields(next, &call.entry, &call.function));
@@ -283,7 +318,7 @@ impl OpenAiDecoder {
             self.close(out);
             // A call the request forced finishes as "stop" at OpenAI; a
             // response that made calls ends in tool use all the same.
-            let finish = match (FINISH.finish(reason), self.called) {
+            let finish = match (finish_of(reason), self.called) {
                 (Finish::Stop, true) => Finish::ToolUse,
                 (finish, _) => finish,
             };
@@ -340,6 +375,10 @@ impl respan_gateway_http::Decoder<Output> for OpenAiDecoder {
         self.event(raw, out)
     }
 
+    fn done(&self) -> bool {
+        self.done
+    }
+
     fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {
         end?;
         self.end_stream(out)
@@ -360,8 +399,10 @@ fn choice_index(choice: &Value) -> u64 {
 
 /// The first choice, if it is index 0: the conversation's.
 fn first_choice(v: &Value) -> Option<&Value> {
-    let choice = v["choices"].get(0)?;
-    (choice_index(choice) == 0).then_some(choice)
+    v["choices"]
+        .as_array()?
+        .iter()
+        .find(|choice| choice_index(choice) == 0)
 }
 
 /// The first choice without what the kind has: its text, tool calls
@@ -470,12 +511,12 @@ fn tool_calls(body: &Value) -> Option<Vec<Call>> {
             Some(index) => Some(index.as_u64()?),
             None => None,
         };
-        let start = c["id"].as_str().zip(function["name"].as_str());
         let mut entry = remainder(c, &["index", "id", "type", "function"]);
         Some(Call {
             signature: take_signature(&mut entry),
             index,
-            start: start.map(|(id, name)| (id.to_owned(), name.to_owned())),
+            id: c["id"].as_str().map(str::to_owned),
+            name: function["name"].as_str().map(str::to_owned),
             arguments: arguments.to_owned(),
             entry,
             function: remainder(function, &["name", "arguments"]),

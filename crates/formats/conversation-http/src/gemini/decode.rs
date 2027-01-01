@@ -3,10 +3,11 @@
 use crate::gemini::GeminiGenerate;
 use crate::schema::{Own, error_event, remainder, says, says_error, unreadable_event};
 use respan_gateway_conversation::{Block, Finish, Output, Start, Totals};
-use respan_gateway_core::Fault;
+use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_sse::event_json;
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 use super::{BLOCKED, SIGNATURE, SYNTHETIC, extra_usage, finish_of, usage_of};
 
@@ -206,7 +207,7 @@ impl GeminiDecoder {
             let mut last = std::mem::take(&mut self.candidate);
             self.changed("candidate_fields", fields, &mut last, out);
             self.candidate = last;
-            if let Some(reason) = c["finishReason"].as_str() {
+            if let Some(reason) = c["finishReason"].as_str().filter(|s| !s.is_empty()) {
                 self.close(out);
                 let finish = match (finish_of(reason), self.called) {
                     (Finish::Stop, true) => Finish::ToolUse,
@@ -216,7 +217,12 @@ impl GeminiDecoder {
                 self.done = true;
             }
         }
-        if candidates.is_empty() && says(&v["promptFeedback"]["blockReason"]) {
+        if candidates.is_empty()
+            && v["promptFeedback"]["blockReason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.close(out);
             let filtered = Finish::native(GeminiGenerate::native(BLOCKED), Some(Finish::Filtered));
             out.push(Output::finished(filtered));
             self.done = true;
@@ -235,9 +241,29 @@ impl GeminiDecoder {
     }
 }
 
+/// A provider chunk and the canonical events that must reach the client
+/// intact before it can reuse the original framing.
+#[derive(Debug)]
+pub(super) struct Chunk {
+    pub(super) response: Value,
+    pub(super) events: Vec<Output>,
+}
+
+impl Chunk {
+    pub(super) fn of(reply: &Output) -> Option<&Arc<Self>> {
+        match reply {
+            Output::Native(native) => native.get(),
+            _ => None,
+        }
+    }
+}
+
 impl GeminiDecoder {
     /// The events of one stream event, `raw`.
     pub(crate) fn event(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+        if self.done {
+            return Ok(());
+        }
         let Some(v) = event_json(&raw) else {
             unreadable_event::<GeminiGenerate>(&raw, out);
             return Ok(());
@@ -245,7 +271,14 @@ impl GeminiDecoder {
         if says_error(&v) {
             return Err(error_event(&raw, &v));
         }
-        self.response(&v, out)
+        let from = out.len();
+        self.response(&v, out)?;
+        let chunk = Chunk {
+            response: v,
+            events: out[from..].to_vec(),
+        };
+        out.insert(from, Output::Native(Native::new(Arc::new(chunk))));
+        Ok(())
     }
 
     /// The events of a stream that ended well.
@@ -266,6 +299,10 @@ impl GeminiDecoder {
 impl respan_gateway_http::Decoder<Output> for GeminiDecoder {
     fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         self.event(raw, out)
+    }
+
+    fn done(&self) -> bool {
+        self.done
     }
 
     fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {
