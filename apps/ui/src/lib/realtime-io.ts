@@ -1,8 +1,7 @@
 // The browser's side of a realtime session: the mic into 24 kHz PCM16 chunks
 // and the model's audio back out, both through one AudioContext, so the
 // browser's echo canceller hears what is played and takes it out of the mic.
-// Needs a real AudioContext, so it is exercised in the browser; the maths it
-// leans on is in realtime-audio.
+// The PCM conversion and timing helpers live in realtime-audio.
 
 import {
   MIC_WORKLET,
@@ -84,19 +83,32 @@ export async function startMic(
   };
 }
 
-/**
- * Plays the model's audio deltas gaplessly, and can cut them off. Its
- * AudioContext, at the device's own rate, is the session's: the mic is
- * captured in it too ([`startMic`]).
- */
+interface AudioPart {
+  id: string;
+  index: number;
+}
+
+interface Scheduled {
+  part: AudioPart;
+  start: number;
+  end: number;
+  /** PCM samples in this part before this source, excluding gaps. */
+  offset: number;
+}
+
+/** Playback may outlast generation. Track each source on the audio clock. */
 export class Player {
   readonly context = new AudioContext();
-  private sources = new Set<AudioBufferSourceNode>();
+  private sources = new Map<AudioBufferSourceNode, Scheduled>();
   private next = 0;
-  private began = 0;
-  private samples = 0;
+  private samples = new Map<string, number>();
+  private changed: (playing: boolean) => void;
 
-  play(base64: string): void {
+  constructor(changed: (playing: boolean) => void) {
+    this.changed = changed;
+  }
+
+  play(base64: string, part: AudioPart): void {
     const pcm = base64ToPcm16(base64);
     if (pcm.length === 0) return;
     const buffer = this.context.createBuffer(1, pcm.length, REALTIME_RATE);
@@ -105,38 +117,45 @@ export class Player {
     source.buffer = buffer;
     source.connect(this.context.destination);
     const now = this.context.currentTime;
-    if (this.sources.size === 0) {
-      this.next = now + 0.05;
-      this.began = this.next;
-      this.samples = 0;
-    }
-    source.start(this.next);
-    this.next += buffer.duration;
-    this.samples += pcm.length;
-    this.sources.add(source);
-    source.onended = () => this.sources.delete(source);
+    // A delayed ended event can leave an expired source in the queue.
+    const start = this.sources.size > 0 && this.next > now ? this.next : now + 0.05;
+    source.start(start);
+    this.next = start + buffer.duration;
+    const key = JSON.stringify([part.id, part.index]);
+    const offset = this.samples.get(key) ?? 0;
+    this.sources.set(source, { part, start, end: this.next, offset });
+    this.samples.set(key, offset + pcm.length);
+    if (this.sources.size === 1) this.changed(true);
+    source.onended = () => {
+      if (this.sources.delete(source) && !this.sources.size) this.changed(false);
+    };
   }
 
-  /** Whether any audio is queued or playing. */
-  get playing(): boolean {
-    return this.sources.size > 0;
+  /** No more deltas for this response. Queued sources retain their offsets. */
+  finishResponse(): void {
+    this.samples.clear();
   }
 
-  /** Stops everything queued; returns how many ms of the response were heard. */
-  stop(): number {
-    const heard = Math.max(0, (this.context.currentTime - this.began) * 1000);
-    const heardMs = Math.min(heard, pcmMs(this.samples));
-    this.sources.forEach((s) => {
-      s.onended = null;
+  /** Stop all audio and report the first unheard position in each queued part. */
+  stop(): (AudioPart & { heardMs: number })[] {
+    const now = this.context.currentTime;
+    const cuts: (AudioPart & { heardMs: number })[] = [];
+    for (const [source, { part, start, end, offset }] of this.sources) {
+      if (now < end && !cuts.some((cut) => cut.id === part.id && cut.index === part.index)) {
+        const heardMs = Math.round(pcmMs(offset) + Math.max(0, now - start) * 1000);
+        cuts.push({ ...part, heardMs });
+      }
+      source.onended = null;
       try {
-        s.stop();
+        source.stop();
       } catch {
         // Already finished.
       }
-    });
+    }
+    if (this.sources.size) this.changed(false);
     this.sources.clear();
-    this.samples = 0;
-    return Math.round(heardMs);
+    this.samples.clear();
+    return cuts;
   }
 
   close(): void {
