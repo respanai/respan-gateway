@@ -224,8 +224,14 @@ fn read_response(
             return Err(Fault::upstream(what));
         }
         out.push(Output::Start(Start::new(model.clone())));
+        let mut dimensions = None;
         for (at, vector) in vectors.into_iter().enumerate() {
             let vector = float_vector(vector)?;
+            if vector.len() != *dimensions.get_or_insert(vector.len()) {
+                return Err(Fault::upstream(
+                    "Bedrock returned vectors of different dimensions",
+                ));
+            }
             out.push(Output::Embedding(Embedding::new(at as u32, vector)));
         }
         let counted = v["inputTextTokenCount"].as_u64().or(tokens);
@@ -331,6 +337,17 @@ mod tests {
             .expect("read");
         decoder.end(Ok(()), &mut out).expect("ended");
         out
+    }
+
+    #[test]
+    fn inconsistent_dimensions() {
+        let mut decoder = read_response(Some("cohere.embed-v4:0".into()), None, Some(2));
+        let mut out = Vec::new();
+        let answer = json!({"embeddings":{"float":[[1,2],[3]]},"texts":["a","b"]});
+        let result = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out));
+        assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{out:?}");
     }
 
     #[test]

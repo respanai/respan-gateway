@@ -372,8 +372,9 @@ pub(crate) fn floats(vector: &[f32]) -> serde_json::Value {
 pub(crate) fn float_vector(v: &Value) -> Result<Vec<f32>, Fault> {
     let vector: Vec<f32> = v
         .as_array()
-        .into_iter()
-        .flatten()
+        .filter(|values| !values.is_empty())
+        .ok_or_else(|| Fault::upstream("an embedding vector must be a non-empty array"))?
+        .iter()
         .map(|n| n.as_f64().map(|n| n as f32))
         .collect::<Option<_>>()
         .ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
