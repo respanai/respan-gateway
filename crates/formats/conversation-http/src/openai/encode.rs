@@ -1,7 +1,7 @@
 //! Events as OpenAI Chat, whole or streamed: the encoders.
 
 use crate::schema::{
-    Gate, Own, Schema, check_usage, fits, merge_into, unix_now, unwritable_content,
+    Gate, GatewaySteps, Own, Schema, check_usage, fits, merge_into, unix_now, unwritable_content,
 };
 use respan_gateway_conversation::{Block, Delta, Finish, Output, Start, Usage};
 use respan_gateway_core::Fault;
@@ -150,6 +150,8 @@ pub(super) struct Chunks {
     usage: Usage,
     /// The finish, written at the end, after the content released before it.
     finish: Option<Finish>,
+    /// A message signature belongs on the delta that finishes the choice.
+    signature: Option<String>,
     gate: Gate,
     /// The vendor fields of usage, written in the usage chunk.
     usage_extra: Map<String, Value>,
@@ -160,6 +162,9 @@ pub(super) struct Chunks {
     /// A call's opening delta, held for its signature, which comes next if
     /// at all.
     opening: Option<(u32, Value)>,
+    /// The steps the gateway ran, which Chat has no place for: left out.
+    // WARN: a call the gateway ran and its result are dropped.
+    steps: GatewaySteps,
 }
 
 #[derive(Debug)]
@@ -184,11 +189,13 @@ impl Chunks {
             calls: 0,
             usage: Usage::default(),
             finish: None,
+            signature: None,
             gate: Gate::default(),
             usage_extra: Map::new(),
             call_fields: Vec::new(),
             response: Map::new(),
             opening: None,
+            steps: GatewaySteps::default(),
         }
     }
 
@@ -300,6 +307,9 @@ impl Chunks {
 
 impl Chunks {
     pub(crate) fn encode_into(&mut self, reply: &Output, out: &mut BytesMut) -> Result<(), Fault> {
+        if self.steps.leaves_out(reply) {
+            return Ok(());
+        }
         let mut made = BytesMut::new();
         self.write(reply, &mut made)?;
         self.gate.pass(reply, &made, out);
@@ -371,9 +381,7 @@ impl Chunks {
             Output::Signature { block, data } => {
                 let over = block.and_then(|b| self.blocks.iter().find(|s| s.block == b));
                 if over.is_some_and(|s| s.kind == Block::Text) {
-                    let mut delta = json!({});
-                    sign(&mut delta, data);
-                    self.delta(out, delta);
+                    self.signature = Some(data.to_string());
                 }
             }
             // Another format's: only a client of that format could read it.
@@ -409,44 +417,39 @@ impl Chunks {
         if let Some((_, call)) = self.opening.take() {
             self.delta(out, json!({ "tool_calls": [call] }));
         }
-        if let Err(f) = end {
-            // What the provider finished before it broke off is kept.
-            if let Some(finish) = self.finish.take() {
-                self.begin(out);
-                let reason = FINISH.reason(&finish)?;
-                self.chunk(
-                    out,
-                    json!([{ "index": 0, "delta": {}, "finish_reason": reason }]),
-                    None,
-                );
+        if end.is_ok() {
+            self.begin(out);
+            let open: Vec<u32> = self
+                .blocks
+                .iter()
+                .filter(|s| !s.ended)
+                .map(|s| s.block)
+                .collect();
+            for block in open {
+                self.close(block, out)?;
             }
-            let body = match f
-                .get::<respan_gateway_http::raw::RawReply>()
-                .map(|r| r.0.body())
-            {
-                Some(raw) => String::from_utf8_lossy(raw).into_owned(),
-                None => OpenAiChat::error_body(f).to_string(),
-            };
-            out.extend_from_slice(event(None, body).as_bytes());
+        }
+        if let Some(finish) = self
+            .finish
+            .take()
+            .or_else(|| end.is_ok().then_some(Finish::Stop))
+        {
+            self.begin(out);
+            let reason = FINISH.reason(&finish)?;
+            let mut delta = json!({});
+            if let Some(signature) = self.signature.take() {
+                sign(&mut delta, &signature);
+            }
+            self.chunk(
+                out,
+                json!([{ "index": 0, "delta": delta, "finish_reason": reason }]),
+                None,
+            );
+        }
+        if let Err(fault) = end {
+            crate::schema::write_error::<OpenAiChat>(None, fault, out);
             return Ok(());
         }
-        self.begin(out);
-        let open: Vec<u32> = self
-            .blocks
-            .iter()
-            .filter(|s| !s.ended)
-            .map(|s| s.block)
-            .collect();
-        for block in open {
-            self.close(block, out)?;
-        }
-        let finish = self.finish.take().unwrap_or(Finish::Stop);
-        let reason = FINISH.reason(&finish)?;
-        self.chunk(
-            out,
-            json!([{ "index": 0, "delta": {}, "finish_reason": reason }]),
-            None,
-        );
         if self.show_usage && !self.usage.is_empty() {
             self.chunk(
                 out,

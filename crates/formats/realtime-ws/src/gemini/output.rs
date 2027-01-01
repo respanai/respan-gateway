@@ -32,6 +32,10 @@ const CANCELLED: &[&[&str]] = &[
     &["toolCall"],
 ];
 
+/// A canonical transcript already carried by a native model-turn frame.
+#[derive(Debug)]
+struct InModelTurn;
+
 /// A provider's messages as events.
 #[derive(Debug)]
 pub(super) struct Provider {
@@ -237,6 +241,7 @@ impl Provider {
             });
         }
         let path = ["serverContent", "modelTurn", "parts"];
+        let model_turn = events.len();
         let parts = at(v, &path).and_then(Value::as_array);
         if let Some(parts) = parts.and_then(|p| p.iter().map(part).collect::<Option<Vec<_>>>()) {
             self.told = false;
@@ -244,13 +249,19 @@ impl Provider {
             events.extend(parts);
             json::remove(v, &path);
         }
-        let path = ["serverContent", "outputTranscription", "text"];
-        if let Some(said) = take(v, &path, string, text) {
+        let path = ["serverContent", "outputTranscription"];
+        if let Some(said) = at(v, &path).and_then(|v| string(&v["text"])) {
             start(&mut state.open, &mut self.ended);
-            events.push(Output::Transcript {
-                text: said,
-                native: Native::default(),
-            });
+            let native = if let Some(part) = events.get_mut(model_turn) {
+                let value = json::remove(v, &path);
+                let fields = json!({"serverContent": {"outputTranscription": value}});
+                keep(part, fields.as_object());
+                Native::new(InModelTurn)
+            } else {
+                json::remove(v, &["serverContent", "outputTranscription", "text"]);
+                Native::default()
+            };
+            events.push(Output::Transcript { text: said, native });
         }
         let path = ["toolCall", "functionCalls"];
         let calls = at(v, &path).and_then(Value::as_array);
@@ -616,6 +627,9 @@ impl Client {
                 content("modelTurn", json!({"parts": [{"text": text}]})),
                 native,
             ),
+            Output::Transcript { native, .. } if native.get::<InModelTurn>().is_some() => {
+                return Ok(Vec::new());
+            }
             Output::Transcript { text, native } => (
                 content("outputTranscription", json!({"text": text})),
                 native,
@@ -642,7 +656,7 @@ impl Client {
                 return Ok(Vec::new());
             }
             // The Live API bills by token: a duration has no place in it.
-            Output::Seconds(_) => return Ok(Vec::new()),
+            Output::Duration(_) => return Ok(Vec::new()),
             // The Live API ends a turn of calls, or one interrupted, with
             // its turn's end; a response of its own is followed by it.
             Output::ResponseDone { status, native } => {

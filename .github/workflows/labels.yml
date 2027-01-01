@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'respanai'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: crazy-max/ghaction-github-labeler@v6
         with:
           yaml-file: .github/labels.yml

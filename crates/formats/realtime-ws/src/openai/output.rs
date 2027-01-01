@@ -423,7 +423,7 @@ impl Client {
                 return Ok(());
             }
             // OpenAI Realtime bills by token: a duration has no place in it.
-            Output::Seconds(_) => return Ok(()),
+            Output::Duration(_) => return Ok(()),
             Output::ResponseDone { status, native } => {
                 let (said, reason) = spelled(status).ok_or_else(|| refuse("this status"))?;
                 let mut v = json!({"type": "response.done", "response": {"status": said}});
@@ -465,6 +465,9 @@ impl Client {
                         _ => "server_error",
                     }
                     .into();
+                }
+                if let Some(code) = native.get::<respan_gateway_core::ErrorCode>() {
+                    v["error"]["code"] = code.0.as_ref().into();
                 }
                 if *cause == Cause::NothingToCancel && native.fields::<Key>().is_empty() {
                     v["error"]["code"] = "response_cancel_not_active".into();

@@ -117,6 +117,29 @@ fn a_start_is_pushed_only_with_the_first_content_and_dropped_at_a_failure() {
         matches!(held, Output::Usage(u) if u.input_tokens == 2),
         "{held:?}"
     );
+    // A successful end releases what is held even without text or EOF.
+    let done = batches(&[role, "data: [DONE]\n\n"]);
+    assert!(
+        matches!(done[1].0.as_slice(), [Output::Start(_), Output::Usage(u)] if u.input_tokens == 2)
+    );
+}
+
+#[test]
+fn a_finish_still_leaves_room_for_usage_before_done() {
+    let mut reader = Sse::new(Held::new(OpenAiChat.decoder()));
+    let mut out = Vec::new();
+    let finish = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+    reader
+        .decode(Bytes::from(finish), &mut out)
+        .expect("finish");
+    assert!(!reader.done());
+    let usage = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+    reader.decode(Bytes::from(usage), &mut out).expect("usage");
+    assert!(reader.done());
+    assert!(
+        out.iter()
+            .any(|e| matches!(e, Output::Usage(u) if u.output_tokens == 3))
+    );
 }
 
 #[test]
@@ -213,6 +236,108 @@ fn calls_without_an_index_are_told_apart_by_their_id() {
             Output::arguments(1, "{\"y\":2}"),
             Output::block_end(0),
             Output::block_end(1),
+            Output::finished(Finish::ToolUse),
+        ]
+    );
+}
+
+fn call_chunk(calls: Value) -> String {
+    let chunk = json!({ "id": "c", "choices": [{ "index": 0, "delta": { "tool_calls": calls } }] });
+    format!("data: {chunk}\n\n")
+}
+
+#[test]
+fn interleaved_calls_without_an_index_keep_their_own_arguments() {
+    let first = call_chunk(json!([
+        { "id": "a", "function": { "name": "f", "arguments": "{\"x\":" } },
+        { "id": "b", "function": { "name": "g", "arguments": "{\"y\":" } },
+    ]));
+    // A later entry can repeat the id alone, the id and name, or give the call's position.
+    for continued in [
+        json!({ "id": "a", "function": { "arguments": "1}" } }),
+        json!({ "id": "a", "function": { "name": "f", "arguments": "1}" } }),
+        json!({ "index": 0, "function": { "arguments": "1}" } }),
+    ] {
+        let (out, end) = decode_all(&[
+            &first,
+            &call_chunk(json!([continued])),
+            &call_chunk(json!([{ "id": "b", "function": { "arguments": "2}" } }])),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        ]);
+        end.expect("complete stream");
+        let body = body_of(&out).expect("a Chat response");
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"],
+            json!([
+                { "id": "a", "type": "function", "function": { "name": "f", "arguments": "{\"x\":1}" } },
+                { "id": "b", "type": "function", "function": { "name": "g", "arguments": "{\"y\":2}" } },
+            ])
+        );
+    }
+}
+
+#[test]
+fn a_call_without_an_index_does_not_close_a_numbered_call() {
+    let (out, end) = decode_all(&[
+        &call_chunk(
+            json!([{ "index": 1, "id": "a", "function": { "name": "f", "arguments": "{" } }]),
+        ),
+        &call_chunk(json!([{ "id": "b", "function": { "name": "g", "arguments": "{}" } }])),
+        &call_chunk(json!([{ "index": 1, "function": { "arguments": "}" } }])),
+        "data: [DONE]\n\n",
+    ]);
+    end.expect("complete stream");
+    assert_eq!(
+        out[1..],
+        [
+            Output::block_start(0, call("a", "f")),
+            Output::arguments(0, "{"),
+            Output::block_start(1, call("b", "g")),
+            Output::arguments(1, "{}"),
+            Output::arguments(0, "}"),
+            Output::block_end(0),
+            Output::block_end(1),
+        ]
+    );
+}
+
+#[test]
+fn calls_of_one_index_are_told_apart_by_their_id() {
+    let (out, _) = decode_all(&[
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\",\"function\":{\"name\":\"g\",\"arguments\":\"{\\\"y\\\":\"}}]}}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ]);
+    assert_eq!(
+        out[1..],
+        [
+            Output::block_start(0, call("a", "f")),
+            Output::arguments(0, "{\"x\":1}"),
+            Output::block_end(0),
+            Output::block_start(1, call("b", "g")),
+            Output::arguments(1, "{\"y\":"),
+            Output::arguments(1, "2}"),
+            Output::block_end(1),
+            Output::finished(Finish::ToolUse),
+        ]
+    );
+}
+
+#[test]
+fn a_call_that_names_its_id_again_stays_one_call() {
+    let (out, _) = decode_all(&[
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ]);
+    assert_eq!(
+        out[1..],
+        [
+            Output::block_start(0, call("a", "f")),
+            Output::arguments(0, "{\"x\":"),
+            Output::arguments(0, "1}"),
+            Output::block_end(0),
             Output::finished(Finish::ToolUse),
         ]
     );
@@ -1134,11 +1259,11 @@ fn tool_results_and_calls_are_written_as_openai_messages() {
 fn what_a_conversation_cannot_hold_is_kept_or_dropped() {
     let body = json!({ "model": "m", "messages": [
         { "role": "user", "name": "alice", "content": "hi" },
-    ], "tools": [{ "type": "function", "function": { "name": "f" } }], "seed": 7 });
+    ], "tools": [{ "type": "function", "function": { "name": "f" } }], "logit_bias": { "50256": -100 } });
     let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(
-        OpenAiChat::fields(&chat.native).get("seed"),
-        Some(&json!(7))
+        OpenAiChat::fields(&chat.native).get("logit_bias"),
+        Some(&json!({ "50256": -100 }))
     );
     // A function tool is the kind's.
     assert_eq!(chat.tools, [Tool::new("f", Value::Null)]);
@@ -1147,9 +1272,9 @@ fn what_a_conversation_cannot_hold_is_kept_or_dropped() {
         OpenAiChat::fields(&chat.messages[0].native).get("name"),
         Some(&json!("alice"))
     );
-    // Another format drops its `seed`; OpenAI keeps it.
+    // Another format drops its `logit_bias`; OpenAI keeps it.
     let sent = AnthropicMessages.encode_request(&chat).map(Value::from);
-    assert!(sent.expect("written").get("seed").is_none());
+    assert!(sent.expect("written").get("logit_bias").is_none());
     assert_eq!(written(body.clone(), |_| {}).ok(), Some(body));
 }
 
@@ -1168,12 +1293,11 @@ fn token_probabilities_are_dropped_by_another_format_and_kept_by_this_one() {
 }
 
 #[test]
-fn several_choices_are_refused_as_a_bad_request() {
+fn several_choices_are_sent_to_openai_chat() {
     let body = json!({ "model": "m", "messages": [], "n": 2 });
     let chat = OpenAiChat.decode_json(&body).expect("read");
     assert_eq!(OpenAiChat::fields(&chat.native).get("n"), Some(&json!(2)));
-    let refused = OpenAiChat.encode_request(&chat).err();
-    assert!(refused.is_some_and(|f| f.is(respan_gateway_core::FaultKind::Client)));
+    assert_eq!(written(body, |_| {}).expect("written")["n"], 2);
     // One choice is the default, and says nothing.
     let one = OpenAiChat
         .decode_json(&json!({ "model": "m", "messages": [], "n": 1 }))
@@ -1920,14 +2044,14 @@ fn efforts_above_high_are_written_verbatim_or_as_the_nearest() {
         anthropic.ok().map(|v| v["output_config"].clone()),
         Some(json!({ "effort": name }))
     );
-    // Gemini has no thinking level above `high`, and gets that.
+    // Gemini's highest thinking level is `XHIGH`.
     let gemini = GeminiGenerate.encode_request(&chat).map(Value::from);
     let level = gemini
         .ok()
         .map(|v| v["generationConfig"]["thinkingConfig"].clone());
     assert_eq!(
         level.map(|t| t["thinkingLevel"].clone()),
-        Some(json!("high"))
+        Some(json!(name.to_ascii_uppercase()))
     );
     // A budget is the effort nearest it, and an effort beside it wins.
     chat.options.reasoning = Some(Reasoning::budget(1024));
@@ -2128,6 +2252,50 @@ fn a_providers_reasoning_beyond_its_output_stays_within_it() {
 }
 
 #[test]
+fn reasoning_a_total_proves_separate_is_added_to_the_output() {
+    // Separate with total_tokens == prompt + completion + reasoning (completion = 0).
+    let raw_zero = json!({
+        "prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 510,
+        "completion_tokens_details": { "reasoning_tokens": 500 },
+    });
+    let unary = usage_of(&raw_zero).expect("read");
+    assert_eq!((unary.output_tokens, unary.reasoning_tokens), (500, 500));
+    let streamed = respan_gateway_conversation::Totals::default().increment(&unary);
+    assert_eq!(
+        (streamed.output_tokens, streamed.reasoning_tokens),
+        (500, 500)
+    );
+    assert!(check_usage(&streamed, USAGE).is_ok());
+
+    // Separate with total_tokens == prompt + completion + reasoning (completion > 0).
+    let raw_split = json!({
+        "prompt_tokens": 10, "completion_tokens": 50, "total_tokens": 260,
+        "completion_tokens_details": { "reasoning_tokens": 200 },
+    });
+    let split = usage_of(&raw_split).expect("read");
+    assert_eq!((split.output_tokens, split.reasoning_tokens), (250, 200));
+    let split_streamed = respan_gateway_conversation::Totals::default().increment(&split);
+    assert_eq!(
+        (
+            split_streamed.output_tokens,
+            split_streamed.reasoning_tokens
+        ),
+        (250, 200)
+    );
+
+    // Inclusive: total_tokens == prompt + completion (reasoning is already inside completion).
+    let raw_inclusive = json!({
+        "prompt_tokens": 10, "completion_tokens": 250, "total_tokens": 260,
+        "completion_tokens_details": { "reasoning_tokens": 200 },
+    });
+    let inclusive = usage_of(&raw_inclusive).expect("read");
+    assert_eq!(
+        (inclusive.output_tokens, inclusive.reasoning_tokens),
+        (250, 200)
+    );
+}
+
+#[test]
 fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
     let read = |part: Value| {
         let body = json!({"model": "m", "messages": [{"role": "user", "content": [part]}]});
@@ -2207,4 +2375,120 @@ fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
             (read, _) => panic!("{said}: {read:?}"),
         }
     }
+}
+
+/// A reply, with or without a call the gateway ran and its result between
+/// its texts.
+fn reply_with_steps(ran: bool) -> Vec<Output> {
+    let mut events = vec![Output::start("c1", "gpt")];
+    events.extend(text_events(0, "Looking."));
+    if ran {
+        let call = Block::GatewayCall {
+            id: "call_1".into(),
+            name: "gh__search".into(),
+        };
+        let result = Block::ToolResult {
+            id: "call_1".into(),
+            is_error: false,
+        };
+        events.extend([
+            Output::block_start(1, call),
+            Output::arguments(1, "{}"),
+            Output::block_end(1),
+            Output::block_start(2, result),
+            Output::result(2, "found"),
+            Output::block_end(2),
+        ]);
+    }
+    events.extend(text_events(3, "Done."));
+    events.push(Output::usage(Usage::new(3, 2)));
+    events.push(Output::finished(Finish::Stop));
+    events
+}
+
+/// Chat has no place for a result in a response: a client of it gets what it
+/// got before the gateway's calls were shown.
+#[test]
+fn a_call_the_gateway_ran_and_its_result_are_left_out() {
+    let timeless = |mut v: Value| {
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("created");
+        }
+        v
+    };
+    let chunks = |ran| {
+        let stream = stream_of(&reply_with_steps(ran), true).expect("a stream");
+        chunks_of(&stream)
+            .into_iter()
+            .map(timeless)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(chunks(true), chunks(false));
+    let body = |ran| timeless(body_of(&reply_with_steps(ran)).expect("a body"));
+    assert_eq!(body(true), body(false));
+}
+
+#[test]
+fn compatible_filter_finish_reasons_fall_back_to_filtered() {
+    for reason in ["sensitive", "content_filtered", "guardrail_intervened"] {
+        let finish = finish_of(reason);
+        assert!(finish.is_filtered(), "{reason}: {finish:?}");
+        assert_eq!(finish.canonical(), Some(&Finish::Filtered));
+    }
+    assert_eq!(finish_of("stop"), Finish::Stop);
+}
+
+#[test]
+fn choice_level_error_body_is_returned_as_an_error() {
+    let mut decoder = OpenAiDecoder::new();
+    let mut out = Vec::new();
+    let body = json!({
+        "id": "gen-1",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "error",
+            "message": { "role": "assistant", "content": "" },
+            "error": { "code": 502, "message": "upstream failed" }
+        }]
+    });
+    let err = decoder
+        .body(&body, &mut out)
+        .expect_err("choice error must fail");
+    assert!(err.message().contains("upstream failed"), "{err}");
+    let came = err
+        .get::<respan_gateway_http_faults::ProviderError>()
+        .expect("the answer as it came");
+    assert!(String::from_utf8_lossy(came.0.body()).contains("upstream failed"));
+}
+
+#[test]
+fn non_include_usage_stream_options_survive_round_trip_only_when_streaming() {
+    let body = json!({
+        "model": "m",
+        "stream": true,
+        "stream_options": { "include_obfuscation": false, "include_usage": true },
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let chat = OpenAiChat
+        .decode_request(Bytes::from(body.to_string()))
+        .expect("decode");
+    let mut streaming: Map<String, Value> = OpenAiChat.encode_request(&chat).expect("encode");
+    streaming.insert("stream".into(), true.into());
+    OpenAiChat::prepare_call(&mut streaming);
+    assert_eq!(
+        streaming.get("stream_options"),
+        Some(&json!({ "include_obfuscation": false, "include_usage": true }))
+    );
+
+    let mut non_streaming: Map<String, Value> = OpenAiChat.encode_request(&chat).expect("encode");
+    OpenAiChat::prepare_call(&mut non_streaming);
+    assert!(non_streaming.get("stream_options").is_none());
+
+    non_streaming.insert("stream".into(), false.into());
+    non_streaming.insert(
+        "stream_options".into(),
+        json!({ "include_obfuscation": false }),
+    );
+    OpenAiChat::prepare_call(&mut non_streaming);
+    assert!(non_streaming.get("stream_options").is_none());
 }
