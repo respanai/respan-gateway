@@ -53,7 +53,8 @@ a format per spec:
   another. It hears PCM at 16 kHz, which the user's audio is converted to,
   and speaks it at 24 kHz; a session names neither format. The defaults it
   says at connect (`session.created`) are not read. A session whose inputs
-  end is sent `session.close`, as its `session.closed` says its last usage.
+  end is sent `session.close`, as its `session.closed` says its last usage,
+  which is read if it comes within the transport's `close_wait`.
 
 Each is served at a path ending in its own, but not in another's that ends
 in it (Mistral's in OpenAI's `/realtime`), and sends to it;

@@ -45,7 +45,8 @@ const VOICE: &[&str] = &["audio", "output", "voice"];
 /// speaks it at 24 kHz; a session names neither format to it. Its usage,
 /// the session's seconds so far, is [`Output::Duration`] beyond the last;
 /// the last of it comes with its `session.closed`, so a session whose
-/// inputs end is asked to close.
+/// inputs end is asked to close, and its usage is read if it answers in
+/// time.
 /// The defaults it says at connect, before the session is started, are
 /// not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,15 +265,16 @@ mod tests {
         json_of(&frames)
     }
 
-    /// What is sent once the inputs, `events`, end `end`.
-    fn closing(events: &[Input], end: Result<(), Fault>) -> Vec<Value> {
+    /// The types of all that is sent of the inputs, `events`, which end `end`.
+    fn sent_until(events: &[Input], end: Result<(), Fault>) -> Vec<Value> {
         let mut writer = writer();
-        for event in events {
-            writer.encode(event, &mut Vec::new()).expect("write");
-        }
         let mut frames = Vec::new();
+        for event in events {
+            writer.encode(event, &mut frames).expect("write");
+        }
         let _ = writer.end(end, &mut frames);
-        json_of(&frames)
+        let types = json_of(&frames);
+        types.iter().map(|f| f["type"].clone()).collect()
     }
 
     fn read(frames: &[Value]) -> Vec<Output> {
@@ -312,20 +314,16 @@ mod tests {
     #[test]
     fn a_session_whose_inputs_end_is_asked_to_close_once() {
         let started = Input::Session(session());
-        let close = json!({"type": "session.close", "event_id": "close"});
-        assert_eq!(closing(std::slice::from_ref(&started), Ok(())), [close]);
-
-        let mut inputs = Vec::new();
-        let asked = Bytes::from_static(br#"{"type": "session.close"}"#);
-        input::Client::new().read(asked, &mut inputs).expect("read");
-        inputs.insert(0, started.clone());
-        assert_eq!(closing(&inputs, Ok(())), [Value::Null; 0]);
-
-        assert_eq!(closing(&[], Ok(())), [Value::Null; 0]);
-        assert_eq!(
-            closing(&[started], Err(Fault::abandoned())),
-            [Value::Null; 0]
-        );
+        let mut asked = vec![started.clone()];
+        let close = Bytes::from_static(br#"{"type": "session.close"}"#);
+        input::Client::new().read(close, &mut asked).expect("read");
+        let closed = ["session.update", "session.close"];
+        let started = [started];
+        assert_eq!(sent_until(&started, Ok(())), closed);
+        assert_eq!(sent_until(&asked, Ok(())), closed);
+        assert_eq!(sent_until(&[], Ok(())), [Value::Null; 0]);
+        let failed = sent_until(&started, Err(Fault::abandoned()));
+        assert_eq!(failed, ["session.update"]);
     }
 
     #[test]
