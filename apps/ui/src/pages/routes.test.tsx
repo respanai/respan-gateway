@@ -160,6 +160,38 @@ describe("RoutesPage", () => {
       expect(screen.queryByText("route smart")).not.toBeInTheDocument();
     });
 
+    it("hides a stale error while re-checking a previously failed model", async () => {
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => { finish = resolve; });
+      let calls = 0;
+      serve({
+        "GET /ui/api/routes": () => json(routes),
+        "GET /ui/api/routes/explain": ({ path }) => {
+          if (new URL(path, "http://localhost").searchParams.get("model") === "smart") {
+            calls += 1;
+            return calls === 1 ? json({ error: { message: "bad request" } }, 400) : pending;
+          }
+          return json(explained);
+        },
+        "GET /ui/api/providers": () => json({ providers: [] }),
+      });
+      renderApp(<RoutesPage />);
+      const examples = await screen.findByRole("group", { name: "Example models" });
+      await userEvent.click(within(examples).getByRole("button", { name: "smart" }));
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+      await userEvent.click(within(examples).getByRole("button", { name: "llama-x" }));
+      expect(await screen.findByText("route smart")).toBeInTheDocument();
+      await userEvent.click(within(examples).getByRole("button", { name: "smart" }));
+      await waitFor(() => expect(calls).toBe(2));
+      try {
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(screen.getByText("Checking route…")).toBeInTheDocument();
+      } finally {
+        finish(json(explained));
+      }
+      expect(await screen.findByText("route smart")).toBeInTheDocument();
+    });
+
     it("says when no provider serves the kind", async () => {
       api(routes, () => ({ by: null }));
       renderApp(<RoutesPage />);

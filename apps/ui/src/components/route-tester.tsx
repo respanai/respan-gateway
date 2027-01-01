@@ -46,8 +46,8 @@ export function RouteTester({ routes, kinds }: {
   const clients = [...new Set(routes.rules.flatMap((r) => r.clients))];
   const wanted = model.trim();
   const asked = useDeferredValue(wanted);
-  const { data, error, isPending } = useExplain(asked, kind, client === ANY ? undefined : client);
-  const checking = asked !== wanted || isPending;
+  const { data, error, isPending, isFetching } = useExplain(asked, kind, client === ANY ? undefined : client);
+  const checking = asked !== wanted || isPending || (isFetching && Boolean(error));
 
   return (
     <Card className="gap-4">
