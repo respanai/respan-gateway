@@ -75,6 +75,11 @@ export async function readSse(
       for (const event of parser.push(decoder.decode(value, { stream: true }))) onEvent(event);
     }
     for (const event of parser.push(decoder.decode() + "\n\n")) onEvent(event);
+  } catch (error) {
+    // An adapter may throw on an in-stream error. Releasing the lock alone
+    // leaves the fetch body open; cancel it without masking the original error.
+    await reader.cancel(error).catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }

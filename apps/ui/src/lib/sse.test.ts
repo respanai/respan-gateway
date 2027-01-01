@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SseParser, readSse, type SseEvent } from "./sse";
 
 describe("SseParser", () => {
@@ -31,6 +31,36 @@ describe("SseParser", () => {
 });
 
 describe("readSse", () => {
+  it("cancels an open stream when an event callback fails", async () => {
+    const failure = new Error("provider error");
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: error\n\n"));
+      },
+      cancel,
+    });
+
+    await expect(readSse(body, () => { throw failure; })).rejects.toBe(failure);
+    expect(cancel).toHaveBeenCalledWith(failure);
+    expect(body.locked).toBe(false);
+  });
+
+  it("preserves the callback failure if cancelling the stream also fails", async () => {
+    const failure = new Error("provider error");
+    const cancel = vi.fn(() => Promise.reject(new Error("network error")));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: error\n\n"));
+      },
+      cancel,
+    });
+
+    await expect(readSse(body, () => { throw failure; })).rejects.toBe(failure);
+    expect(cancel).toHaveBeenCalledWith(failure);
+    expect(body.locked).toBe(false);
+  });
+
   it("decodes a byte stream split mid-character and flushes a final unterminated event", async () => {
     const bytes = new TextEncoder().encode("data: héllo\n\ndata: last");
     const body = new ReadableStream<Uint8Array>({
