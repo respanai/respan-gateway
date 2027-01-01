@@ -47,7 +47,8 @@ a format per spec:
   natives OpenAI Live's. A session's start is its first `session.update`,
   which names the speech model that talks
   (`DashScopeLive::DEFAULT`'s is `qwen-audio-3.1-realtime-flash`, another's
-  by `DashScopeLive::voiced_by`) in place of the service, its voice at its
+  by `DashScopeLive::voiced_by`) in place of the service, or none for
+  `qwen-audio-4-live`, which talks with its own, its voice at its
   top, and a `delegation`, the client's own unless the session says
   another. It hears PCM at 16 kHz, which the user's audio is converted to,
   and speaks it at 24 kHz; a session names neither format. The defaults it
@@ -91,7 +92,8 @@ them, so `clientContent` and `toolResponse` are written whole.
 `OpenAiLive` does the same for OpenAI's Live API: the session's start and
 updates (its model, instructions, voice and one audio format), audio both
 ways, both transcripts and errors. Its usage, the session's seconds so far,
-is `Duration` beyond the last, beside the event, which stays native, as
+is `Duration` beyond the last (DashScope's standby seconds apart from its
+active ones), beside the event, which stays native, as
 delegation and the rest do. It is full duplex: no turns or responses.
 
 `GeminiLiveInteractions` does the same for Google's Live Interactions API:

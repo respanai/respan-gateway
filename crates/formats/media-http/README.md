@@ -556,7 +556,9 @@ its key a bearer token.
   audio as a data URI of its bytes, or its URL, with its `format` (from its
   type) and the language as both `language_hints` and `asr_options.language`
   in `parameters`, as Qwen3-ASR and the other models each read one. The answer's
-  `output.text`, or its first choice's text, is the transcript; its usage is
+  `output.text`, or its first choice's text, is the transcript
+  (`qwen-audio-4-asr` takes the audio as an `input_audio` part and answers its
+  `text` at the top of its body); its usage is
   the seconds billed and its tokens, if any. A translation, a prompt and a
   temperature are refused, 400, before the call.
 
