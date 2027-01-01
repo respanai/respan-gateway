@@ -27,6 +27,7 @@ describe("ChatTab API selector", () => {
           ["message_start", { message: { usage: { input_tokens: 3 } } }],
           ["content_block_delta", { delta: { type: "text_delta", text: "Bonjour" } }],
           ["message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }],
+          ["message_stop", { type: "message_stop" }],
         ),
       "GET /ui/api/requests": () =>
         json({
@@ -84,7 +85,7 @@ describe("ChatTab API selector", () => {
   });
 });
 
-it("keeps partial replies in the conversation after a stream error", async () => {
+it.each(["error event", "silent EOF"])("keeps partial replies in the conversation after %s", async (end) => {
   let count = 0;
   const calls = serve({
     "GET /v1/models": () => json({ object: "list", data: [] }),
@@ -94,14 +95,21 @@ it("keeps partial replies in the conversation after a stream error", async () =>
     "POST /v1/chat/completions": () => ++count === 1
       ? stream(
           ["message", { choices: [{ delta: { content: "The answer starts here." } }] }],
-          ["message", { error: { message: "stream ended before completion", code: "truncated" } }],
+          ...(end === "silent EOF" ? [] : [
+            ["message", { error: { message: "stream ended before completion", code: "truncated" } }] as [string, unknown],
+          ]),
         )
-      : stream(["message", { choices: [{ delta: { content: "And continues here." }, finish_reason: "stop" }] }]),
+      : stream(
+          ["message", { choices: [{ delta: { content: "And continues here." }, finish_reason: "stop" }] }],
+          ["message", { choices: [], usage: { prompt_tokens: 7, completion_tokens: 3 } }],
+        ),
   });
   renderApp(<ChatTab />);
   await userEvent.type(await screen.findByLabelText("Message"), "Start{Enter}");
   expect(await screen.findByText("Response interrupted")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Copy reply" })).not.toBeInTheDocument();
   await userEvent.type(screen.getByLabelText("Message"), "Continue{Enter}");
+  expect(await screen.findByText(/3 tokens/)).toBeInTheDocument();
   expect(await screen.findByText("And continues here.")).toBeInTheDocument();
   expect(screen.getByText("The answer starts here.")).toBeInTheDocument();
   const request = calls.filter((c) => c.key === "POST /v1/chat/completions")[1];

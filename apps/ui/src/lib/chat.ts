@@ -47,8 +47,12 @@ export async function streamChat({
   });
   if (!res.body) throw new Error("The gateway sent an empty response");
 
+  let done = false;
+  let counted = false;
   await readSse(res.body, (event) => {
     const delta = adapter.read(event);
+    if (delta.done) done = true;
+    if (delta.counted) counted = true;
     if (delta.text) {
       stats.ttfbMs ??= performance.now() - started;
       onDelta(delta.text);
@@ -57,6 +61,11 @@ export async function streamChat({
     if (delta.inputTokens !== undefined) stats.inputTokens = delta.inputTokens;
     if (delta.outputTokens !== undefined) stats.outputTokens = delta.outputTokens;
   });
+  // A proxy can close an SSE response cleanly in the middle of a reply.
+  // Match the gateway decoders, including Chat's finish + usage fallback.
+  if (!done && !(counted && stats.finishReason)) {
+    throw new Error("stream ended before completion");
+  }
   stats.totalMs = performance.now() - started;
   return stats;
 }
