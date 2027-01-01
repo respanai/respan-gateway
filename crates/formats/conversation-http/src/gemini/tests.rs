@@ -228,6 +228,171 @@ fn a_request_reads_as_the_conversation_it_says_and_writes_back() {
 }
 
 #[test]
+fn a_request_reads_the_same_in_the_apis_own_field_names() {
+    let own = json!({
+        "system_instruction": { "parts": [{ "text": "be brief" }] },
+        "contents": [
+            { "role": "user", "parts": [
+                { "text": "weather here?" },
+                { "inline_data": { "mime_type": "image/png", "data": "aGk=" } },
+                { "file_data": { "mime_type": "application/pdf", "file_uri": "gs://b/f" } },
+            ] },
+            { "role": "model", "parts": [
+                { "function_call": { "name": "weather", "args": { "zip_code": "75001" } },
+                  "thought_signature": "sig" },
+            ] },
+            { "role": "user", "parts": [
+                { "function_response": { "name": "weather", "response": { "temp_c": 21 } } },
+            ] },
+        ],
+        "tools": [{ "function_declarations": [{
+            "name": "weather",
+            "parameters": { "type": "OBJECT", "properties": { "zip_code": {
+                "any_of": [{ "type": "STRING", "max_length": 5 }], "default": { "a_b": 1 },
+            } } },
+        }] }],
+        "tool_config": { "function_calling_config": {
+            "mode": "ANY", "allowed_function_names": ["weather"] } },
+        "generation_config": { "top_p": 0.9, "max_output_tokens": 50, "stop_sequences": ["END"],
+            "response_mime_type": "application/json",
+            "response_json_schema": { "properties": { "in_c": { "type": "number" } } },
+            "thinking_config": { "thinking_budget": 100 } },
+        "safety_settings": [{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF" }],
+    });
+    let json = json!({
+        "systemInstruction": { "parts": [{ "text": "be brief" }] },
+        "contents": [
+            { "role": "user", "parts": [
+                { "text": "weather here?" },
+                { "inlineData": { "mimeType": "image/png", "data": "aGk=" } },
+                { "fileData": { "mimeType": "application/pdf", "fileUri": "gs://b/f" } },
+            ] },
+            { "role": "model", "parts": [
+                { "functionCall": { "name": "weather", "args": { "zip_code": "75001" } },
+                  "thoughtSignature": "sig" },
+            ] },
+            { "role": "user", "parts": [
+                { "functionResponse": { "name": "weather", "response": { "temp_c": 21 } } },
+            ] },
+        ],
+        "tools": [{ "functionDeclarations": [{
+            "name": "weather",
+            "parameters": { "type": "OBJECT", "properties": { "zip_code": {
+                "anyOf": [{ "type": "STRING", "maxLength": 5 }], "default": { "a_b": 1 },
+            } } },
+        }] }],
+        "toolConfig": { "functionCallingConfig": {
+            "mode": "ANY", "allowedFunctionNames": ["weather"] } },
+        "generationConfig": { "topP": 0.9, "maxOutputTokens": 50, "stopSequences": ["END"],
+            "responseMimeType": "application/json",
+            "responseJsonSchema": { "properties": { "in_c": { "type": "number" } } },
+            "thinkingConfig": { "thinkingBudget": 100 } },
+        "safetySettings": [{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF" }],
+    });
+    let read = |body: &Value| GeminiGenerate.decode_json(body).expect("read");
+
+    // Another format's provider gets all of it.
+    let chat = OpenAiChat.encode_json(&read(&own)).expect("a request");
+    assert_eq!(chat["messages"][0]["content"], "be brief");
+    assert_eq!(chat["tools"][0]["function"]["name"], "weather");
+    assert_eq!(chat["messages"][1]["content"][1]["type"], "image_url");
+    let call = &chat["messages"][2]["tool_calls"][0]["function"];
+    assert_eq!(call["arguments"], r#"{"zip_code":"75001"}"#);
+
+    // And Gemini gets each field once, its tools as the client wrote them.
+    let written = |body: &Value| {
+        let mut v = GeminiGenerate
+            .encode_request(&read(body))
+            .expect("a request");
+        GeminiGenerate::respell(body, &mut v);
+        v
+    };
+    // What only Gemini reads goes back in the spelling it came in.
+    let mut expected = written(&json);
+    let safety = expected.shift_remove("safetySettings");
+    expected.insert("safety_settings".into(), safety.expect("settings"));
+    expected["tools"][0]["functionDeclarations"][0]["parameters"] =
+        own["tools"][0]["function_declarations"][0]["parameters"].clone();
+    assert_eq!(written(&own), expected);
+}
+
+#[test]
+fn a_name_that_is_not_geminis_keeps_its_spelling() {
+    let schema = json!({
+        "type": "object",
+        "$defs": { "max_length": { "type": "integer" } },
+        "properties": { "any_of": { "$ref": "#/$defs/max_length" } },
+        "patternProperties": { "^min_items": { "type": "string" } },
+        "dependentRequired": { "max_items": ["any_of"] },
+        "const": { "any_of": 1 },
+        "enum": [{ "min_length": 1, "nullable": true }],
+    });
+    let body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "tools": [{ "functionDeclarations": [{ "name": "f", "parameters": schema }] }],
+        "generationConfig": {
+            "responseMimeType": "application/json", "responseSchema": schema, "host_option": 1 },
+        "host_trace_id": "t",
+        "labels": { "cost_center": "a" },
+    });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let native = GeminiGenerate::fields(&input.native);
+    assert_eq!(native["host_trace_id"], "t");
+    assert_eq!(native["labels"], json!({ "cost_center": "a" }));
+    assert_eq!(native["generationConfig"], json!({ "host_option": 1 }));
+    assert_eq!(input.tools[0].parameters, schema);
+
+    let mut written = GeminiGenerate.encode_request(&input).expect("a request");
+    GeminiGenerate::respell(&body, &mut written);
+    assert_eq!(Value::from(written), body);
+}
+
+#[test]
+fn a_call_signed_in_the_apis_own_spelling_is_not_signed_again() {
+    let call = json!({
+        "function_call": { "name": "f", "args": {}, "will_continue": false },
+        "thought_signature": "sig",
+    });
+    let body = json!({ "contents": [
+        { "role": "user", "parts": [{ "text": "hi" }] },
+        { "role": "model", "parts": [call] },
+    ] });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let mut written = GeminiGenerate.encode_request(&input).expect("a request");
+    request::sign_calls(&mut written);
+    assert_eq!(written["contents"][1]["parts"][0], call);
+}
+
+#[test]
+fn signed_media_and_dual_spellings_do_not_duplicate_fields() {
+    let body = json!({
+        "contents": [{ "role": "model", "parts": [{
+            "inline_data": { "mime_type": "image/png", "data": "aGk=" },
+            "thought_signature": "sig",
+        }] }],
+        "tools": [{ "functionDeclarations": [{
+            "name": "f",
+            "parameters": { "type": "object", "maxLength": 5, "max_length": 9 },
+        }] }],
+        "generationConfig": { "maxOutputTokens": 50, "max_output_tokens": 99 },
+    });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let written = GeminiGenerate.encode_request(&input).expect("a request");
+    let part = &written["contents"][0]["parts"][0];
+    assert_eq!(part["thoughtSignature"], "sig");
+    assert!(part.get("thought_signature").is_none(), "{part}");
+    assert_eq!(written["generationConfig"]["maxOutputTokens"], 50);
+    assert!(
+        written["generationConfig"]
+            .get("max_output_tokens")
+            .is_none()
+    );
+    let params = &written["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+    assert_eq!(params["maxLength"], 5);
+    assert!(params.get("max_length").is_none(), "{params}");
+}
+
+#[test]
 fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     let body = json!({
         "contents": [{ "role": "user", "parts": [

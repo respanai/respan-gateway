@@ -17,10 +17,11 @@ use respan_gateway_core::Fault;
 use respan_gateway_core::Native;
 use serde_json::{Map, Value, json};
 
+use super::names::{field, is_field, remainder, respell};
 use super::{ROLES, SIGNATURE, SYNTHETIC};
 use crate::schema::{
     Own, arguments_object, base64_field, edit_native, merge_fields, merge_missing, no_such_tool,
-    parse_effort, remainder, required_str, sealed, set, untranslatable,
+    parse_effort, required_str, sealed, set, untranslatable,
 };
 
 /// The id a call of Gemini's without one is given: its position, so that its
@@ -58,7 +59,7 @@ impl Calls {
 
 /// A request body's `contents` and `systemInstruction` as messages.
 pub(super) fn read_messages(v: &Value, chat: &mut Input) -> Result<(), Fault> {
-    if let Some(system) = v.get("systemInstruction").filter(|s| !s.is_null()) {
+    if let Some(system) = field(v, "systemInstruction").filter(|s| !s.is_null()) {
         let mut message = Message::new(Role::System, "");
         message.content = Vec::new();
         let mut calls = Calls::default();
@@ -94,7 +95,10 @@ fn read_parts(parts: &Value, message: usize, calls: &mut Calls) -> Result<Vec<Co
         let signed = !matches!(part, Content::Native(_));
         out.push(part);
         // A part's signature is a signature after it.
-        if let Some(s) = p[SIGNATURE].as_str().filter(|_| signed) {
+        if let Some(s) = field(p, SIGNATURE)
+            .and_then(Value::as_str)
+            .filter(|_| signed)
+        {
             out.push(Content::Signature(s.into()));
         }
     }
@@ -115,7 +119,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
     let which: Vec<&str> = payloads
         .iter()
         .copied()
-        .filter(|k| p.get(*k).is_some())
+        .filter(|k| field(p, k).is_some())
         .collect();
     let [which] = which[..] else { return Ok(own()) };
     let part_fields = |known: &[&str]| GeminiGenerate::native(remainder(p, known));
@@ -146,7 +150,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
         }
         "inlineData" | "fileData" => read_media(p, which)?.unwrap_or_else(own),
         "functionCall" => {
-            let call = &p["functionCall"];
+            let call = field(p, which).unwrap_or(&Value::Null);
             let clean = call["args"].is_object() || call["args"].is_null();
             let (Some(name), true) = (call["name"].as_str(), clean) else {
                 return Ok(own());
@@ -173,7 +177,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
             part
         }
         _ => {
-            let response = &p["functionResponse"];
+            let response = field(p, which).unwrap_or(&Value::Null);
             let clean = response.as_object().is_some_and(|o| {
                 o.keys()
                     .all(|k| matches!(k.as_str(), "name" | "response" | "id"))
@@ -186,7 +190,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
             let said = Content::from(response["response"].to_string());
             let mut part = Content::tool_result(id, vec![said], false);
             if let Content::ToolResult { native, .. } = &mut part {
-                *native = part_fields(&["functionResponse"]);
+                *native = part_fields(&["functionResponse", SIGNATURE]);
             }
             part
         }
@@ -196,10 +200,11 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
 /// An `inlineData` or `fileData` part, if the kind can say it; one whose
 /// `data` is missing or does not decode is refused.
 fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
-    let data = &p[which];
+    let data = field(p, which).unwrap_or(&Value::Null);
+    let said = |name| field(data, name).unwrap_or(&Value::Null);
     let (mime, source, known): (&str, MediaSource, &[&str]) = match which {
         "inlineData" => {
-            let mime = required_str(&data["mimeType"], "`inlineData.mimeType`")?;
+            let mime = required_str(said("mimeType"), "`inlineData.mimeType`")?;
             let bytes = base64_field(&data["data"], "`inlineData.data`")?;
             (
                 mime,
@@ -208,14 +213,15 @@ fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
             )
         }
         _ => {
-            let uri = required_str(&data["fileUri"], "`fileData.fileUri`")?;
-            let Some(mime) = data["mimeType"].as_str() else {
+            let uri = required_str(said("fileUri"), "`fileData.fileUri`")?;
+            let Some(mime) = said("mimeType").as_str() else {
                 return Ok(None);
             };
             (mime, MediaSource::Url(uri.into()), &["mimeType", "fileUri"])
         }
     };
-    let mut fields = remainder(p, &[which]);
+    let mut fields = remainder(p, &[which, SIGNATURE]);
+    respell(&mut fields, &["mediaResolution"]);
     let nested = remainder(data, known);
     if !nested.is_empty() {
         fields.insert(which.into(), nested.into());
@@ -353,7 +359,7 @@ pub(super) fn sign_calls(v: &mut Map<String, Value>) {
     let answers = |c: &Value| {
         c["parts"]
             .as_array()
-            .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()))
+            .is_some_and(|parts| parts.iter().any(|p| field(p, "functionResponse").is_some()))
     };
     let turn = contents
         .iter()
@@ -365,10 +371,10 @@ pub(super) fn sign_calls(v: &mut Map<String, Value>) {
         };
         let mut after_call = false;
         for part in parts.iter_mut() {
-            let call = part.get("functionCall").is_some();
-            if let (true, false, Value::Object(part)) = (call, after_call, part) {
-                part.entry("thoughtSignature")
-                    .or_insert_with(|| super::SIGNATURE_PLACEHOLDER.into());
+            let call = field(part, "functionCall").is_some();
+            let signed = field(part, SIGNATURE).is_some();
+            if let (true, false, false, Value::Object(part)) = (call, after_call, signed, part) {
+                part.insert(SIGNATURE.into(), super::SIGNATURE_PLACEHOLDER.into());
             }
             after_call = call;
         }
@@ -500,6 +506,19 @@ fn write_media(media: &Media, in_result: bool) -> Value {
     part
 }
 
+/// The fields of Gemini's `Schema` that its two spellings differ in.
+const SCHEMA_FIELDS: &[&str] = &[
+    "anyOf",
+    "maxItems",
+    "minItems",
+    "maxLength",
+    "minLength",
+    "maxProperties",
+    "minProperties",
+    "propertyOrdering",
+    "additionalProperties",
+];
+
 /// Gemini's `Schema` (OpenAPI's subset, with upper-case type names) as JSON
 /// Schema, which is what the kind holds: type names in lower case, and
 /// `nullable` as a type that may be null.
@@ -509,18 +528,36 @@ pub(super) fn json_schema(schema: &Value) -> Value {
         Value::Object(fields) => {
             let mut out = Map::new();
             for (key, value) in fields {
-                match key.as_str() {
+                if SCHEMA_FIELDS
+                    .iter()
+                    .any(|name| key != *name && is_field(key, name) && fields.contains_key(*name))
+                {
+                    continue;
+                }
+                let key = SCHEMA_FIELDS
+                    .iter()
+                    .find(|name| is_field(key, name))
+                    .map_or(key.as_str(), |name| *name);
+                match key {
                     "type" if value.is_string() => {
                         let name = value.as_str().unwrap_or_default().to_ascii_lowercase();
-                        out.insert(key.clone(), name.into());
+                        out.insert(key.into(), name.into());
                     }
                     "nullable" | "propertyOrdering" => {}
-                    "properties" if value.is_object() => {
+                    // The names in these are the client's.
+                    "properties" | "patternProperties" | "$defs" | "defs" | "definitions"
+                    | "dependentSchemas" | "dependentRequired" | "dependencies"
+                        if value.is_object() =>
+                    {
                         let props = value.as_object().into_iter().flatten();
                         let props = props.map(|(k, v)| (k.clone(), json_schema(v)));
-                        out.insert(key.clone(), Value::Object(props.collect()));
+                        out.insert(key.into(), Value::Object(props.collect()));
                     }
-                    _ => _ = out.insert(key.clone(), json_schema(value)),
+                    // And these are the client's own JSON.
+                    "default" | "example" | "examples" | "enum" | "const" => {
+                        out.insert(key.into(), value.clone());
+                    }
+                    _ => _ = out.insert(key.into(), json_schema(value)),
                 }
             }
             if fields.get("nullable") == Some(&Value::Bool(true))
@@ -540,7 +577,9 @@ pub(super) fn json_schema(schema: &Value) -> Value {
 fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
     let mut out = (Vec::new(), Vec::new(), true);
     for tool in tools.as_array()? {
-        if *tool == json!({ "googleSearch": {} }) {
+        let one = tool.as_object().is_some_and(|o| o.len() == 1);
+        let runs = |name| one && field(tool, name) == Some(&json!({}));
+        if runs("googleSearch") {
             out.1.push(ProviderTool::WebSearch {
                 allowed_domains: Vec::new(),
                 blocked_domains: Vec::new(),
@@ -549,25 +588,25 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
             });
             continue;
         }
-        if *tool == json!({ "codeExecution": {} }) {
+        if runs("codeExecution") {
             let native = Native::default();
             out.1.push(ProviderTool::CodeExecution { native });
             continue;
         }
-        if *tool == json!({ "urlContext": {} }) {
+        if runs("urlContext") {
             let native = Native::default();
             out.1.push(ProviderTool::UrlFetch { native });
             continue;
         }
         let clean = tool
             .as_object()
-            .is_some_and(|o| o.keys().all(|k| k == "functionDeclarations"));
+            .is_some_and(|o| o.keys().all(|k| is_field(k, "functionDeclarations")));
         if !clean {
             out.2 = false;
             continue;
         }
-        for d in tool["functionDeclarations"]
-            .as_array()
+        for d in field(tool, "functionDeclarations")
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
@@ -582,12 +621,8 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
 
 /// A function declaration as the kind's tool, if the kind can say it.
 fn declaration(d: &Value) -> Option<Tool> {
-    let function = d.as_object()?;
     let known = ["name", "description", "parameters", "parametersJsonSchema"];
-    let schema = match (
-        function.get("parameters"),
-        function.get("parametersJsonSchema"),
-    ) {
+    let schema = match (field(d, "parameters"), field(d, "parametersJsonSchema")) {
         (Some(_), Some(_)) => return None,
         (Some(p), None) => json_schema(p),
         (None, Some(p)) => p.clone(),
@@ -604,16 +639,16 @@ fn declaration(d: &Value) -> Option<Tool> {
 
 /// The tool choice `toolConfig` says, if the kind has it all.
 fn choice_of(config: &Value) -> Option<ToolChoice> {
-    let fc = config.get("functionCallingConfig")?;
+    let fc = field(config, "functionCallingConfig")?;
     if !fc
         .as_object()?
         .keys()
-        .all(|k| k == "mode" || k == "allowedFunctionNames")
+        .all(|k| k == "mode" || is_field(k, "allowedFunctionNames"))
     {
         return None;
     }
-    let names: Vec<&str> = fc["allowedFunctionNames"]
-        .as_array()
+    let names: Vec<&str> = field(fc, "allowedFunctionNames")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -643,7 +678,7 @@ pub(super) fn read_tools(v: &Value, chat: &mut Input) {
         let tools = v["tools"].clone();
         edit_native::<GeminiGenerate, _>(&mut chat.native, |f| f.insert("tools".into(), tools));
     }
-    let config = &v["toolConfig"];
+    let config = field(v, "toolConfig").unwrap_or(&Value::Null);
     if !config.is_object() || config.as_object().is_some_and(Map::is_empty) {
         return;
     }
@@ -654,7 +689,9 @@ pub(super) fn read_tools(v: &Value, chat: &mut Input) {
         None => {
             _ = rest.insert(
                 "functionCallingConfig".into(),
-                config["functionCallingConfig"].clone(),
+                field(config, "functionCallingConfig")
+                    .cloned()
+                    .unwrap_or_default(),
             )
         }
     }
@@ -704,7 +741,7 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
     let tools = match native("tools") {
         Some(Value::Array(mut own)) => {
             let listed = |name: &Value| {
-                let declared = |t: &Value| t["functionDeclarations"].as_array().cloned();
+                let declared = |t: &Value| field(t, "functionDeclarations")?.as_array().cloned();
                 (own.iter().filter_map(declared).flatten()).any(|d| d["name"] == *name)
             };
             let added: Vec<Value> = (declarations.into_iter())
@@ -781,13 +818,28 @@ fn read_format(config: &mut Map<String, Value>) -> Option<ResponseFormat> {
     Some(format)
 }
 
+/// The fields of `generationConfig` read here that its two spellings differ
+/// in.
+const CONFIG_FIELDS: &[&str] = &[
+    "maxOutputTokens",
+    "topP",
+    "topK",
+    "stopSequences",
+    "candidateCount",
+    "thinkingConfig",
+    "responseMimeType",
+    "responseSchema",
+    "responseJsonSchema",
+];
+
 /// The sampling and output fields of `generationConfig` the kind has; the
 /// rest stay in the request's `native`.
 pub(super) fn read_config(v: &Value, chat: &mut Input) {
-    let Some(config) = v["generationConfig"].as_object() else {
+    let Some(config) = field(v, "generationConfig").and_then(Value::as_object) else {
         return;
     };
     let mut rest = config.clone();
+    respell(&mut rest, CONFIG_FIELDS);
     let mut take = |key: &str| rest.shift_remove(key).filter(|v| !v.is_null());
     chat.options.max_output_tokens = take("maxOutputTokens").and_then(|v| v.as_u64());
     chat.options.temperature = take("temperature").and_then(|v| v.as_f64());
@@ -869,6 +921,8 @@ fn read_thinking(config: &mut Map<String, Value>) -> Option<Reasoning> {
     let Some(Value::Object(thinking)) = config.get_mut("thinkingConfig") else {
         return None;
     };
+    let names = ["thinkingBudget", "thinkingLevel", "includeThoughts"];
+    respell(thinking, &names);
     let mut r = Reasoning::default();
     let both = thinking.contains_key("thinkingBudget") && thinking.contains_key("thinkingLevel");
     if !both {
@@ -1045,7 +1099,7 @@ pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
     }
     let tools = v.get("tools").and_then(Value::as_array);
     let tools = tools.map(Vec::as_slice).unwrap_or_default();
-    let functions = |t: &&Value| t.get("functionDeclarations").is_some();
+    let functions = |t: &&Value| field(t, "functionDeclarations").is_some();
     let both = tools.iter().any(|t| functions(&t)) && !tools.iter().all(|t| functions(&t));
     if both && matches!(gemini_version(&model.to_ascii_lowercase()), Some((3.., ..))) {
         let config = v.entry("toolConfig").or_insert_with(|| json!({}));
