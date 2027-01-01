@@ -749,6 +749,11 @@ impl ResponsesDecoder {
                 };
                 return Err(failure(&error));
             }
+            "response.cancelled" => {
+                return Err(Fault::upstream(
+                    "the response ended as 'cancelled', not completed",
+                ));
+            }
             "response.created" | "response.in_progress" | "response.queued" => {
                 self.start(&v["response"], out);
             }
@@ -807,6 +812,10 @@ impl ResponsesDecoder {
 impl respan_gateway_http::Decoder<Output> for ResponsesDecoder {
     fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         self.event(raw, out)
+    }
+
+    fn done(&self) -> bool {
+        self.done
     }
 
     fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {

@@ -71,11 +71,10 @@ fn read(fault: Fault, status: StatusCode, v: &Value) -> Fault {
         true => status,
         false => StatusCode::BAD_GATEWAY,
     };
-    let mut read = match code {
-        Some(code) => Fault::new(message).with(ErrorCode(code.to_owned().into())),
-        None => Fault::upstream(message),
-    };
-    read = read.with(Status(to));
+    let mut read = Fault::upstream(message).with(Status(to));
+    if let Some(code) = code {
+        read = read.with(ErrorCode(code.to_owned().into()));
+    }
     if let Some(&wait) = fault.get::<RetryAfter>() {
         read = read.with(wait);
     }

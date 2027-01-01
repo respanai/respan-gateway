@@ -591,11 +591,16 @@ impl Plugin for Routing {
         }
         let head = px.extensions().get::<Attempt>().and_then(Attempt::head);
         let kind = end.as_ref().err().map(Fault::kind);
+        // A local fault says nothing about provider health. Counting it as
+        // a success would also clear a real failure streak.
+        if kind == Some(FaultKind::Gateway) {
+            return;
+        }
         // A call dropped for another, as a hedge's losers are, says little.
         if kind == Some(FaultKind::Abandoned) && head.is_none() {
             return;
         }
-        let failed = matches!(kind, Some(FaultKind::Provider | FaultKind::Gateway));
+        let failed = kind == Some(FaultKind::Provider);
         let model = chosen.model.as_deref().unwrap_or_default();
         self.routes
             .stats

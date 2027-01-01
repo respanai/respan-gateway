@@ -46,3 +46,24 @@ it("lists every model, filters by what it can do, and links to try one", async (
   expect(screen.getByText("1 of 3")).toBeInTheDocument();
   expect(screen.getByText("whisper-1")).toBeInTheDocument();
 });
+
+
+it("lists the least expensive duration-priced transcription model first", async () => {
+  serve({
+    "GET /v1/models": () => json({
+      object: "list",
+      data: [
+        { id: "a-premium", object: "model", owned_by: "provider-a", kind: "transcription", pricing: { input: 0, output: 0, per_second: 0.01 } },
+        { id: "z-budget", object: "model", owned_by: "provider-z", kind: "transcription", pricing: { input: 0, output: 0, per_second: 0.001 } },
+      ],
+    }),
+    "GET /ui/api/providers": () => json({ providers: [] }),
+  });
+  renderApp(<ModelsPage />, "/models?kind=transcription&sort=price");
+  await screen.findByText("z-budget");
+  const rows = screen.getAllByRole("row").slice(1);
+  expect(rows[0]).toHaveTextContent("z-budget");
+  expect(rows[0]).toHaveTextContent("$0.06 / min");
+  expect(rows[1]).toHaveTextContent("a-premium");
+  expect(rows[1]).toHaveTextContent("$0.6 / min");
+});
