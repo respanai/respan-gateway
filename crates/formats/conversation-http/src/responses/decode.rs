@@ -482,6 +482,15 @@ impl ResponsesDecoder {
                 let open = parts.iter_mut().filter(|p| p.open);
                 let open: Vec<u32> = open
                     .map(|p| {
+                        // The part may have been announced but its text sent only with the finished item.
+                        if !p.text
+                            && let Ok(i) = usize::try_from(p.content_index)
+                            && let Some(part) = item["content"].get(i)
+                            && part["type"] == "output_text"
+                            && let Some(text) = part["text"].as_str().filter(|s| !s.is_empty())
+                        {
+                            out.push(Output::text(p.block, text));
+                        }
                         p.open = false;
                         p.block
                     })

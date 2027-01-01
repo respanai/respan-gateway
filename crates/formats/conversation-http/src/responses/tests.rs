@@ -513,6 +513,28 @@ fn a_message_streamed_without_its_parts_events_decodes_alike() {
 }
 
 #[test]
+fn an_open_text_part_can_get_its_text_from_the_finished_item() {
+    let mut stream = text_stream();
+    stream.retain(|event| {
+        !matches!(
+            event["type"].as_str(),
+            Some(
+                "response.output_text.delta"
+                    | "response.output_text.done"
+                    | "response.content_part.done"
+            )
+        )
+    });
+    let (out, end) = decode_stream(&stream);
+    end.expect("a whole stream");
+    let mut all = Assembled::default();
+    for event in &out {
+        all.push(event).expect("events");
+    }
+    assert_eq!(all.text(), "Hello world");
+}
+
+#[test]
 fn a_whole_body_decodes_to_the_same_events() {
     let done = text_stream().pop().expect("completed");
     let (streamed, _) = decode_stream(&text_stream());

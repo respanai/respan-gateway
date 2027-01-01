@@ -134,7 +134,10 @@ an assistant's consecutive messages, function calls and reasoning items are one
 assistant message, and consecutive function call outputs are one user message
 of results. A response's output text, function calls and reasoning (its
 summary) are the kind's blocks, and its status and `incomplete_details` the
-finish. A stream is written as the documented sequence (`response.created`,
+finish. If a stream opens a text part but sends its text only in
+`response.output_item.done`, the decoder reads it there. It does not repeat
+text already streamed for that part. A stream is written as the documented
+sequence (`response.created`,
 `response.in_progress`, each item's `output_item.added`, content part, delta and
 `done` events, then `response.completed` or `response.incomplete` with the
 response whole), one item at a time, with the ids, `output_index`,
