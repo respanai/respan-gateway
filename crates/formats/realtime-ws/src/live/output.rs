@@ -18,14 +18,14 @@ pub(super) struct Provider {
     /// The format of the model's audio, as the session says.
     output: AudioFormat,
     /// The seconds billed so far, as its usage last said.
-    billed: f64,
+    billed: SessionDuration,
 }
 
 impl Provider {
     pub(super) fn new() -> Self {
         Self {
             output: DEFAULT_FORMAT,
-            billed: 0.0,
+            billed: SessionDuration::default(),
         }
     }
 
@@ -38,12 +38,19 @@ impl Provider {
             return Ok(());
         }
         // Its usage is the session's seconds so far: billed beyond the last.
-        let seconds = at(&v, &["usage", "seconds"]).and_then(Value::as_f64);
-        if let Some(seconds) = seconds.filter(|s| *s > self.billed) {
-            out.push(Output::Duration(SessionDuration::audio(
-                seconds - self.billed,
-            )));
-            self.billed = seconds;
+        // DashScope's also tells the active ones from those in standby.
+        let seconds = |key| at(&v, &["usage", key]).and_then(Value::as_f64);
+        if let Some(active) = seconds("active_seconds").or_else(|| seconds("seconds")) {
+            let standby = seconds("paused_seconds").unwrap_or(0.0);
+            let more = SessionDuration::new(
+                (active - self.billed.audio).max(0.0),
+                0.0,
+                (standby - self.billed.standby).max(0.0),
+            );
+            if !more.is_zero() {
+                self.billed += &more;
+                out.push(Output::Duration(more));
+            }
         }
         out.push(Output::Native(Native::json::<Key>(v)));
         Ok(())
