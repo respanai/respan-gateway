@@ -957,6 +957,58 @@ async fn routed(route: &str, first: Answer) -> (Gateway, FakeOpenAi, FakeOpenAi)
     (gateway, a, b)
 }
 
+struct RefuseLocally;
+
+#[respan_gateway_core::async_trait]
+impl respan_gateway_core::Plugin for RefuseLocally {
+    async fn on_provider(&self, _: &mut respan_gateway_core::ProviderContext) -> Result<(), Fault> {
+        Err(Fault::internal("local plugin failed"))
+    }
+}
+
+async fn failed_request(gateway: &Gateway) {
+    let body = r#"{"model":"gpt-x","messages":[{"role":"user","content":"hi"}]}"#;
+    let (response, _) = serve(gateway, post("/v1/chat/completions", body)).await;
+    let (status, _, _) = read_whole(response).await;
+    assert!(status.is_server_error());
+    gateway.idle().await;
+}
+
+#[tokio::test]
+async fn a_gateway_fault_does_not_cool_a_provider() {
+    let route = "to = [\"a\", \"b\"]\nfallback = false";
+    let (gateway, a, b) = routed(route, Answer::text("a")).await;
+    let refusing = gateway.clone().plugin(RefuseLocally);
+    for _ in 0..3 {
+        failed_request(&refusing).await;
+    }
+    assert!(a.requests().is_empty() && b.requests().is_empty());
+
+    request(&gateway, "gpt-x").await;
+    assert_eq!(models_asked(&a), ["gpt-x"]);
+    assert!(b.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_gateway_fault_preserves_a_provider_failure_streak() {
+    let route = "to = [\"a\", \"b\"]\nfallback = false";
+    let (gateway, a, b) = routed(route, Answer::error(503)).await;
+    a.answer(Answer::error(503));
+    a.answer(Answer::error(503));
+    let refusing = gateway.clone().plugin(RefuseLocally);
+
+    failed_request(&gateway).await;
+    failed_request(&gateway).await;
+    failed_request(&refusing).await;
+    failed_request(&gateway).await;
+    assert_eq!(a.requests().len(), 3);
+    assert!(b.requests().is_empty());
+
+    request(&gateway, "gpt-x").await;
+    assert_eq!(a.requests().len(), 3);
+    assert_eq!(models_asked(&b), ["gpt-x"]);
+}
+
 #[tokio::test]
 async fn a_route_falls_back_to_its_next_candidate() {
     let refused = Answer::error(503).message("overloaded");
