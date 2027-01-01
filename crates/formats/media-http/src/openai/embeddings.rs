@@ -318,9 +318,10 @@ fn decode_whole(raw: Bytes, asked: Option<usize>, out: &mut Vec<Output>) -> Resu
         _ => {}
     }
     let mut indexes = HashSet::new();
+    let mut dimensions = None;
     let mut start = Start::new(v["model"].as_str().map(Into::into));
     start.native = Native::json::<Key>(rest_of(&v, &["object", "data", "model", "usage"]));
-    out.push(Output::Start(start));
+    let mut embeddings = Vec::with_capacity(held);
     for (at, item) in v["data"].as_array().into_iter().flatten().enumerate() {
         let index = match &item["index"] {
             Value::Null => {
@@ -339,10 +340,15 @@ fn decode_whole(raw: Bytes, asked: Option<usize>, out: &mut Vec<Output>) -> Resu
             return Err(unreadable(NAME, &format!("holds index {index} twice")));
         }
         let vector = vector_of(&item["embedding"])?;
+        if vector.len() != *dimensions.get_or_insert(vector.len()) {
+            return Err(unreadable(NAME, "holds vectors of different dimensions"));
+        }
         let mut embedding = Embedding::new(index, vector);
         embedding.native = Native::json::<Key>(rest_of(item, &["object", "index", "embedding"]));
-        out.push(Output::Embedding(embedding));
+        embeddings.push(embedding);
     }
+    out.push(Output::Start(start));
+    out.extend(embeddings.into_iter().map(Output::Embedding));
     if v["usage"].is_object() {
         let count = |key: &str| match &v["usage"][key] {
             Value::Null => Ok(0),
@@ -585,6 +591,27 @@ mod tests {
         decoder.decode(Bytes::from(answer.to_string()), &mut events)?;
         decoder.end(Ok(()), &mut events)?;
         Ok(events)
+    }
+
+    #[test]
+    fn a_batch_with_inconsistent_vector_dimensions_is_refused() {
+        let input = json!(["a", "b"]);
+        for first in [false, true] {
+            for second in [false, true] {
+                let batch = |vector: &[f32]| {
+                    json!({"data": [
+                        {"index": 0, "embedding": vector_json(&[1.0, 2.0], first)},
+                        {"index": 1, "embedding": vector_json(vector, second)}
+                    ]})
+                };
+                answered(input.clone(), batch(&[3.0, 4.0])).expect("equal dimensions");
+                let mut out = Vec::new();
+                let result =
+                    decode_whole(Bytes::from(batch(&[3.0]).to_string()), Some(2), &mut out);
+                assert!(result.is_err_and(|f| f.is(FaultKind::Provider)));
+                assert!(out.is_empty());
+            }
+        }
     }
 
     fn vectors(indexes: &[Value]) -> Value {
