@@ -358,6 +358,6 @@ mod tests {
         let [Output::Duration(d), _] = &read(&[unsplit])[..] else {
             panic!("a duration and its event");
         };
-        assert_eq!((d.audio, d.standby), (3.0, 1.0));
+        assert_eq!((d.audio, d.standby), (4.0, 0.0));
     }
 }
