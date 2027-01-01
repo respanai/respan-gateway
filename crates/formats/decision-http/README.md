@@ -53,6 +53,8 @@ standalone gateway serves them at `/openai/v1/decisions`, beside `decisions`.
   keeps its type only between this format's client and provider, or where
   the client asked it as one. A `refusal` answer is this format's own, so
   a `decisions` client gets the rest of its answers without it.
+- When writing an answer from another format to an `openai-decisions`
+  client, a mismatched answer type is an upstream fault.
 - Azure (`vendor = "azure"`) serves it in its dialect: the key in `api-key`,
   called at `/decisions` under the configured v1 base.
 

@@ -1037,9 +1037,36 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     thinking.entry("includeThoughts").or_insert((!none).into());
 }
 
+/// Whether `model` accepts per-part `mediaResolution`: Gemma and Gemini 1.x/2.x
+/// reject it.
+fn supports_part_media_resolution(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let id = model.rsplit('/').next().unwrap_or(&model);
+    !id.starts_with("gemma") && !matches!(gemini_version(&model), Some((1 | 2, ..)))
+}
+
+/// Remove per-part `mediaResolution` from `parts` and any nested
+/// `functionResponse.parts`.
+fn strip_media_resolution(parts: &mut [Value]) {
+    for part in parts {
+        let Some(fields) = part.as_object_mut() else {
+            continue;
+        };
+        fields.shift_remove("mediaResolution");
+        if let Some(nested) = fields
+            .get_mut("functionResponse")
+            .and_then(|r| r.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+        {
+            strip_media_resolution(nested);
+        }
+    }
+}
+
 /// The call `v` to `model` of a client of another format, as Gemini takes
-/// it: at most five stop sequences, and, on Gemini 3 and later, the tools
-/// Google runs allowed beside function declarations.
+/// it: at most five stop sequences, per-part `mediaResolution` omitted on
+/// Gemma and Gemini 1.x/2.x, and, on Gemini 3 and later, the tools Google
+/// runs allowed beside function declarations.
 pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
     let stops = v
         .get_mut("generationConfig")
@@ -1047,6 +1074,22 @@ pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
     if let Some(stops) = stops.and_then(Value::as_array_mut) {
         // WARN: Gemini takes five stop sequences; the rest are dropped.
         stops.truncate(5);
+    }
+    if !supports_part_media_resolution(model) {
+        if let Some(contents) = v.get_mut("contents").and_then(Value::as_array_mut) {
+            for content in contents {
+                if let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) {
+                    strip_media_resolution(parts);
+                }
+            }
+        }
+        if let Some(parts) = v
+            .get_mut("systemInstruction")
+            .and_then(|s| s.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+        {
+            strip_media_resolution(parts);
+        }
     }
     let tools = v.get("tools").and_then(Value::as_array);
     let tools = tools.map(Vec::as_slice).unwrap_or_default();

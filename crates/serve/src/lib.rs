@@ -62,7 +62,7 @@ pub struct Host {
 }
 
 impl Host {
-    /// A host of `gateway`: bodies up to 32 MiB, [`Limits::default`] for
+    /// A host of `gateway`: bodies up to 128 MiB, [`Limits::default`] for
     /// sessions, and no stop.
     pub fn new(gateway: Gateway) -> Self {
         Self {

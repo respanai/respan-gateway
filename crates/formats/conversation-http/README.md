@@ -347,7 +347,8 @@ Gemini's signature and thinking rules read the model name after the last
 Gemini levels are read in either case and written in upper case (the
 canonical Proto3 form); a native Gemini request keeps the exact casing it
 sent on round-trip. Translated requests to Gemini 1.x and 2.0 omit
-`thinkingConfig`, including budgets and summary requests.
+`thinkingConfig`, including budgets and summary requests. Translated
+requests to Gemma and Gemini 1.x/2.x omit per-part `mediaResolution`.
 A client of another format sends a Gemini 3 or later the
 level its model has (only Gemini 4 Neon has `XHIGH`; the others get `HIGH`),
 at most five stop sequences, and

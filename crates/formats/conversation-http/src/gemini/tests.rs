@@ -1359,3 +1359,44 @@ fn a_call_the_gateway_ran_and_its_result_are_left_out() {
     let body = |ran| body_of(&reply(ran)).expect("a body");
     assert_eq!(body(true), body(false));
 }
+
+#[test]
+fn translated_media_resolution_omitted_for_gemma_and_pre_gemini_3() {
+    let translated = |model: &str| {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": [
+                { "type": "image_url", "image_url": {
+                    "url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high" } }
+            ] }],
+        });
+        let chat = OpenAiChat
+            .decode_request(Bytes::from(body.to_string()))
+            .expect("read");
+        let mut v = GeminiGenerate.encode_request(&chat).expect("written");
+        GeminiGenerate::translated(&chat, &mut v);
+        Value::Object(v)["contents"][0]["parts"][0]
+            .get("mediaResolution")
+            .cloned()
+    };
+    assert_eq!(translated("gemma-4-31b-it"), None);
+    assert_eq!(translated("google/GEMMA-4-26B-A4B-IT"), None);
+    assert_eq!(translated("gemini-2.5-flash"), None);
+    assert_eq!(
+        translated("gemini-3.8-flash"),
+        Some(json!({ "level": "MEDIA_RESOLUTION_HIGH" }))
+    );
+
+    // Native Gemini requests keep an explicit per-part mediaResolution.
+    let native = json!({
+        "contents": [{ "role": "user", "parts": [{
+            "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+            "mediaResolution": { "level": "MEDIA_RESOLUTION_HIGH" },
+        }] }],
+    });
+    let back = written(native, |c| c.model = Some("gemma-4-31b-it".into())).expect("written");
+    assert_eq!(
+        back["contents"][0]["parts"][0]["mediaResolution"],
+        json!({ "level": "MEDIA_RESOLUTION_HIGH" })
+    );
+}

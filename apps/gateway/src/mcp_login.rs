@@ -30,7 +30,7 @@ use crate::compose::{key_source, secret};
 use crate::config::Config;
 use crate::logging::paint;
 use crate::mcp::{McpAuth, McpConfig};
-use crate::mcp_oauth::{Login, OAuth, logins_dir, save};
+use crate::mcp_oauth::{Login, OAuth, logins_dir, parse_token_url, save};
 use crate::vendors::origin;
 
 /// How long a person has to approve.
@@ -67,7 +67,7 @@ pub async fn login(config: &Config, name: &str) -> Result<PathBuf, String> {
         .as_str()
         .ok_or("the server's resource metadata names no authorization server")?;
     let auth = at.authorization_server(issuer).await?;
-    let token_url = text(&auth, "token_endpoint")?;
+    let token_url = parse_token_url(&text(&auth, "token_endpoint")?)?.to_string();
     let resource_id = resource["resource"].as_str().unwrap_or(url).to_owned();
     let scopes = scopes(&resource, &auth);
 

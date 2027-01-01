@@ -2,7 +2,7 @@
 //! `batchEmbedContents`: a format of the
 //! [`embedding`](respan_gateway_media::embedding) kind, [`GeminiEmbeddings`].
 
-use super::{is_segment, refusal};
+use super::{field, is_segment, refusal};
 use crate::edge::{bind_provider, float_vector, floats, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing};
@@ -269,15 +269,6 @@ impl Format<ClientIo, Input, Output> for GeminiEmbeddings {
     }
 }
 
-/// A field of `v` by its name in JSON, `camel`, or in the API's own, `snake`:
-/// Gemini reads both.
-fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> &'a Value {
-    match &v[camel] {
-        Value::Null => &v[snake],
-        said => said,
-    }
-}
-
 /// A client's call: its model, and an item of each of its requests.
 fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     let (model, batch) = call_of(&head.uri)
@@ -317,7 +308,17 @@ fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     let input_type = input_type.filter(|t| requests.iter().all(|r| task(r) == Some(*t)));
     let mut items = Vec::with_capacity(requests.len());
     for (i, request) in requests.iter_mut().enumerate() {
-        request.remove("model");
+        if let Some(named) = request.remove("model").filter(|v| !v.is_null())
+            && batch
+            && !named
+                .as_str()
+                .is_some_and(|id| id == model || id.strip_prefix("models/") == Some(&model))
+        {
+            return Err(invalid(
+                &format!("requests[{i}].model"),
+                "must match the model in the path",
+            ));
+        }
         if dimensions.is_some() {
             SIZE.iter().for_each(|key| drop(request.remove(*key)));
         }
@@ -596,6 +597,24 @@ mod tests {
             events[1],
             Output::Embedding(Embedding::new(0, finite.to_vec()))
         );
+    }
+
+    #[test]
+    fn a_batch_cannot_embed_an_item_with_a_different_model() {
+        let path = "/v1beta/models/m:batchEmbedContents";
+        let content = json!({"parts": [{"text": "a"}]});
+        let mut batch = json!({"requests": [
+            {"model": "models/m", "content": content},
+            {"model": "m", "content": content},
+            {"model": null, "content": content},
+            {"content": content}
+        ]});
+        assert!(request(path, batch.clone()).is_ok());
+        for model in [json!("models/other"), json!(42)] {
+            batch["requests"][1]["model"] = model;
+            let fault = request(path, batch.clone()).expect_err("another model");
+            assert!(fault.message().contains("requests[1].model"));
+        }
     }
 
     #[test]

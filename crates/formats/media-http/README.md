@@ -52,7 +52,8 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   name's, then its first bytes'.
 - Text a provider rendered (`srt`, say) is kept as it came and given back as
   `text/plain`; a client that asked for text a provider gave as JSON gets
-  the transcript's text, or SubRip or WebVTT of its segments.
+  the transcript's text, or SubRip or WebVTT of its segments. Generated
+  WebVTT cues escape `&`, `<` and `>` so players display the transcript literally.
 - Audio is relayed chunk by chunk as it comes, the provider read no faster
   than the client takes it. Speech asked with no `response_format` is asked
   for as `mp3`; its raw audio is labelled as its first bytes show (WAV, MP3,
@@ -161,6 +162,8 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 - A client of it, served by any provider of the kind: a `POST` to
   `.../models/{model}:generateContent` or `:streamGenerateContent`, one
   user turn of text and images; a history is refused, 400.
+  Image parts accept both JSON and proto field names (`inlineData` or
+  `inline_data`, `fileData` or `file_data`, likewise for MIME type and file URI).
   `generationConfig`'s `candidateCount` is the count, its `imageConfig`'s
   `aspectRatio` and `imageSize` the `aspect_ratio` and `resolution`, and, of
   one of those aspect ratios (and `1K`, `2K` or `4K`), a size too, about
@@ -192,7 +195,9 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
   same, so jobs issued so still poll and fetch; another id is not found, 404.
   A job is retrieved by `GET /files/{id}`, `in_progress` until the file is
   `ACTIVE`, `completed` then with the file's download URI as its video,
-  `failed` if `FAILED`. An answer with no video is the provider's fault, 502.
+  `failed` if `FAILED`. An error in place of an interaction or file is
+  reported even on HTTP 200. An answer with no video or error is the
+  provider's fault, 502.
   The interaction's `usage`, its tokens by modality, is the created job's
   native `usage`; a file reports none.
 - Content is a `GET` of the URL its job names at the provider's base, its
@@ -271,9 +276,10 @@ in `x-goog-api-key`.
   (`audio/l16`, 16-bit at 24 kHz). Another format, a `speed` and
   `instructions` with no voice (Gemini refuses a style without one) are
   refused, 400, before the call.
-- The audio is the answer's base64 `audio` content, the whole of it at once;
-  usage is its input and output tokens, the rest, such as the tokens of each
-  modality, a native `{"usage": {..}}`.
+- The audio is the answer's base64 `audio` content, the whole of it at once.
+  Empty parts are skipped. An answer with no audio bytes is a provider fault.
+  Usage counts input and output tokens. Other counts, such as tokens by
+  modality, stay in the native `{"usage": {..}}`.
 
 `gemini::GeminiTranscriptions`, named `gemini-transcriptions`: Gemini's
 transcription models (`gemini-3.5-transcribe`) on
@@ -456,7 +462,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   rewritten with JSON `null` components.
 - A client speaks it too, of any provider of the kind: a `POST` to
   `.../models/{model}:embedContent`, one request, or
-  `:batchEmbedContents`, its `requests`. A request's `content` is an item:
+  `:batchEmbedContents`, its `requests`. Each batch entry may omit `model` or
+  name the model in the path, with or without `models/`. A different model
+  is refused before the call. A request's `content` is an item:
   a text if it is one `text` part and says no more, else parts (`text`,
   `inlineData`, `fileData`). An `outputDimensionality` every request says
   is the `dimensions`, and a `taskType` every request says, if the kind has
