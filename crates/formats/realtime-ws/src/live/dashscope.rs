@@ -105,10 +105,7 @@ impl Format<ProviderIo, Output, Input> for DashScopeLive {
             )
         })?;
         let query = spec::model_query(&service);
-        let mut session = Spelling {
-            voiced: (service != OWN_VOICED).then_some(self.voiced),
-            delegation: json!({"type": "client"}),
-        };
+        let mut session = Spelling::new(&service, self.voiced);
         let (say, said) = spec::say();
         let mut provider = input::Provider::new(Some(service), say).hearing(HEARD);
         let write = Box::new(move |event: &Input, out: &mut Vec<Bytes>| {
@@ -166,6 +163,14 @@ struct Spelling {
 }
 
 impl Spelling {
+    /// A session of `service`, which `voiced` talks in unless it has its own.
+    fn new(service: &str, voiced: &'static str) -> Self {
+        Self {
+            voiced: (service != OWN_VOICED).then_some(voiced),
+            delegation: json!({"type": "client"}),
+        }
+    }
+
     /// A session's start or update, spelled as DashScope does: an update
     /// that names the speech model and a delegation, its voice at its top
     /// and no audio format.
@@ -216,10 +221,7 @@ mod tests {
         for event in events {
             provider.write(event, &mut frames).expect("write");
         }
-        let mut session = Spelling {
-            voiced: Some("voiced"),
-            delegation: json!({"type": "client"}),
-        };
+        let mut session = Spelling::new("qwen-audio-3.1-live", "voiced");
         let mut json = |f| serde_json::from_slice(&sent(f, &mut session).expect("respell"));
         frames.iter().map(|f| json(f).expect("JSON")).collect()
     }
@@ -260,10 +262,7 @@ mod tests {
 
     #[test]
     fn a_later_update_names_the_delegation_the_session_named() {
-        let mut session = Spelling {
-            voiced: Some("voiced"),
-            delegation: json!({"type": "client"}),
-        };
+        let mut session = Spelling::new("qwen-audio-3.1-live", "voiced");
         let mut sent = |event: Value| {
             let frame = sent(&Bytes::from(event.to_string()), &mut session).expect("respell");
             serde_json::from_slice::<Value>(&frame).expect("JSON")
@@ -278,10 +277,7 @@ mod tests {
 
     #[test]
     fn a_service_with_its_own_speech_model_is_named_none() {
-        let mut session = Spelling {
-            voiced: None,
-            delegation: json!({"type": "client"}),
-        };
+        let mut session = Spelling::new("qwen-audio-4-live", "voiced");
         let start = json!({"type": "session.start", "session": {"model": OWN_VOICED}});
         let frame = sent(&Bytes::from(start.to_string()), &mut session).expect("respell");
         let update: Value = serde_json::from_slice(&frame).expect("JSON");
@@ -357,5 +353,11 @@ mod tests {
             })
             .collect();
         assert_eq!(told, [(4.0, 0.0), (0.0, 6.0), (1.5, 1.0)]);
+        let unsplit = json!({"type": "session.closed",
+            "usage": {"seconds": 4.0, "paused_seconds": 1.0}});
+        let [Output::Duration(d), _] = &read(&[unsplit])[..] else {
+            panic!("a duration and its event");
+        };
+        assert_eq!((d.audio, d.standby), (3.0, 1.0));
     }
 }

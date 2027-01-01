@@ -40,8 +40,9 @@ impl Provider {
         // Its usage is the session's seconds so far: billed beyond the last.
         // DashScope's also tells the active ones from those in standby.
         let seconds = |key| at(&v, &["usage", key]).and_then(Value::as_f64);
-        if let Some(active) = seconds("active_seconds").or_else(|| seconds("seconds")) {
-            let standby = seconds("paused_seconds").unwrap_or(0.0);
+        let standby = seconds("paused_seconds").unwrap_or(0.0);
+        let unpaused = || seconds("seconds").map(|all| all - standby);
+        if let Some(active) = seconds("active_seconds").or_else(unpaused) {
             let more = SessionDuration::new(
                 (active - self.billed.audio).max(0.0),
                 0.0,
