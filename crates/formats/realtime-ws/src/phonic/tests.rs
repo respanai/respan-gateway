@@ -6,7 +6,8 @@ use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::Decoder;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_realtime::{
-    Audio, AudioFormat, Input, Modality, Output, Purpose, Session, Status, Tool, ToolResult, Turns,
+    Audio, AudioFormat, Input, Modality, Output, Purpose, Session, SessionDuration, Status, Tool,
+    ToolResult, Turns,
 };
 use serde_json::{Value, json};
 
@@ -139,8 +140,8 @@ fn the_seconds_billed_are_the_conversations_from_its_creation() {
     let billed: Vec<f64> = out
         .iter()
         .filter_map(|e| {
-            if let Output::Seconds(s) = e {
-                Some(*s)
+            if let Output::Duration(d) = e {
+                Some(d.audio)
             } else {
                 None
             }
@@ -228,7 +229,7 @@ fn another_formats_session_is_told_as_phonic_tells_it() {
             audio: audio(DEFAULT_FORMAT, 2),
             native: Native::default(),
         },
-        Output::Seconds(1.0),
+        Output::Duration(SessionDuration::audio(1.0)),
         // Told after its last audio: with an empty chunk at its turn's end.
         transcript(" there."),
         Output::ResponseDone {
@@ -359,4 +360,30 @@ fn a_tools_call_ends_the_response_it_is_made_in() {
     );
     // Its own client is told what Phonic said, and nothing made up.
     assert_eq!(heard(&events).expect("written"), server);
+}
+
+#[test]
+fn an_answer_of_json_text_is_a_tool_result_and_goes_back_as_text() {
+    let mut client = input::Client::new(Asked::new(Mutex::new(DEFAULT_FORMAT)));
+    let said = [
+        json!({"type": "tool_call_output", "tool_call_id": "c1", "output": "{\"ok\":true}"}),
+        json!({"type": "tool_call_output", "tool_call_id": "c2", "output": "42"}),
+    ];
+    let events = read(&said, |raw, out| client.read(raw, out));
+    let outputs: Vec<_> = (events.iter())
+        .map(|e| match e {
+            Input::ToolResult(result) => result.output.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(outputs, [r#"{"ok":true}"#, "42"]);
+    // Another format's provider is given them; Phonic, the text it was sent.
+    assert!(
+        events
+            .iter()
+            .all(|e| crate::foreign::admit::<crate::openai::Key>("openai-realtime", e).is_some())
+    );
+    let mut opened = vec![session(|_| {})];
+    opened.extend(events);
+    assert_eq!(sent(None, &opened).expect("written")[1..], said);
 }

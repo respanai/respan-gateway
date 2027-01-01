@@ -4,12 +4,14 @@
 use respan_gateway_core::futures::channel::mpsc;
 use respan_gateway_core::futures::stream::{self, PollNext};
 use respan_gateway_core::futures::{FutureExt, StreamExt, future};
-use respan_gateway_core::{Connection, EventStream, Fault, FaultKind, Native};
+use respan_gateway_core::{Connection, ErrorCode, EventStream, Fault, FaultKind, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::{SEC_WEBSOCKET_PROTOCOL, UPGRADE};
 use respan_gateway_http::http::response::Parts as ResponseHead;
 use respan_gateway_http::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
-use respan_gateway_http::{self as h, ClientIo, Decoder, Encoder, ProviderIo, Reach};
+use respan_gateway_http::{
+    self as h, ClientIo, Decoder, Encoder, FirstFrameAuth, ProviderIo, Reach,
+};
 use respan_gateway_realtime::{Cause, Input, Output};
 use respan_gateway_ws::{CloseCode, ProviderClose, WsTransport};
 
@@ -31,10 +33,12 @@ pub(crate) fn say() -> (Say, Said) {
 
 /// Every spec of the crate: what a client's upgrade request is matched
 /// against.
-pub(crate) const SPECS: [&Spec; 5] = [
+pub(crate) const SPECS: [&Spec; 7] = [
     &crate::openai::SPEC,
     &crate::gemini::SPEC,
+    &crate::interactions::SPEC,
     &crate::mistral::SPEC,
+    &crate::meta::SPEC,
     &crate::live::SPEC,
     &crate::phonic::SPEC,
 ];
@@ -53,6 +57,9 @@ pub(crate) struct Spec {
     /// Whether its sessions transcribe alone: one opened at its path is a
     /// transcription from its connect, whoever provides it.
     pub(crate) transcribes: bool,
+    /// Rewrites the first outgoing frame with the provider's bearer token, if
+    /// the spec authenticates inside its first message.
+    pub(crate) first_frame_auth: Option<FirstFrameAuth>,
 }
 
 impl Spec {
@@ -77,13 +84,16 @@ impl Spec {
     pub(crate) fn reach(&self) -> Reach {
         Reach::Session {
             binary_text: self.binary_text,
+            first_frame_auth: self.first_frame_auth,
         }
     }
 
     /// A transport to its provider at `base_url`, taking binary text if the
     /// spec sends binary frames.
     pub(crate) fn transport(&self, base_url: impl Into<String>) -> Result<WsTransport, Fault> {
-        Ok(WsTransport::new(base_url)?.with_binary_text(self.binary_text))
+        Ok(WsTransport::new(base_url)?
+            .with_binary_text(self.binary_text)
+            .with_first_frame_auth(self.first_frame_auth))
     }
 
     /// A client's session: its frames read by `read`, the provider's events
@@ -245,7 +255,11 @@ impl Encoder<Output> for Told {
         let error = Output::Error {
             cause,
             message: fault.message().to_owned(),
-            native: Native::default(),
+            native: fault
+                .get::<ErrorCode>()
+                .cloned()
+                .map(Native::new)
+                .unwrap_or_default(),
         };
         let mut frames = Vec::new();
         match self.write.encode(&error, &mut frames) {

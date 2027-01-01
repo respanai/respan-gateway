@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 import { initialRealtime, realtimeReducer, type RealtimeState } from "./realtime";
 import type { ServedFormat } from "./api";
 import { servedApis } from "./playground-apis";
-import { geminiLive, mistralRealtime, openaiLive, phonicSts, realtimeApis } from "./realtime-apis";
+import {
+  geminiLive,
+  geminiLiveInteractions,
+  metaRealtime,
+  mistralRealtime,
+  openaiLive,
+  phonicSts,
+  realtimeApis,
+} from "./realtime-apis";
 
 /** The state a session reaches from Gemini Live's `messages`, as the page reads them. */
 function geminiSession(...messages: unknown[]): RealtimeState {
@@ -99,6 +107,53 @@ describe("Gemini Live", () => {
     expect(read({ usageMetadata: { totalTokenCount: 3 } })).toEqual([]);
     const thought = read({ serverContent: { modelTurn: { parts: [{ text: "planning", thought: true }] } } });
     expect(thought.some((e) => e.type === "response.output_text.delta")).toBe(false);
+  });
+});
+
+describe("Gemini Live Interactions", () => {
+  it("opens with interaction.create and streams input.audio.append", () => {
+    const url = new URL(
+      geminiLiveInteractions.url("gemini-live-duplex-1", "sk-1", { protocol: "https:", host: "gw.test" }, "conversation"),
+    );
+    expect([url.pathname, url.searchParams.get("model"), url.searchParams.get("key")]).toEqual([
+      "/v1/interactions/live",
+      "gemini-live-duplex-1",
+      "sk-1",
+    ]);
+    expect(geminiLiveInteractions.opening("gemini-live-duplex-1", "conversation")).toEqual([
+      {
+        event_type: "interaction.create",
+        model: "gemini-live-duplex-1",
+        store: false,
+        generation_config: { audio_config: { input_stream: "audio/pcm;rate=24000" } },
+      },
+    ]);
+    expect(geminiLiveInteractions.audio("AAAA")).toEqual({
+      event_type: "input.audio.append",
+      data: "AAAA",
+    });
+  });
+
+  it("reads transcripts and non-silent audio into lines", () => {
+    const read = geminiLiveInteractions.reader();
+    const state = [
+      { event_type: "output.audio.append", data: "AAAA" },
+      { event_type: "output.transcript.start", transcript_id: "t0", source: "user" },
+      { event_type: "output.transcript.delta", transcript_id: "t0", transcription_type: "final", text: "Hello" },
+      { event_type: "output.transcript.start", transcript_id: "t1", source: "model" },
+      { event_type: "output.transcript.delta", transcript_id: "t1", transcription_type: "interim", text: "Hi" },
+      { event_type: "output.transcript.delta", transcript_id: "t1", transcription_type: "final", text: "Hi there!" },
+      { event_type: "interaction.status_update", status: "idle" },
+    ]
+      .flatMap((m) => read(m))
+      .reduce<RealtimeState>((s, event) => realtimeReducer(s, { type: "event", event }), {
+        ...initialRealtime,
+        phase: "live",
+      });
+    expect(lines(state)).toEqual([
+      { role: "user", text: "Hello", done: false, interrupted: false },
+      { role: "assistant", text: "Hi there!", done: true, interrupted: false },
+    ]);
   });
 });
 
@@ -219,6 +274,67 @@ describe("Mistral Realtime", () => {
     ]);
     expect(read({ type: "error", error: { message: "bad audio", code: 422 } })).toEqual([
       { type: "error", error: { message: "bad audio" } },
+    ]);
+  });
+});
+
+describe("Meta Realtime", () => {
+  it("opens at its path with its model and key in the query and wraps frames", () => {
+    const url = new URL(
+      metaRealtime.url("muse-realtime-voice-1.0", "sk-1", { protocol: "https:", host: "gw.test" }, "conversation"),
+    );
+    expect([url.pathname, url.searchParams.get("model"), url.searchParams.get("key")]).toEqual([
+      "/v1/voice/realtime",
+      "muse-realtime-voice-1.0",
+      "sk-1",
+    ]);
+    expect(metaRealtime.opening("muse-realtime-voice-1.0", "conversation")).toEqual([
+      {
+        model: "muse-realtime-voice-1.0",
+        session: {
+          audio: {
+            input: { format: { type: "audio/pcm", rate: 24000 } },
+            output: { format: { type: "audio/pcm", rate: 24000 } },
+          },
+        },
+      },
+    ]);
+    expect(metaRealtime.audio("AAAA")).toEqual({
+      type: "input_audio_buffer.append",
+      message: { type: "input_audio_buffer.append", audio: "AAAA" },
+    });
+    expect(metaRealtime.cancel).toEqual({
+      type: "response.cancel",
+      message: { type: "response.cancel" },
+    });
+  });
+
+  it("unwraps enveloped events into the conversation reducer", () => {
+    const read = metaRealtime.reader();
+    const live: RealtimeState = { ...initialRealtime, phase: "live" };
+    const state = [
+      { type: "session.created", message: { type: "session.created", session: { id: "s1" } } },
+      { type: "input_audio_buffer.speech_started", message: { type: "input_audio_buffer.speech_started", item_id: "u1" } },
+      {
+        type: "conversation.item.input_audio_transcription.delta",
+        message: { type: "conversation.item.input_audio_transcription.delta", item_id: "u1", delta: "Hi" },
+      },
+      { type: "input_audio_buffer.speech_stopped", message: { type: "input_audio_buffer.speech_stopped", item_id: "u1" } },
+      {
+        type: "response.output_item.added",
+        message: { type: "response.output_item.added", item: { id: "m1", role: "assistant" } },
+      },
+      {
+        type: "response.output_audio_transcript.delta",
+        message: { type: "response.output_audio_transcript.delta", item_id: "m1", delta: "Hello!" },
+      },
+      { type: "response.done", message: { type: "response.done", response: { status: "completed" } } },
+    ]
+      .flatMap((m) => read(m))
+      .reduce<RealtimeState>((st, event) => realtimeReducer(st, { type: "event", event }), live);
+    expect(lines(state)).toEqual([
+      { role: "user", text: "Hi", done: false, interrupted: false },
+      { role: "assistant", text: "Hello!", done: true, interrupted: false },
     ]);
   });
 });

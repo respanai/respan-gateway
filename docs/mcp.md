@@ -74,6 +74,20 @@ reaches tool servers only through it
 With `[plugins.tool_loop]`, the gateway gives the model the MCP servers'
 tools and runs the calls itself, for any chat format and any provider, and
 in realtime sessions too. The client sees one ordinary reply.
+A Responses client also sees in it each call the gateway ran with its
+result, as an `mcp_call` item of the server `respan-gateway`: kept in the
+history it sends back, they are the model's tool calls and results on its
+next turn.
+
+An Anthropic Messages client sees each call the gateway ran and its result
+in that reply as `mcp_tool_use` and `mcp_tool_result` blocks of the server
+`respan-gateway`, which it sends back with its history the same way. These
+blocks are typed only in the beta types of Anthropic's SDKs: a client that
+validates replies strictly reads them with the beta client.
+
+Chat Completions and Gemini have no place for a tool's result, so the
+gateway's tool calls are not returned to their clients: to keep them in the
+history it sends back, a client uses Responses or Anthropic Messages.
 
 ```toml
 [plugins.tool_loop]
@@ -82,9 +96,21 @@ allow = ["github__search_*"]            # Offer only what you would let any clie
 max_steps = 8
 ```
 
+The model sees tools as `<server>__<tool>`, with other characters replaced
+by `_` and names shortened to 64 characters. If distinct tools would have
+the same name, each gets a stable suffix; other names stay as they were.
+`allow`, `deny`, and client tool scopes match these final names. Names are
+assigned before filters or switches hide tools, so those do not change
+which original tool a name calls.
+
 A tool's description and output are untrusted input to the model. Offer
 only tools from servers you trust, and use `deny` to keep destructive ones
 out. A client can opt one request out with `x-respan-tool-loop: off`.
+
+The loop retries a tool call once only if the connection was refused or
+the server rejected its session (`404` or `no_session`). Other failures
+are returned to the model, since the tool may already have run. Tool-list
+requests can be retried after any failure.
 
 ## Turning tools off
 

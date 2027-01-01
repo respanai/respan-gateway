@@ -11,6 +11,7 @@ use respan_gateway_conversation::{
     Block, MediaSource, Message, ResponseFormat, Role, Tool, ToolChoice,
 };
 use respan_gateway_http::bytes::{Bytes, BytesMut};
+use respan_gateway_http::http;
 use respan_gateway_http::{Decoder, Sse};
 use respan_gateway_sse::event_json;
 
@@ -164,18 +165,12 @@ fn a_request_reads_as_the_kind_and_writes_as_it_was() {
     assert_eq!(chat.tools[0].name, "f");
     assert_eq!(
         OpenAiResponses::fields(&chat.native),
-        json!({ "text": { "format": { "strict": true } }, "instructions": true })
-            .as_object()
-            .expect("fields"),
-        "everything is the kind's, but its schema's strict and that it had instructions"
+        json!({ "instructions": true }).as_object().expect("fields"),
+        "everything is the kind's, but that it had instructions"
     );
     assert_eq!(round_trip(&v), v);
     let sent = OpenAiChat.encode_request(&chat).expect("written");
-    assert!(
-        sent["response_format"]["json_schema"]
-            .get("strict")
-            .is_none()
-    );
+    assert_eq!(sent["response_format"]["json_schema"]["strict"], true);
 }
 
 #[test]
@@ -767,6 +762,11 @@ fn a_stream_is_written_as_the_documented_sequence() {
     assert_eq!(done["output"][2]["call_id"], "c1");
     assert_eq!(done["usage"]["input_tokens"], 5);
     assert_eq!(done["usage"]["input_tokens_details"]["cached_tokens"], 2);
+    // No cache write is still written, as the field is required.
+    assert_eq!(
+        done["usage"]["input_tokens_details"]["cache_write_tokens"],
+        0
+    );
     assert_eq!(
         done["usage"]["output_tokens_details"]["reasoning_tokens"],
         1
@@ -895,6 +895,13 @@ fn usage_that_cannot_be_written_is_refused() {
         body["usage"]["input_tokens_details"]["cache_write_tokens"],
         3
     );
+    // None is written as 0, in a body as in a stream, as the field is
+    // required.
+    let body = body_of(&[Output::Usage(Usage::new(5, 1))]).expect("a body");
+    assert_eq!(
+        body["usage"]["input_tokens_details"],
+        json!({ "cached_tokens": 0, "cache_write_tokens": 0 })
+    );
 }
 
 #[test]
@@ -997,6 +1004,41 @@ fn a_chat_tools_strict_is_written_as_responses_own() {
 }
 
 #[test]
+fn a_namespace_is_flattened_for_chat_and_rebuilt_for_responses() {
+    let body = json!({
+        "model": "m",
+        "input": [{ "role": "user", "content": "hi" }],
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__railway",
+            "description": "Railway tools",
+            "tools": [{
+                "type": "function",
+                "name": "get_project",
+                "description": "Get a project",
+                "parameters": { "type": "object" }
+            }]
+        }]
+    });
+    let chat = decode_request(&body);
+    let openai = OpenAiChat.encode_request(&chat).expect("chat");
+    assert_eq!(
+        openai["tools"][0]["function"]["name"],
+        "mcp__railway__get_project"
+    );
+    assert_eq!(round_trip(&body), body);
+
+    let body = json!({
+        "model": "m",
+        "input": [{ "role": "user", "content": "search" }],
+        "tools": [{ "type": "web_search_preview" }]
+    });
+    let chat = decode_request(&body);
+    let openai = OpenAiChat.encode_request(&chat).expect("chat search");
+    assert_eq!(openai["web_search_options"], json!({}));
+}
+
+#[test]
 fn instructions_count_as_the_reader_reads_them() {
     for (body, instructed) in [
         (r#"{"instructions":"Be brief."}"#, true),
@@ -1041,16 +1083,17 @@ fn a_foreign_value_is_dropped_beside_what_it_can_write() {
 
 #[test]
 fn every_named_effort_is_the_kinds_and_written_as_it_came() {
-    for name in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+    for name in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
         let v = json!({ "model": "m", "input": [{ "role": "user", "content": "hi" }],
             "reasoning": { "effort": name } });
         let chat = decode_request(&v);
         assert!(chat.native.is_empty(), "{name}");
         assert_eq!(round_trip(&v), v, "{name}");
         let sent = OpenAiChat.encode_request(&chat).map(Value::from);
+        let nearest = if name == "max" { "xhigh" } else { name };
         assert_eq!(
             sent.ok().map(|v| v["reasoning_effort"].clone()),
-            Some(json!(name))
+            Some(json!(nearest))
         );
     }
 }
@@ -1192,4 +1235,568 @@ fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
             (read, _) => panic!("{said}: {read:?}"),
         }
     }
+}
+
+/// A request as Codex sends one: a function, a namespace of an MCP server's
+/// functions, and a call of one of them in its history.
+fn codex_request() -> Value {
+    json!({
+        "model": "m",
+        "input": [
+            { "role": "user", "content": "ship it" },
+            { "type": "function_call", "call_id": "c0", "name": "deploy", "namespace": "mcp__railway", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "c0", "output": "ok" },
+        ],
+        "tools": [
+            { "type": "function", "name": "shell", "strict": false, "parameters": { "type": "object" } },
+            { "type": "namespace", "name": "mcp__railway", "description": "Railway", "tools": [
+                { "type": "function", "name": "deploy", "description": "Deploys", "strict": false,
+                  "parameters": { "type": "object" } },
+            ] },
+            { "type": "web_search" },
+        ],
+    })
+}
+
+/// What a Responses client that sent `request` is answered, from `replies`.
+fn answer(request: &Value, replies: &[Output]) -> Bytes {
+    let request = http::Request::post("/v1/responses").body(Bytes::from(request.to_string()));
+    let request = request.expect("a request");
+    let answer = OpenAiResponses.encode_response(&request, replies);
+    answer.expect("an answer").into_body()
+}
+
+/// A Chat Completions answer that calls each of `names`.
+fn chat_calls(names: &[&str]) -> Vec<Output> {
+    let calls: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            json!({ "id": format!("c{i}"), "type": "function",
+                    "function": { "name": name, "arguments": "{}" } })
+        })
+        .collect();
+    let body = json!({
+        "id": "chatcmpl-1", "object": "chat.completion", "model": "m",
+        "choices": [{ "index": 0, "finish_reason": "tool_calls",
+                      "message": { "role": "assistant", "content": null, "tool_calls": calls } }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 },
+    });
+    let mut out = Vec::new();
+    OpenAiChat
+        .decode_body(&body, &mut out)
+        .expect("a Chat answer");
+    out
+}
+
+fn named(item: &Value) -> (&Value, &Value) {
+    (&item["name"], &item["namespace"])
+}
+
+#[test]
+fn a_namespaces_functions_are_offered_and_called_by_their_joined_names() {
+    let chat = decode_request(&codex_request());
+    let sent = OpenAiChat.encode_request(&chat).expect("a Chat request");
+    let names: Vec<&Value> = sent["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|t| &t["function"]["name"])
+        .collect();
+    assert_eq!(names, [&json!("shell"), &json!("mcp__railway__deploy")]);
+    assert_eq!(sent["tools"][1]["function"]["description"], "Deploys");
+    let call = &sent["messages"][1]["tool_calls"][0]["function"];
+    assert_eq!(call["name"], "mcp__railway__deploy");
+}
+
+#[test]
+fn a_namespaced_request_goes_back_to_responses_as_it_came() {
+    let v = codex_request();
+    let chat = decode_request(&v);
+    let Content::ToolCall { name, .. } = &chat.messages[1].content[0] else {
+        panic!("a call");
+    };
+    assert_eq!(name, "mcp__railway__deploy");
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn a_call_of_a_namespaces_function_is_answered_with_its_namespace() {
+    let replies = chat_calls(&["mcp__railway__deploy", "mcp__railway__destroy", "shell"]);
+    let body = answer(&codex_request(), &replies);
+    let body: Value = serde_json::from_slice(&body).expect("a body");
+    let output = body["output"].as_array().expect("output");
+    let names: Vec<_> = output.iter().map(named).collect();
+    let none = &Value::Null;
+    assert_eq!(
+        names,
+        [
+            (&json!("deploy"), &json!("mcp__railway")),
+            (&json!("mcp__railway__destroy"), none),
+            (&json!("shell"), none),
+        ]
+    );
+}
+
+#[test]
+fn a_streamed_call_of_a_namespaces_function_is_answered_with_its_namespace() {
+    let replies = chat_calls(&["mcp__railway__deploy", "shell"]);
+    let mut request = codex_request();
+    request["stream"] = true.into();
+    let body = answer(&request, &replies);
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let events: Vec<Value> = text
+        .split("\n\n")
+        .filter_map(|e| event_json(e.as_bytes()))
+        .collect();
+    let items = |kind: &str| -> Vec<&Value> {
+        let of = |e: &&Value| e["type"] == kind;
+        events.iter().filter(of).map(|e| &e["item"]).collect()
+    };
+    let none = &Value::Null;
+    let expected = [
+        (&json!("deploy"), &json!("mcp__railway")),
+        (&json!("shell"), none),
+    ];
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        let names: Vec<_> = items(kind).into_iter().map(named).collect();
+        assert_eq!(names, expected, "{kind}");
+    }
+    let completed = events.iter().find(|e| e["type"] == "response.completed");
+    let output = &completed.expect("completed")["response"]["output"];
+    let names: Vec<_> = output
+        .as_array()
+        .expect("output")
+        .iter()
+        .map(named)
+        .collect();
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn a_namespaced_name_another_tool_has_is_not_read() {
+    let v = json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [
+            { "type": "function", "name": "mcp__railway__deploy", "parameters": { "type": "object" } },
+            { "type": "namespace", "name": "mcp__railway", "tools": [
+                { "type": "function", "name": "deploy", "parameters": { "type": "object" } },
+                { "type": "function", "name": "status", "parameters": { "type": "object" } },
+            ] },
+        ],
+    });
+    let chat = decode_request(&v);
+    let names: Vec<&str> = chat.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["mcp__railway__deploy", "mcp__railway__status"]);
+    assert_eq!(chat.tools[0].parameters, json!({ "type": "object" }));
+    let replies = chat_calls(&["mcp__railway__deploy", "mcp__railway__status"]);
+    let body: Value = serde_json::from_slice(&answer(&v, &replies)).expect("a body");
+    let output = body["output"].as_array().expect("output");
+    let names: Vec<_> = output.iter().map(named).collect();
+    assert_eq!(
+        names,
+        [
+            (&json!("mcp__railway__deploy"), &Value::Null),
+            (&json!("status"), &json!("mcp__railway")),
+        ]
+    );
+}
+
+#[test]
+fn of_two_namespaces_whose_names_join_alike_the_longer_ones_is_read() {
+    let tool = |name: &str| json!({ "type": "function", "name": name, "parameters": {} });
+    let v = json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [
+            { "type": "namespace", "name": "mcp", "tools": [tool("railway__deploy")] },
+            { "type": "namespace", "name": "mcp__railway", "tools": [tool("deploy")] },
+        ],
+    });
+    let chat = decode_request(&v);
+    let names: Vec<&str> = chat.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["mcp__railway__deploy"]);
+    let body = answer(&v, &chat_calls(&["mcp__railway__deploy"]));
+    let body: Value = serde_json::from_slice(&body).expect("a body");
+    assert_eq!(
+        named(&body["output"][0]),
+        (&json!("deploy"), &json!("mcp__railway"))
+    );
+}
+
+/// A reply in which the gateway ran two calls, the second failing, between
+/// two texts.
+fn ran_reply() -> Vec<Output> {
+    let ran = |block: u32, id: &str, arguments: &str, answer: &str, is_error| {
+        let call = Block::GatewayCall {
+            id: id.into(),
+            name: "gh__search".into(),
+        };
+        let result = Block::ToolResult {
+            id: id.into(),
+            is_error,
+        };
+        [
+            Output::block_start(block, call),
+            Output::arguments(block, arguments),
+            Output::block_end(block),
+            Output::block_start(block + 1, result),
+            Output::result(block + 1, answer),
+            Output::block_end(block + 1),
+        ]
+    };
+    let text = |block: u32, text: &str| {
+        [
+            Output::block_start(block, Block::Text),
+            Output::text(block, text),
+            Output::block_end(block),
+        ]
+    };
+    let mut events = vec![Output::start("resp_1", "m")];
+    events.extend(text(0, "Looking."));
+    events.extend(ran(1, "call_1", "{\"q\":\"rust\"}", "found rust", false));
+    events.extend(ran(3, "call_2", "{}", "no access", true));
+    events.extend(text(5, "Done."));
+    events.extend([
+        Output::usage(Usage::new(5, 2)),
+        Output::finished(Finish::Stop),
+    ]);
+    events
+}
+
+/// The `mcp_call` item of a call the gateway ran.
+fn ran_item(id: &str, arguments: &str, output: Value, error: Value, status: &str) -> Value {
+    json!({ "id": id, "type": "mcp_call", "status": status, "server_label": "respan-gateway",
+        "name": "gh__search", "arguments": arguments, "output": output, "error": error })
+}
+
+#[test]
+fn a_call_the_gateway_ran_is_an_mcp_call_item_with_its_result() {
+    let replies = ran_reply();
+    let found = ran_item(
+        "call_1",
+        "{\"q\":\"rust\"}",
+        json!("found rust"),
+        Value::Null,
+        "completed",
+    );
+    // A failure is the spec's error object, as a tool's execution error.
+    let error = json!({ "type": "mcp_tool_execution_error",
+        "content": [{ "type": "text", "text": "no access" }] });
+    let failed = ran_item("call_2", "{}", Value::Null, error, "failed");
+    let body = body_of(&replies).expect("a body");
+    let output = body["output"].as_array().cloned().unwrap_or_default();
+    assert_eq!(output.len(), 4);
+    assert_eq!((&output[1], &output[2]), (&found, &failed));
+    let events = stream_of(&replies).expect("a stream");
+    let message = [
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+    ];
+    let call = |ended| {
+        [
+            "response.output_item.added",
+            "response.mcp_call_arguments.delta",
+            "response.mcp_call_arguments.done",
+            "response.mcp_call.in_progress",
+            ended,
+            "response.output_item.done",
+        ]
+    };
+    let mut expected = vec!["response.created", "response.in_progress"];
+    expected.extend(message);
+    expected.extend(call("response.mcp_call.completed"));
+    expected.extend(call("response.mcp_call.failed"));
+    expected.extend(message);
+    expected.push("response.completed");
+    assert_eq!(types(&events), expected);
+    // The call opens running, says its arguments, and ends with its result.
+    let running = ran_item("call_1", "", Value::Null, Value::Null, "in_progress");
+    assert_eq!(events[8]["item"], running);
+    assert_eq!(
+        (
+            &events[9]["item_id"],
+            &events[9]["output_index"],
+            &events[9]["delta"]
+        ),
+        (&json!("call_1"), &json!(1), &json!("{\"q\":\"rust\"}"))
+    );
+    assert_eq!(events[10]["arguments"], "{\"q\":\"rust\"}");
+    assert_eq!(events[12]["item_id"], "call_1");
+    assert_eq!(events[13]["item"], found);
+    assert_eq!(events[19]["item"], failed);
+    assert_eq!(events[26]["response"]["output"], json!(output));
+}
+
+#[test]
+fn a_history_with_the_gateways_calls_reads_as_its_tool_turns() {
+    let output = body_of(&ran_reply()).expect("a body")["output"].clone();
+    let mut input = vec![json!({ "role": "user", "content": "find rust" })];
+    input.extend(output.as_array().cloned().unwrap_or_default());
+    input.push(json!({ "role": "user", "content": "thanks" }));
+    let v = json!({ "model": "m", "input": input });
+    let chat = decode_request(&v);
+    let roles: Vec<Role> = chat.messages.iter().map(|m| m.role.clone()).collect();
+    use Role::{Assistant, User};
+    assert_eq!(
+        roles,
+        [User, Assistant, User, Assistant, User, Assistant, User]
+    );
+    let steps: Vec<&Content> = (chat.messages.iter().flat_map(|m| &m.content))
+        .filter(|c| matches!(c, Content::ToolCall { .. } | Content::ToolResult { .. }))
+        .collect();
+    let answer = |id: &str, text: &str, is_error| {
+        Content::tool_result(id, vec![Content::from(text)], is_error)
+    };
+    assert_eq!(
+        steps,
+        [
+            &Content::tool_call("call_1", "gh__search", "{\"q\":\"rust\"}"),
+            &answer("call_1", "found rust", false),
+            &Content::tool_call("call_2", "gh__search", "{}"),
+            &answer("call_2", "no access", true),
+        ]
+    );
+    // The model is sent them as its own tool turns: in Responses, its
+    // function calls and their outputs.
+    let sent = round_trip(&v);
+    let kinds: Vec<&str> = (sent["input"].as_array().into_iter().flatten())
+        .map(|item| item["type"].as_str().unwrap_or("message"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "message",
+            "message",
+            "function_call",
+            "function_call_output",
+            "function_call",
+            "function_call_output",
+            "message",
+            "message",
+        ]
+    );
+    assert_eq!(sent["input"][5]["output"], "Error: no access");
+    let anthropic = AnthropicMessages.encode_request(&chat).expect("written");
+    assert_eq!(
+        anthropic["messages"][2]["content"],
+        json!([{ "type": "tool_result", "tool_use_id": "call_1", "content": "found rust" }])
+    );
+}
+
+#[test]
+fn a_failed_calls_error_reads_back_in_each_form_the_spec_has() {
+    let call = |error: Value| {
+        let item = json!({ "id": "call_1", "type": "mcp_call", "server_label": "respan-gateway",
+            "name": "gh__search", "arguments": "{}", "output": null, "error": error });
+        let chat = decode_request(&json!({ "model": "m", "input": [item] }));
+        chat.messages[1].content.clone()
+    };
+    let failed = |text: &str| {
+        vec![Content::tool_result(
+            "call_1",
+            vec![Content::from(text)],
+            true,
+        )]
+    };
+    let execution = json!({ "type": "mcp_tool_execution_error",
+        "content": [{ "type": "text", "text": "no " }, { "type": "text", "text": "access" }] });
+    assert_eq!(call(execution), failed("no \naccess"));
+    let execution = json!({ "type": "mcp_tool_execution_error", "content": "no access" });
+    assert_eq!(call(execution), failed("no access"));
+    for kind in ["mcp_protocol_error", "http_error"] {
+        let error = json!({ "type": kind, "code": 500, "message": "down" });
+        assert_eq!(call(error), failed("down"));
+    }
+    assert_eq!(call(json!("no access")), failed("no access"));
+}
+
+#[test]
+fn another_servers_mcp_call_stays_an_item() {
+    let item = json!({ "id": "mcp_1", "type": "mcp_call", "status": "completed",
+        "server_label": "deepwiki", "name": "ask", "arguments": "{}", "output": "42", "error": null });
+    let v = json!({ "model": "m", "input": [{ "role": "user", "content": "hi" }, item] });
+    assert_eq!(round_trip(&v), v);
+    let sent = AnthropicMessages
+        .encode_request(&decode_request(&v))
+        .expect("written");
+    assert_eq!(
+        sent["messages"],
+        json!([{ "role": "user", "content": "hi" }])
+    );
+}
+
+#[test]
+fn a_conversation_reads_a_call_the_gateway_ran_back_by_its_id() {
+    let output = body_of(&ran_reply()).expect("a body")["output"].clone();
+    let items = output.as_array().cloned().unwrap_or_default();
+    let messages = conversations::messages(&items).expect("read");
+    let ids: Vec<&str> = (messages.iter().flat_map(|m| &m.content))
+        .filter_map(|c| match c {
+            Content::ToolCall { id, .. } | Content::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["call_1", "call_1", "call_2", "call_2"]);
+}
+
+#[test]
+fn namespace_description_is_stored_once_in_request_native() {
+    let tool = |name: &str| json!({ "type": "function", "name": name, "parameters": {} });
+    let body = json!({
+        "model": "m",
+        "input": [{ "role": "user", "content": "hi" }],
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__railway",
+            "description": "Large server instructions",
+            "tools": [tool("deploy"), tool("status"), tool("logs")],
+        }],
+    });
+    let chat = decode_request(&body);
+    assert_eq!(chat.tools.len(), 3);
+    for t in &chat.tools {
+        assert!(
+            OpenAiResponses::fields(&t.native)
+                .get("namespace_description")
+                .is_none()
+        );
+    }
+    let back = round_trip(&body);
+    assert_eq!(back, body);
+    let sent = OpenAiChat.encode_request(&chat).expect("chat");
+    assert!(sent.get("namespace_descriptions").is_none());
+}
+
+#[test]
+fn a_custom_tool_in_a_namespace_survives_for_responses() {
+    let body = json!({
+        "model": "m",
+        "input": [{ "role": "user", "content": "hi" }],
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__tools",
+            "tools": [
+                { "type": "function", "name": "run", "parameters": {} },
+                { "type": "custom", "name": "shell_custom", "format": { "type": "text" } },
+            ],
+        }],
+    });
+    let chat = decode_request(&body);
+    let chat_req = OpenAiChat.encode_request(&chat).expect("chat");
+    assert_eq!(chat_req["tools"][0]["function"]["name"], "mcp__tools__run");
+    assert_eq!(round_trip(&body), body);
+}
+
+#[test]
+fn an_already_namespaced_tool_call_keeps_its_namespace() {
+    let request = json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [{
+            "type": "namespace",
+            "name": "a",
+            "tools": [{ "type": "function", "name": "b", "parameters": {} }],
+        }],
+    });
+    let fields = OpenAiResponses::native(Map::from_iter([("namespace".into(), "mcp".into())]));
+    let replies = vec![
+        Output::start("r1", "m"),
+        Output::block_fields(0, fields),
+        Output::block_start(
+            0,
+            Block::ToolCall {
+                id: "c1".into(),
+                name: "a__b".into(),
+            },
+        ),
+        Output::arguments(0, "{}"),
+        Output::block_end(0),
+        Output::finished(Finish::ToolUse),
+    ];
+    let body: Value = serde_json::from_slice(&answer(&request, &replies)).expect("a body");
+    assert_eq!(named(&body["output"][0]), (&json!("a__b"), &json!("mcp")));
+}
+
+#[test]
+fn only_a_model_with_reasoning_is_asked_for_it_encrypted() {
+    for (model, takes) in [
+        ("gpt-3.5-turbo", false),
+        ("gpt-4o-mini", false),
+        ("GPT-4o", false),
+        ("gpt-4.1-mini", false),
+        ("gpt-4.1-nano-2025-04-14", false),
+        ("gpt-5", true),
+        ("gpt-5-mini", true),
+        ("gpt-5.4-mini", true),
+        ("o4-mini", true),
+        ("o3", true),
+        ("claude-sonnet-4-5", true),
+        ("", true),
+    ] {
+        let mut v = Map::new();
+        v.insert("model".into(), model.into());
+        OpenAiResponses::translated(&Input::default(), &mut v);
+        let asked = v.get("include") == Some(&json!(["reasoning.encrypted_content"]));
+        assert_eq!(asked, takes, "{model}: {v:?}");
+        assert_eq!(v.get("store"), Some(&json!(false)), "{model}");
+    }
+}
+
+#[test]
+fn an_ask_for_encrypted_reasoning_a_plugin_added_is_written_only_to_a_model_with_reasoning() {
+    let encrypted = json!("reasoning.encrypted_content");
+    let written = |model: &str, original: Value, include: Value| {
+        let mut v = Map::new();
+        v.insert("model".into(), model.into());
+        v.insert("include".into(), include);
+        OpenAiResponses::respell(&original, &mut v);
+        v.remove("include")
+    };
+    let both = json!(["file_search_call.results", encrypted]);
+    // What a plugin added is not written to a model that refuses it.
+    assert_eq!(written("gpt-4o-mini", json!({}), json!([encrypted])), None);
+    assert_eq!(
+        written(
+            "gpt-4o-mini",
+            json!({"include": ["file_search_call.results"]}),
+            both.clone()
+        ),
+        Some(json!(["file_search_call.results"]))
+    );
+    assert_eq!(
+        written("gpt-4o-mini", json!({"include": []}), json!([encrypted])),
+        None
+    );
+    // What the client asked is, whatever its model.
+    assert_eq!(
+        written("gpt-4o-mini", json!({"include": [encrypted]}), both.clone()),
+        Some(both)
+    );
+    // A model with reasoning is asked.
+    for model in ["gpt-5", "o4-mini", ""] {
+        assert_eq!(
+            written(model, json!({}), json!([encrypted])),
+            Some(json!([encrypted])),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn a_streamed_response_that_was_cancelled_is_an_error() {
+    let mut decoder = ResponsesDecoder::default();
+    let mut out = Vec::new();
+    let event = Bytes::from_static(
+        br#"data: {"type":"response.cancelled","response":{"id":"r1","status":"cancelled"}}"#,
+    );
+    let err = decoder
+        .event(event, &mut out)
+        .expect_err("cancelled must fail");
+    assert!(err.message().contains("cancelled"), "{err}");
 }
