@@ -2,6 +2,7 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { createContext, useContext, useMemo } from "react";
 import { api, type Overview, type RequestRecord } from "@/lib/api";
 import { queryKeys } from "@/hooks/queries";
+import { outcomeOf } from "@/lib/requests";
 import { bucketByMinute, type Bucket } from "@/lib/series";
 
 /** How fresh the request list is: streamed, polled, or not yet known. */
@@ -38,8 +39,8 @@ export function upsertRecord(list: RequestRecord[], record: RequestRecord, limit
 
 /**
  * Folds a freshly fetched list into the cached one. The stream may have
- * updated records while the fetch was in flight, so a finished record
- * (status set) is never replaced by an unfinished one, and records the fetch
+ * updated records while the fetch was in flight, so a record with a status
+ * or error is never replaced by a pending one, and records the fetch
  * did not see yet are kept.
  */
 export function mergeRecords(
@@ -50,7 +51,7 @@ export function mergeRecords(
   const byId = new Map(fetched.map((r) => [r.id, r]));
   for (const c of cached) {
     const f = byId.get(c.id);
-    if (!f || (f.status === null && c.status !== null)) byId.set(c.id, c);
+    if (!f || (outcomeOf(f) === "pending" && outcomeOf(c) !== "pending")) byId.set(c.id, c);
   }
   return [...byId.values()]
     .sort((a, b) => (a.started_at < b.started_at ? 1 : a.started_at > b.started_at ? -1 : 0))
