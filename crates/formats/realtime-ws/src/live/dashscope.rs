@@ -3,7 +3,7 @@
 
 use respan_gateway_core::{Connection, Fault, Format, Provider};
 use respan_gateway_http::bytes::Bytes;
-use respan_gateway_http::{Connect, ProviderIo, Reach, Upstream};
+use respan_gateway_http::{Connect, Encoder, ProviderIo, Reach, Upstream};
 use respan_gateway_realtime::{AudioFormat, Input, Output};
 use respan_gateway_ws::WsTransport;
 use serde_json::{Map, Value, json};
@@ -43,7 +43,9 @@ const VOICE: &[&str] = &["audio", "output", "voice"];
 ///
 /// It hears PCM at 16 kHz, which the user's audio is converted to, and
 /// speaks it at 24 kHz; a session names neither format to it. Its usage,
-/// the session's seconds so far, is [`Output::Duration`] beyond the last.
+/// the session's seconds so far, is [`Output::Duration`] beyond the last;
+/// the last of it comes with its `session.closed`, so a session whose
+/// inputs end is asked to close.
 /// The defaults it says at connect, before the session is started, are
 /// not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,23 +107,42 @@ impl Format<ProviderIo, Output, Input> for DashScopeLive {
             )
         })?;
         let query = spec::model_query(&service);
-        let mut session = Spelling::new(&service, self.voiced);
+        let session = Spelling::new(&service, self.voiced);
         let (say, said) = spec::say();
-        let mut provider = input::Provider::new(Some(service), say).hearing(HEARD);
-        let write = Box::new(move |event: &Input, out: &mut Vec<Bytes>| {
-            let start = out.len();
-            provider.write(event, out)?;
-            for frame in out.iter_mut().skip(start) {
-                *frame = sent(frame, &mut session)?;
-            }
-            Ok(())
-        });
+        let provider = input::Provider::new(Some(service), say).hearing(HEARD);
+        let write = Box::new(Writer { provider, session });
         let mut reader = output::Provider::new();
         let read = move |raw: Bytes, out: &mut Vec<Output>| match heard(&raw)? {
             Some(frame) => reader.read(frame, out),
             None => Ok(()),
         };
         Ok(SPEC.provider(io, Some(query), write, Box::new(read), Some(said)))
+    }
+}
+
+/// The client's events as DashScope's frames, and at their end, the
+/// session's close.
+struct Writer {
+    provider: input::Provider,
+    session: Spelling,
+}
+
+impl Encoder<Input> for Writer {
+    fn encode(&mut self, event: &Input, out: &mut Vec<Bytes>) -> Result<(), Fault> {
+        let start = out.len();
+        self.provider.write(event, out)?;
+        for frame in out.iter_mut().skip(start) {
+            *frame = sent(frame, &mut self.session)?;
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Bytes>) -> Result<(), Fault> {
+        if end.is_ok() && self.session.is_open {
+            let close = json!({"type": "session.close", "event_id": "close"});
+            out.push(json::frame(&close)?);
+        }
+        end
     }
 }
 
@@ -160,6 +181,8 @@ struct Spelling {
     /// The delegation the session last named, the client's own until it
     /// names one: every update says it again.
     delegation: Value,
+    /// Whether it was started, and not yet asked to close.
+    is_open: bool,
 }
 
 impl Spelling {
@@ -168,6 +191,7 @@ impl Spelling {
         Self {
             voiced: (service != OWN_VOICED).then_some(voiced),
             delegation: json!({"type": "client"}),
+            is_open: false,
         }
     }
 
@@ -176,9 +200,13 @@ impl Spelling {
     /// and no audio format.
     fn respell(&mut self, event: &mut Map<String, Value>) {
         let kind = event.get("type").and_then(Value::as_str);
+        if kind == Some("session.close") {
+            self.is_open = false;
+        }
         if !matches!(kind, Some("session.start" | "session.update")) {
             return;
         }
+        self.is_open = true;
         event.insert("type".into(), "session.update".into());
         // It refuses an update with no id.
         event.entry("event_id").or_insert_with(|| "session".into());
@@ -214,16 +242,37 @@ mod tests {
     use super::*;
     use respan_gateway_realtime::{Audio, Session};
 
+    fn writer() -> Writer {
+        let service = "qwen-audio-3.1-live";
+        Writer {
+            provider: input::Provider::new(Some(service.into()), spec::say().0).hearing(HEARD),
+            session: Spelling::new(service, "voiced"),
+        }
+    }
+
+    fn json_of(frames: &[Bytes]) -> Vec<Value> {
+        let json = |f: &Bytes| serde_json::from_slice(f).expect("JSON");
+        frames.iter().map(json).collect()
+    }
+
     fn written(events: &[Input]) -> Vec<Value> {
-        let mut provider =
-            input::Provider::new(Some("qwen-audio-3.1-live".into()), spec::say().0).hearing(HEARD);
+        let mut writer = writer();
         let mut frames = Vec::new();
         for event in events {
-            provider.write(event, &mut frames).expect("write");
+            writer.encode(event, &mut frames).expect("write");
         }
-        let mut session = Spelling::new("qwen-audio-3.1-live", "voiced");
-        let mut json = |f| serde_json::from_slice(&sent(f, &mut session).expect("respell"));
-        frames.iter().map(|f| json(f).expect("JSON")).collect()
+        json_of(&frames)
+    }
+
+    /// What is sent once the inputs, `events`, end `end`.
+    fn closing(events: &[Input], end: Result<(), Fault>) -> Vec<Value> {
+        let mut writer = writer();
+        for event in events {
+            writer.encode(event, &mut Vec::new()).expect("write");
+        }
+        let mut frames = Vec::new();
+        let _ = writer.end(end, &mut frames);
+        json_of(&frames)
     }
 
     fn read(frames: &[Value]) -> Vec<Output> {
@@ -257,6 +306,25 @@ mod tests {
                     "delegation": {"type": "client"}
                 }})
             ]
+        );
+    }
+
+    #[test]
+    fn a_session_whose_inputs_end_is_asked_to_close_once() {
+        let started = Input::Session(session());
+        let close = json!({"type": "session.close", "event_id": "close"});
+        assert_eq!(closing(std::slice::from_ref(&started), Ok(())), [close]);
+
+        let mut inputs = Vec::new();
+        let asked = Bytes::from_static(br#"{"type": "session.close"}"#);
+        input::Client::new().read(asked, &mut inputs).expect("read");
+        inputs.insert(0, started.clone());
+        assert_eq!(closing(&inputs, Ok(())), [Value::Null; 0]);
+
+        assert_eq!(closing(&[], Ok(())), [Value::Null; 0]);
+        assert_eq!(
+            closing(&[started], Err(Fault::abandoned())),
+            [Value::Null; 0]
         );
     }
 
