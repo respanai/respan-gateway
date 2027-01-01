@@ -4,7 +4,9 @@
 `previous_response_id` work when it is translated to a provider that keeps
 nothing (Anthropic, Gemini, Chat Completions): each response is given an id
 the gateway mints (`resp_…`) and kept as its turn, beside the response it
-followed, and a follow-up naming it is sent the whole conversation. A
+followed, and a follow-up naming it is sent the whole conversation. The
+calls the gateway ran in a response (a tool loop's) are kept in its turn as
+the tool calls and results they were, as its client would send them back. A
 request that says `store: false` is not kept; OpenAI's own Responses keep
 theirs.
 
@@ -25,8 +27,9 @@ conversation's `GET`, `POST` and `DELETE`, and its items' list, `POST`,
 A Responses request naming a `conversation` (its id, or `{"id": ..}`) is
 sent its items before its input, whatever the provider, OpenAI's own
 included, which is sent the items rather than the id and asked for its
-reasoning encrypted; once its response ended well, its input and output
-items are added to the conversation, unless it says `store: false`, which
+reasoning encrypted (unless its model is a GPT before GPT-5, which has no
+reasoning and refuses the ask); once its response ended well, its input and
+output items are added to the conversation, unless it says `store: false`, which
 reads the conversation and adds nothing, as OpenAI's does. A request naming
 a `previous_response_id` too is refused, as OpenAI refuses it. What it is
 told is read, and refused, as OpenAI reads it: each item's id is the

@@ -5,14 +5,18 @@
 pub mod azure;
 pub mod baseten;
 pub mod bedrock;
+pub mod bfl;
 pub mod cerebras;
 pub mod cloudflare;
 pub mod concentrate;
 pub mod deepinfra;
+pub mod deeprelay;
 pub mod deepseek;
+pub mod elevenlabs;
 pub mod empiriolabs;
 pub mod fireworks;
 pub mod groq;
+pub mod ideogram;
 pub mod minimax;
 pub mod mistral;
 pub mod morph;
@@ -21,10 +25,14 @@ pub mod perplexity;
 pub mod phonic;
 pub mod primeintellect;
 pub mod qwen;
+pub mod runway;
 pub mod stepfun;
+pub mod subquadratic;
 pub mod together;
+pub mod vidu;
 pub mod vllm;
 pub mod xai;
+pub mod zai;
 
 use respan_gateway_conversation::{Media, MediaSource};
 use respan_gateway_conversation_http::fields::media_url;
@@ -60,6 +68,14 @@ pub const ALL: &[&Vendor] = &[
     &baseten::VENDOR,
     &concentrate::VENDOR,
     &primeintellect::VENDOR,
+    &zai::VENDOR,
+    &deeprelay::VENDOR,
+    &bfl::VENDOR,
+    &elevenlabs::VENDOR,
+    &vidu::VENDOR,
+    &runway::VENDOR,
+    &ideogram::VENDOR,
+    &subquadratic::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,

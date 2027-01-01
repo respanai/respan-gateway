@@ -5,21 +5,26 @@ use super::{read::read_media, write::write_media};
 use crate::Schema;
 use crate::responses::OpenAiResponses;
 use crate::schema::{
-    Own, decode_tools, each_tool, edit_native, effort_for, effort_name, merge_fields, only,
-    parse_effort, read_search, rest_of, set, take_strict, untranslatable, write_search,
+    Own, allowed_choice, decode_tools, each_tool, edit_native, effort_for, effort_name,
+    location_value, no_such_tool, only, parse_effort, provided_fields, rest_of, search_of, set,
+    take_location, take_strict, take_strings, untranslatable,
 };
 use respan_gateway_conversation::{
-    Content, Input, ProviderTool, Reasoning, ResponseFormat, Tool, ToolChoice,
+    Content, Effort, Input, ProviderTool, Reasoning, ResponseFormat, Tool, ToolChoice,
 };
 use respan_gateway_core::Fault;
 use serde_json::{Map, Value, json};
 
 // -------------------------------------------------------------------- tools
 
+/// Request-native map of namespace name to description, stored once rather than
+/// per function tool.
+pub(in crate::responses) const NAMESPACE_DESCRIPTIONS: &str = "namespace_descriptions";
+
 /// Function tools, the choice and whether calls may be parallel, as the
 /// kind's.
 pub(in crate::responses) fn read_tools(v: &Value, chat: &mut Input) {
-    let tools = each_tool(&v["tools"], function_tool, web_search);
+    let tools = each_tool(&expanded_tools(&v["tools"]), function_tool, provided);
     let choice = match &v["tool_choice"] {
         Value::Null => Some(None),
         choice => read_choice(choice).map(Some),
@@ -30,6 +35,97 @@ pub(in crate::responses) fn read_tools(v: &Value, chat: &mut Input) {
     };
     let keys = ["tools", "tool_choice", "parallel_tool_calls"];
     decode_tools::<OpenAiResponses>(chat, tools, choice, parallel, keys);
+    let mut descriptions = Map::new();
+    for tool in v["tools"].as_array().into_iter().flatten() {
+        if tool["type"] == "namespace"
+            && let (Some(name), Some(desc)) = (tool["name"].as_str(), tool["description"].as_str())
+        {
+            descriptions.insert(name.to_owned(), desc.into());
+        }
+    }
+    if !descriptions.is_empty() {
+        edit_native::<OpenAiResponses, _>(&mut chat.native, |f| {
+            f.insert(NAMESPACE_DESCRIPTIONS.into(), descriptions.into());
+        });
+    }
+}
+
+/// Expand Responses namespaces into qualified function names for formats that
+/// have no namespace container. The metadata lets this format rebuild them.
+fn expanded_tools(tools: &Value) -> Value {
+    let Some(tools) = tools.as_array() else {
+        return tools.clone();
+    };
+    let mut expanded: Vec<Value> = Vec::new();
+    for tool in tools {
+        if tool["type"] != "namespace" {
+            expanded.push(tool.clone());
+            continue;
+        }
+        let Some(namespace) = tool["name"].as_str() else {
+            continue;
+        };
+        for function in tool["tools"].as_array().into_iter().flatten() {
+            if function["type"] != "function" {
+                expanded.push(function.clone());
+                continue;
+            }
+            let Some(name) = function["name"].as_str() else {
+                continue;
+            };
+            let joined = format!("{namespace}__{name}");
+            if tools
+                .iter()
+                .any(|other| other["type"] != "namespace" && other["name"] == joined)
+            {
+                continue;
+            }
+            let mut function = function.clone();
+            function["name"] = joined.as_str().into();
+            function["namespace"] = namespace.into();
+            if let Some(existing) = expanded.iter_mut().find(|other| other["name"] == joined) {
+                if existing["namespace"]
+                    .as_str()
+                    .is_some_and(|old| old.len() < namespace.len())
+                {
+                    *existing = function;
+                }
+            } else {
+                expanded.push(function);
+            }
+        }
+    }
+    expanded.into()
+}
+
+/// The original namespace and tool name for a qualified function offered by
+/// this request. A top-level function with the same name takes precedence.
+pub(in crate::responses) fn split<'a>(tools: &'a Value, name: &str) -> Option<(&'a str, &'a str)> {
+    let tools = tools.as_array()?;
+    if tools
+        .iter()
+        .any(|tool| tool["type"] != "namespace" && tool["name"] == name)
+    {
+        return None;
+    }
+    tools
+        .iter()
+        .filter(|group| group["type"] == "namespace")
+        .filter_map(|group| {
+            let namespace = group["name"].as_str()?;
+            let own = group["tools"]
+                .as_array()?
+                .iter()
+                .filter_map(|tool| {
+                    let tool_name = tool["name"]
+                        .as_str()
+                        .filter(|_| tool["type"] == "function")?;
+                    (format!("{namespace}__{tool_name}") == name).then_some(tool_name)
+                })
+                .next()?;
+            Some((namespace, own))
+        })
+        .max_by_key(|(namespace, _)| namespace.len())
 }
 
 fn function_tool(tool: &Value) -> Option<Tool> {
@@ -50,12 +146,39 @@ fn function_tool(tool: &Value) -> Option<Tool> {
     Some(kind)
 }
 
-/// A web search tool, of any dated or preview `type`.
-fn web_search(tool: &Value) -> Option<ProviderTool> {
+/// A web search tool, of any dated or preview `type`, or the code
+/// interpreter.
+fn provided(tool: &Value) -> Option<ProviderTool> {
     let kind = tool["type"].as_str()?;
+    if kind == "code_interpreter" {
+        let native = OpenAiResponses::native(rest_of(tool, &[]));
+        return Some(ProviderTool::CodeExecution { native });
+    }
     let search = kind == "web_search" || kind.starts_with("web_search_");
-    (search && kind != "web_search_call")
-        .then(|| read_search::<OpenAiResponses>(rest_of(tool, &[])))
+    if !search || kind == "web_search_call" {
+        return None;
+    }
+    let mut fields = rest_of(tool, &[]);
+    let mut allowed = Vec::new();
+    if let Some(Value::Object(filters)) = fields.get_mut("filters") {
+        allowed = take_strings(filters, "allowed_domains");
+        if filters.is_empty() {
+            fields.shift_remove("filters");
+        }
+    }
+    let location = take_location(&mut fields, false);
+    Some(search_of::<OpenAiResponses>(
+        allowed,
+        Vec::new(),
+        location,
+        fields,
+    ))
+}
+
+/// The name of a function an `allowed_tools` choice lists.
+fn allowed_function(t: &Value) -> Option<&str> {
+    let named = t["type"] == "function" && only(t, &["type", "name"]);
+    named.then(|| t["name"].as_str())?
 }
 
 fn read_choice(choice: &Value) -> Option<ToolChoice> {
@@ -69,6 +192,10 @@ fn read_choice(choice: &Value) -> Option<ToolChoice> {
         choice if choice["type"] == "function" && only(choice, &["type", "name"]) => {
             ToolChoice::Tool(choice["name"].as_str()?.into())
         }
+        choice if choice["type"] == "allowed_tools" => {
+            let fields = rest_of(choice, &["type"]).into();
+            allowed_choice(&fields, allowed_function)?
+        }
         _ => return None,
     })
 }
@@ -79,9 +206,15 @@ pub(in crate::responses) fn write_tools(
     v: &mut Map<String, Value>,
 ) -> Result<(), Fault> {
     let tool = |t: &Tool| {
+        let mut native = OpenAiResponses::fields(&t.native).clone();
+        let name = native
+            .get("namespace")
+            .and_then(Value::as_str)
+            .and_then(|namespace| t.name.strip_prefix(namespace)?.strip_prefix("__"))
+            .unwrap_or(&t.name);
         let mut tool = Map::new();
         tool.insert("type".into(), "function".into());
-        tool.insert("name".into(), t.name.as_str().into());
+        tool.insert("name".into(), name.into());
         if let Some(text) = &t.description {
             tool.insert("description".into(), text.as_str().into());
         }
@@ -89,14 +222,78 @@ pub(in crate::responses) fn write_tools(
         if let Some(strict) = t.strict {
             tool.insert("strict".into(), strict.into());
         }
-        tool.extend(OpenAiResponses::fields(&t.native).clone());
+        native.shift_remove("namespace");
+        tool.extend(native);
         Value::Object(tool)
     };
-    let mut tools: Vec<Value> = chat.tools.iter().map(tool).collect();
+    let descriptions = OpenAiResponses::fields(&chat.native)
+        .get(NAMESPACE_DESCRIPTIONS)
+        .and_then(Value::as_object);
+    let mut tools = Vec::new();
+    let mut namespaces: Vec<(String, Option<String>, Vec<Value>)> = Vec::new();
+    for (t, value) in chat.tools.iter().zip(chat.tools.iter().map(tool)) {
+        let native = OpenAiResponses::fields(&t.native);
+        let Some(namespace) = native.get("namespace").and_then(Value::as_str) else {
+            tools.push(value);
+            continue;
+        };
+        if let Some((_, _, functions)) =
+            namespaces.iter_mut().find(|(name, _, _)| name == namespace)
+        {
+            functions.push(value);
+        } else {
+            let description = descriptions
+                .and_then(|d| d.get(namespace))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            namespaces.push((namespace.to_owned(), description, vec![value]));
+        }
+    }
+    tools.extend(
+        namespaces
+            .into_iter()
+            .map(|(name, description, functions)| {
+                let mut namespace = Map::from_iter([
+                    ("type".into(), "namespace".into()),
+                    ("name".into(), name.into()),
+                    ("tools".into(), functions.into()),
+                ]);
+                if let Some(description) = description {
+                    namespace.insert("description".into(), description.into());
+                }
+                namespace.into()
+            }),
+    );
     for provided in &chat.provider_tools {
-        let mut search = Map::from_iter([("type".into(), "web_search".into())]);
-        search.extend(write_search::<OpenAiResponses>(provided)?);
-        tools.push(search.into());
+        let mut search = match provided {
+            ProviderTool::WebSearch { .. } => json!({ "type": "web_search" }),
+            // A container of OpenAI's choosing, unless the request names its own.
+            ProviderTool::CodeExecution { .. } => {
+                json!({ "type": "code_interpreter", "container": { "type": "auto" } })
+            }
+            _ => return Err(no_such_tool()),
+        };
+        let Some(search) = search.as_object_mut() else {
+            continue;
+        };
+        // WARN: a search's blocked domains have no field here; dropped.
+        if let ProviderTool::WebSearch {
+            allowed_domains,
+            user_location,
+            ..
+        } = provided
+        {
+            if !allowed_domains.is_empty() {
+                search.insert(
+                    "filters".into(),
+                    json!({ "allowed_domains": allowed_domains }),
+                );
+            }
+            let location = user_location.as_ref().map(|l| location_value(l, false));
+            set(search, "user_location", location);
+        }
+        search.extend(provided_fields::<OpenAiResponses>(provided)?);
+        tools.push(std::mem::take(search).into());
     }
     set(v, "tools", (!tools.is_empty()).then(|| tools.into()));
     let choice = match &chat.options.tool_choice {
@@ -105,6 +302,14 @@ pub(in crate::responses) fn write_tools(
         Some(ToolChoice::None) => Some("none".into()),
         Some(ToolChoice::Required) => Some("required".into()),
         Some(ToolChoice::Tool(name)) => Some(json!({ "type": "function", "name": name })),
+        Some(ToolChoice::Allowed { names, required }) => {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({ "type": "function", "name": n }))
+                .collect();
+            let mode = if *required { "required" } else { "auto" };
+            Some(json!({ "type": "allowed_tools", "mode": mode, "tools": tools }))
+        }
         Some(_) => return Err(untranslatable("a tool choice this format has no form for")),
     };
     set(v, "tool_choice", choice);
@@ -139,6 +344,7 @@ pub(in crate::responses) fn read_format(v: &Value, input: &mut Input) {
                 name: raw["name"].as_str().unwrap_or("response").into(),
                 description: raw["description"].as_str().map(str::to_owned),
                 schema: raw["schema"].clone(),
+                strict: raw["strict"].as_bool(),
             })
         }
         _ => None,
@@ -151,11 +357,7 @@ pub(in crate::responses) fn read_format(v: &Value, input: &mut Input) {
         let Some(Value::Object(text)) = native.get_mut("text") else {
             return;
         };
-        // Its `strict` is Responses' own, which only Responses writes back.
-        match raw.get("strict") {
-            Some(strict) => _ = text.insert("format".into(), json!({ "strict": strict })),
-            None => _ = text.shift_remove("format"),
-        }
+        text.shift_remove("format");
         if text.is_empty() {
             native.shift_remove("text");
         }
@@ -175,26 +377,20 @@ pub(in crate::responses) fn write_format(input: &Input, out: &mut Map<String, Va
             name,
             description,
             schema,
+            strict,
         }) => {
             let mut spec = json!({ "type": "json_schema", "name": name, "schema": schema });
             if let Some(description) = description {
                 spec["description"] = description.as_str().into();
             }
-            if let Some(Value::Object(own)) = text.get("format") {
-                merge_fields(&mut spec, own);
+            if let Some(strict) = strict {
+                spec["strict"] = (*strict).into();
             }
             Some(spec)
         }
     };
-    if let Some(text) = text.as_object_mut() {
-        match format {
-            Some(format) => _ = text.insert("format".into(), format),
-            // A `strict` alone, of a format no longer asked for.
-            None if text.get("format").is_some_and(|f| f["type"].is_null()) => {
-                _ = text.shift_remove("format")
-            }
-            None => {}
-        }
+    if let (Some(text), Some(format)) = (text.as_object_mut(), format) {
+        text.insert("format".into(), format);
     }
     let empty = text.as_object().is_none_or(Map::is_empty);
     set(out, "text", (!empty).then_some(text));
@@ -223,11 +419,12 @@ pub(in crate::responses) fn read_reasoning(input: &mut Input) {
         let Some(Value::Object(config)) = native.get_mut("reasoning") else {
             return;
         };
-        if let Some(effort) = config
-            .get("effort")
-            .and_then(Value::as_str)
-            .and_then(parse_effort)
-        {
+        let effort = config.get("effort").and_then(Value::as_str);
+        let effort = match effort {
+            Some("max") => Some(Effort::Max),
+            effort => effort.and_then(parse_effort),
+        };
+        if let Some(effort) = effort {
             config.shift_remove("effort");
             r.effort = Some(effort);
         }
