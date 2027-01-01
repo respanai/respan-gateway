@@ -30,6 +30,11 @@ apply.
 pnpm lint && pnpm typecheck && pnpm test && pnpm build
 ```
 
+On the Models page, **Price by unit** ranks token-priced models
+by the typical input and output token price, then duration-only models by
+their per-second rate, with unpriced models last. These rates have different
+units and are not compared directly.
+
 ## How the binary serves it
 
 `pnpm build` writes `dist/` (not committed). The gateway embeds `dist/` at

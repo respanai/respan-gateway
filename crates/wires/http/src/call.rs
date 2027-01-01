@@ -14,10 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The most bytes of one message by default, a client's request or a
-/// provider's answer held at once: 32 MiB, the largest request the vendors'
-/// JSON APIs take (Anthropic's Messages API), so nothing a vendor would take
-/// is refused, and an answer may be as large as a request.
-pub const MAX_BODY: usize = 32 << 20;
+/// provider's answer held at once: 128 MiB, large enough for vendor JSON
+/// requests and inline base64 image or media responses.
+pub const MAX_BODY: usize = 128 << 20;
 
 /// How long reaching a provider may take by default: TCP and TLS to a
 /// reachable host take well under a second, and 10 s spans TCP's first

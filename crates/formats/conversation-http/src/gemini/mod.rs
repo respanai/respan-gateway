@@ -11,6 +11,10 @@
 //!
 //! # Requests
 //!
+//! A field is read in JSON's spelling (`systemInstruction`) and in the API's
+//! own (`system_instruction`), as Gemini does. One the kind has no form for
+//! goes back in the spelling it came in.
+//!
 //! `contents` are messages (`user`; `model` is the assistant), their parts
 //! the kind's: `text`, a `thought` part as reasoning, `inlineData` and
 //! `fileData` as an image, audio or document by their MIME type,
@@ -24,8 +28,8 @@
 //! `systemInstruction` is a leading system message; `tools` are the function
 //! declarations, their `parameters` (or `parametersJsonSchema`) JSON Schema;
 //! `toolConfig` gives the tool choice;
-//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, stop
-//! sequences, structured output (`responseMimeType` with a schema) and
+//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, `seed`,
+//! stop sequences, structured output (`responseMimeType` with a schema) and
 //! `thinkingConfig`: `thinkingLevel` is an effort, `thinkingBudget` a token
 //! budget (`0` is off), `includeThoughts` the summary. A `thinkingBudget`
 //! beside a `thinkingLevel`, or a dynamic one (`-1`), stays native.
@@ -40,11 +44,13 @@
 //! and a later system message is a user's; a request for several
 //! candidates is refused.
 //!
-//! A Gemini 3 model refuses a function call in the history that has no
-//! `thoughtSignature`, as a call made in another format has none: written
-//! for one, the first call of each `model` content without a signature of
-//! its own takes Google's placeholder ([`SIGNATURE_PLACEHOLDER`]), as Gemini
-//! signs only the first of a turn's parallel calls. A model before Gemini 3
+//! A Gemini 3 or later model refuses a function call in the current turn
+//! that has no `thoughtSignature`, as a call made in another format has
+//! none: written for one, the first call of each run of calls in a `model`
+//! content of the current turn, without a signature of its own, takes
+//! Google's placeholder ([`SIGNATURE_PLACEHOLDER`]). Gemini signs only the
+//! first of parallel calls, but again a call after text. Earlier turns go
+//! as they are, as the placeholder costs quality. A model before Gemini 3
 //! takes none.
 //!
 //! # Responses as events
@@ -80,6 +86,7 @@
 
 mod decode;
 mod encode;
+mod names;
 mod request;
 #[cfg(test)]
 mod tests;
@@ -100,8 +107,9 @@ use std::marker::PhantomData;
 
 use decode::GeminiDecoder;
 use encode::{EventStream, JsonArray, ResponseFields, part_of};
+use names::{field, field_at};
 use request::{
-    effort_thinking, read_config, read_messages, read_tools, sign_calls, split_system,
+    effort_thinking, fit_call, read_config, read_messages, read_tools, sign_calls, split_system,
     write_config, write_messages, write_tools,
 };
 pub use request::{media_part, needs_signatures};
@@ -248,9 +256,12 @@ impl Format<ProviderIo, Output, Input> for GeminiGenerate {
 const KNOWN: &[&str] = &[
     "contents",
     "systemInstruction",
+    "system_instruction",
     "tools",
     "toolConfig",
+    "tool_config",
     "generationConfig",
+    "generation_config",
     "model",
 ];
 
@@ -370,11 +381,20 @@ impl Schema for GeminiGenerate {
 
     fn decode_json(&self, v: &Value) -> Result<Input, Fault> {
         let mut chat = Input::default();
-        let rest = crate::schema::unsupported_fields(v, KNOWN, &[]);
+        let mut rest = crate::schema::unsupported_fields(v, KNOWN, &[]);
+        names::respell(&mut rest, &["serviceTier"]);
         chat.native = GeminiGenerate::native(rest);
         read_messages(v, &mut chat)?;
         read_tools(v, &mut chat);
         read_config(v, &mut chat);
+        // Gemini's tiers, by OpenAI's names, as the kind says them.
+        let tier = |t: &Value| match t.as_str()? {
+            "standard" => Some("default".to_owned()),
+            tier @ ("flex" | "priority") => Some(tier.to_owned()),
+            _ => None,
+        };
+        chat.options.service_tier =
+            crate::schema::take_native::<Self, _>(&mut chat.native, "serviceTier", tier);
         Ok(chat)
     }
 
@@ -391,6 +411,13 @@ impl Schema for GeminiGenerate {
         v.insert("contents".into(), contents.into());
         write_tools(chat, &mut v)?;
         write_config(chat, &mut v)?;
+        // WARN: a tier Gemini has no name for, such as `auto` or `scale`, is dropped.
+        let tier = match chat.options.service_tier.as_deref() {
+            Some("default") => Some("standard"),
+            Some(tier @ ("flex" | "priority")) => Some(tier),
+            _ => None,
+        };
+        set(&mut v, "serviceTier", tier.map(Into::into));
         Ok(v)
     }
 
@@ -451,9 +478,83 @@ impl Schema for GeminiGenerate {
     }
 
     /// A client of another format names its reasoning by an effort: Gemini
-    /// thinks as its model does for it (`effort_thinking`).
+    /// thinks as its model does for it (`effort_thinking`), and is sent only
+    /// what it takes (`fit_call`).
     fn translated(input: &Input, v: &mut Map<String, Value>) {
-        effort_thinking(input.model.as_deref().unwrap_or_default(), v);
+        let model = input.model.as_deref().unwrap_or_default();
+        effort_thinking(model, v);
+        fit_call(model, v);
+    }
+
+    /// Preserve native Gemini fields that encoding normalizes: the exact
+    /// spelling of `thinkingLevel` when it matches case-insensitively,
+    /// `responseMimeType: "text/plain"`, `responseSchema`, and tool
+    /// `functionDeclarations[].parameters` when untouched by translation.
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        let config_of = |path: &[&str]| field_at(field(original, "generationConfig")?, path);
+        if let Some(original_level) =
+            config_of(&["thinkingConfig", "thinkingLevel"]).and_then(Value::as_str)
+            && let Some(thinking) = v
+                .get_mut("generationConfig")
+                .and_then(|c| c.get_mut("thinkingConfig"))
+                .and_then(Value::as_object_mut)
+            && thinking
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .is_some_and(|level| level.eq_ignore_ascii_case(original_level))
+        {
+            thinking.insert("thinkingLevel".into(), original_level.into());
+        }
+        if config_of(&["responseMimeType"]) == Some(&json!("text/plain")) {
+            let config = v.entry("generationConfig").or_insert_with(|| json!({}));
+            if let Some(config) = config.as_object_mut() {
+                config
+                    .entry("responseMimeType")
+                    .or_insert_with(|| "text/plain".into());
+            }
+        }
+        if let Some(orig_schema) = config_of(&["responseSchema"])
+            && let Some(config) = v.get_mut("generationConfig").and_then(Value::as_object_mut)
+            && config.get("responseJsonSchema") == Some(&request::json_schema(orig_schema))
+        {
+            config.shift_remove("responseJsonSchema");
+            config.insert("responseSchema".into(), orig_schema.clone());
+        }
+        if let (Some(orig_tools), Some(tools)) = (
+            original.get("tools").and_then(Value::as_array),
+            v.get_mut("tools").and_then(Value::as_array_mut),
+        ) {
+            let orig_params = |name: &str| {
+                orig_tools
+                    .iter()
+                    .filter_map(|t| field(t, "functionDeclarations").and_then(Value::as_array))
+                    .flatten()
+                    .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+                    .and_then(|d| d.get("parameters"))
+            };
+            for decl in tools
+                .iter_mut()
+                .filter_map(|t| {
+                    t.get_mut("functionDeclarations")
+                        .and_then(Value::as_array_mut)
+                })
+                .flatten()
+            {
+                let Some(decl) = decl.as_object_mut() else {
+                    continue;
+                };
+                let Some(name) = decl.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(orig) = orig_params(name) else {
+                    continue;
+                };
+                if decl.get("parametersJsonSchema") == Some(&request::json_schema(orig)) {
+                    decl.shift_remove("parametersJsonSchema");
+                    decl.insert("parameters".into(), orig.clone());
+                }
+            }
+        }
     }
 
     fn error_body(fault: &Fault) -> Value {

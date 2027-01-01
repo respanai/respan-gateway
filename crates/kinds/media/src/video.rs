@@ -92,8 +92,18 @@ pub struct Create {
     pub seconds: Option<u32>,
     /// Its size, width by height, such as `1280x720`.
     pub size: Option<String>,
+    /// Its shape alone, as a width to a height, such as `16:9`.
+    pub aspect_ratio: Option<String>,
+    /// Its size as the provider's named tier, such as `720p`.
+    pub resolution: Option<String>,
     /// An image to start from.
     pub reference: Option<Media>,
+    /// Whether it has a soundtrack made with it.
+    pub generate_audio: Option<bool>,
+    /// What to leave out of the video.
+    pub negative_prompt: Option<String>,
+    /// A number that makes a draw repeat.
+    pub seed: Option<i64>,
     /// The request's fields the kind has no place for.
     pub native: Native,
 }

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::rewrite::{by_name, by_uri, merge_capabilities, reply, told};
 use super::session::{Inner, Opened, Session};
-use super::{Outputs, VERSIONS, message};
+use super::{Outputs, SEP, VERSIONS, message};
 use respan_gateway_plugin_tool_loop::ToolScope;
 
 type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
@@ -174,6 +174,7 @@ impl Run {
         let session = self.session(&input)?;
         let mut streams: Vec<Outputs> = Vec::new();
         for server in &self.inner.servers {
+            let whole = self.whole(server);
             let Some(opened) = session.opened(server).await else {
                 continue;
             };
@@ -188,7 +189,7 @@ impl Run {
             let told = outputs
                 .take_while(|o| future::ready(o.is_ok()))
                 .filter_map(move |o| {
-                    let output = o.ok().and_then(|o| told(&server, o));
+                    let output = o.ok().and_then(|o| told(&server, whole, o));
                     future::ready(output.map(Ok))
                 });
             streams.push(told.boxed());
@@ -253,6 +254,14 @@ impl Run {
 }
 
 impl Run {
+    /// Whether the client may use what `server` has besides tools: its
+    /// prompts, resources and log. A key limited to some tools may where
+    /// its limit takes in every tool of the server.
+    pub(super) fn whole(&self, server: &str) -> bool {
+        let scope = self.scope.as_ref();
+        scope.is_none_or(|s| s.offers_all(&format!("{server}{SEP}")))
+    }
+
     /// Whether the client may be offered, and may call, the tool `tool` of
     /// `server`, named `name` (`{server}__{tool}`): within `allow` and
     /// `deny` and its key's scope, and not switched off.

@@ -9,6 +9,7 @@ export type Kind =
   | "speech"
   | "embedding"
   | "decision"
+  | "segmentation"
   | "video"
   | "mcp"
   | "passthrough";
@@ -76,6 +77,19 @@ export interface Provider {
   requests: number;
   errors: number;
   avg_latency_ms: number | null;
+}
+
+/** What `GET /ui/api/clients` answers for one client key. */
+export interface ClientUsage {
+  /** The key's name, as the config's `client_keys` names it. */
+  name: string;
+  requests: number;
+  errors: number;
+  avg_latency_ms: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  /** Total cost in US dollars; present when `prices:` is configured. */
+  cost_usd?: number;
 }
 
 /** An MCP server the gateway fronts, served to clients at `endpoint`. */
@@ -152,6 +166,8 @@ export interface Price {
   cached_input?: number;
   /** Of each input token written to a cache. */
   cache_write?: number;
+  /** Of each input token written to a cache for the longer lifetime. */
+  cache_write_long?: number;
   /** Per second of audio, for a model billed by its length. */
   per_second?: number;
 }
@@ -441,6 +457,8 @@ export const api = {
   overview: (signal?: AbortSignal) => getJson<Overview>("/ui/api/overview", signal),
   providers: (signal?: AbortSignal) =>
     getJson<{ providers: Provider[] }>("/ui/api/providers", signal).then((r) => r.providers),
+  clients: (signal?: AbortSignal) =>
+    getJson<{ clients: ClientUsage[] }>("/ui/api/clients", signal).then((r) => r.clients),
   mcpOverview: (signal?: AbortSignal) => getJson<McpOverview>("/ui/api/mcp", signal),
   mcpTools: (name: string, refresh: boolean, signal?: AbortSignal) =>
     getJson<McpTools>(`/ui/api/mcp/${encodeURIComponent(name)}/tools${refresh ? "?refresh=true" : ""}`, signal),
