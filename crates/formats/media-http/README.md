@@ -77,7 +77,8 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   or more for a list relayed as written), each at its own `index`, in any
   order; a count that differs, an index twice or one past the inputs is a
   provider fault. Vectors in the same answer must have the same number of
-  components after decoding.
+  components after decoding. Empty vectors, as a JSON array or base64,
+  are refused as provider faults.
 - An embedding vector with a non-finite component, including a JSON number
   outside the range of `f32`, is refused as an unreadable provider response
   instead of being rewritten with JSON `null` components.
