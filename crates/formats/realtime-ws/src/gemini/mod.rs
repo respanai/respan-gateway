@@ -50,6 +50,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: None,
     binary_text: true,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// Gemini Live: a `GET` upgrade to a path ending in the Live API's endpoint,

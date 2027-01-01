@@ -18,25 +18,38 @@ use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
 use respan_gateway_http::http::{self, request::Parts as RequestHead};
 use respan_gateway_http::path::{escape, set_path};
 use respan_gateway_http::{Connect, Decoder, Encoder, ProviderIo, Upstream, Whole};
-use respan_gateway_media::embedding::{Embedding, Input, Item, Output, Start};
+use respan_gateway_media::embedding::{Embedding, Input, InputType, Item, Output, Start};
 use serde_json::{Value, json};
 
-use crate::edge::{bind_provider, sends};
+use crate::edge::{bind_provider, float_vector, sends};
+use std::sync::{Arc, OnceLock};
 
 const NAME: &str = "bedrock-embeddings";
 /// The header Bedrock counts a call's input tokens in.
 const INPUT_TOKENS: &str = "x-amzn-bedrock-input-token-count";
-/// What Cohere embeds every text as: a stored document.
+/// What Cohere embeds every text as if the request says none: a stored
+/// document.
 const SEARCH_DOCUMENT: &str = "search_document";
+
+/// Cohere's name of an input type.
+fn cohere_type(input_type: InputType) -> &'static str {
+    match input_type {
+        InputType::Query => "search_query",
+        InputType::Classification => "classification",
+        InputType::Clustering => "clustering",
+        _ => SEARCH_DOCUMENT,
+    }
+}
 
 /// Amazon Bedrock's InvokeModel for embeddings, `POST /model/{model}/invoke`:
 /// Cohere Embed (`cohere.embed-*`) and Amazon Titan Embeddings
 /// (`amazon.titan-embed-text-*`, the texts of `amazon.titan-embed-image-v1`),
 /// an inference profile's id (`us.cohere.embed-v4:0`) as it is.
 ///
-/// Cohere embeds every text in one call, as a `search_document`: a client's
-/// `input_type` is another format's native field, so it is dropped; v4
-/// takes `dimensions` as `output_dimension`. Titan embeds one text per call,
+/// Cohere embeds every text in one call, as a `search_document` unless the
+/// request's `input_type` says another (`query` is a `search_query`); v4
+/// takes `dimensions` as `output_dimension`. Titan has no input type, so
+/// one is dropped. Titan embeds one text per call,
 /// so a request of several is refused; v2 and Multimodal take `dimensions`.
 /// Vectors are asked for as floats. Usage is the input tokens Bedrock
 /// counts: Titan's `inputTextTokenCount`, else the
@@ -100,11 +113,26 @@ impl Format<ProviderIo, Output, Input> for BedrockEmbeddings {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(bind_provider(io, NAME, post, |head, call| {
-            let tokens = head.headers.get(INPUT_TOKENS).and_then(|v| v.to_str().ok());
-            let tokens = tokens.and_then(|n| n.parse::<u64>().ok());
-            Some(read_response(model_of(call.uri()), tokens))
-        }))
+        // How many vectors the call asks for: one a text.
+        let asked = Arc::new(OnceLock::new());
+        let seen = Arc::clone(&asked);
+        Ok(bind_provider(
+            io,
+            NAME,
+            move |head, input: &Input| {
+                _ = seen.set(input.items.len());
+                post(head, input)
+            },
+            move |head, call| {
+                let tokens = head.headers.get(INPUT_TOKENS).and_then(|v| v.to_str().ok());
+                let tokens = tokens.and_then(|n| n.parse::<u64>().ok());
+                Some(read_response(
+                    model_of(call.uri()),
+                    tokens,
+                    asked.get().copied(),
+                ))
+            },
+        ))
     }
 }
 
@@ -130,7 +158,7 @@ fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
         Family::Cohere { v4 } => {
             let mut v = json!({
                 "texts": texts,
-                "input_type": SEARCH_DOCUMENT,
+                "input_type": input.input_type.map_or(SEARCH_DOCUMENT, cohere_type),
                 "embedding_types": ["float"],
             });
             match (dimensions, v4) {
@@ -170,9 +198,13 @@ fn model_of(uri: &http::Uri) -> Option<String> {
     Some(percent_decode_str(model).decode_utf8_lossy().into_owned())
 }
 
-/// The decoder of an answer to a call of `model`, its input tokens as the
-/// header counts them.
-fn read_response(model: Option<String>, tokens: Option<u64>) -> Box<dyn Decoder<Output>> {
+/// The decoder of an answer to a call of `model` for `asked` vectors, if
+/// known, its input tokens as the header counts them.
+fn read_response(
+    model: Option<String>,
+    tokens: Option<u64>,
+    asked: Option<usize>,
+) -> Box<dyn Decoder<Output>> {
     Box::new(Whole::new(move |raw: Bytes, out: &mut Vec<Output>| {
         let v: Value = serde_json::from_slice(&raw)
             .map_err(|_| Fault::upstream("Bedrock's answer is not JSON"))?;
@@ -186,13 +218,14 @@ fn read_response(model: Option<String>, tokens: Option<u64>) -> Box<dyn Decoder<
         if vectors.is_empty() {
             return Err(Fault::upstream("Bedrock's answer holds no vector"));
         }
+        if let Some(asked) = asked.filter(|&asked| asked != vectors.len()) {
+            let held = vectors.len();
+            let what = format!("Bedrock's answer holds {held} vectors for {asked} texts");
+            return Err(Fault::upstream(what));
+        }
         out.push(Output::Start(Start::new(model.clone())));
         for (at, vector) in vectors.into_iter().enumerate() {
-            let numbers = vector.as_array().into_iter().flatten();
-            let vector = numbers
-                .map(|n| n.as_f64().map(|n| n as f32))
-                .collect::<Option<_>>();
-            let vector = vector.ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
+            let vector = float_vector(vector)?;
             out.push(Output::Embedding(Embedding::new(at as u32, vector)));
         }
         let counted = v["inputTextTokenCount"].as_u64().or(tokens);
@@ -204,7 +237,7 @@ fn read_response(model: Option<String>, tokens: Option<u64>) -> Box<dyn Decoder<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use respan_gateway_core::Native;
+    use respan_gateway_core::{FaultKind, Native};
 
     fn call(
         model: &str,
@@ -243,6 +276,11 @@ mod tests {
         );
         let (_, body) = call("cohere.embed-english-v3", &["a"], |_| {}).expect("a call");
         assert_eq!(body["input_type"], SEARCH_DOCUMENT);
+        let (_, body) = call("cohere.embed-english-v3", &["a"], |i| {
+            i.input_type = Some(InputType::Query);
+        })
+        .expect("a call");
+        assert_eq!(body["input_type"], "search_query");
         assert!(
             call("cohere.embed-english-v3", &["a"], |i| i.dimensions =
                 Some(8))
@@ -286,13 +324,24 @@ mod tests {
     }
 
     fn read(model: &str, tokens: Option<u64>, answer: Value) -> Vec<Output> {
-        let mut decoder = read_response(Some(model.into()), tokens);
+        let mut decoder = read_response(Some(model.into()), tokens, None);
         let mut out = Vec::new();
         decoder
             .decode(answer.to_string().into(), &mut out)
             .expect("read");
         decoder.end(Ok(()), &mut out).expect("ended");
         out
+    }
+
+    #[test]
+    fn an_answer_of_another_count_of_vectors_than_texts_is_refused() {
+        let mut decoder = read_response(Some("cohere.embed-v4:0".into()), None, Some(2));
+        let mut out = Vec::new();
+        let answer = json!({ "embeddings": { "float": [[0.5]] }, "texts": ["a", "b"] });
+        let read = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out));
+        assert!(read.is_err_and(|f| f.message().contains("1 vectors for 2 texts")));
     }
 
     #[test]
@@ -328,5 +377,44 @@ mod tests {
             .parse()
             .expect("a path");
         assert_eq!(model_of(&uri).as_deref(), Some("us.cohere.embed-v4:0"));
+    }
+
+    #[test]
+    fn json_vectors_outside_f32_range_are_refused() {
+        let decode = |model: &str, answer: Value| -> Result<Vec<Output>, Fault> {
+            let mut decoder = read_response(Some(model.into()), None, None);
+            let mut out = Vec::new();
+            decoder.decode(answer.to_string().into(), &mut out)?;
+            decoder.end(Ok(()), &mut out)?;
+            Ok(out)
+        };
+        for number in [1e100, -1e100] {
+            let cohere = decode(
+                "cohere.embed-v4:0",
+                json!({ "embeddings": { "float": [[number]] } }),
+            );
+            assert!(cohere.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+            let titan = decode(
+                "amazon.titan-embed-text-v2:0",
+                json!({ "embedding": [number] }),
+            );
+            assert!(titan.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+        let finite = [
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+        let events = decode(
+            "amazon.titan-embed-text-v2:0",
+            json!({ "embedding": crate::edge::floats(&finite) }),
+        )
+        .expect("finite vector");
+        assert_eq!(
+            events[1],
+            Output::Embedding(Embedding::new(0, finite.to_vec()))
+        );
     }
 }
