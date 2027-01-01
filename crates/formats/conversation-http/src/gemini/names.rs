@@ -46,11 +46,10 @@ pub(super) fn remainder(v: &Value, known: &[&str]) -> Map<String, Value> {
 /// Give each of `names` that `fields` has JSON's spelling.
 pub(super) fn respell(fields: &mut Map<String, Value>, names: &[&str]) {
     for camel in names {
-        if fields.get(*camel).is_some_and(|v| !v.is_null()) {
-            continue;
-        }
         let snake = fields.keys().find(|k| is_snake(k, camel)).cloned();
-        if let Some(value) = snake.and_then(|k| fields.shift_remove(&k)) {
+        if let Some(value) = snake.and_then(|k| fields.shift_remove(&k))
+            && !fields.get(*camel).is_some_and(|v| !v.is_null())
+        {
             fields.insert((*camel).into(), value);
         }
     }

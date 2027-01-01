@@ -190,7 +190,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
             let said = Content::from(response["response"].to_string());
             let mut part = Content::tool_result(id, vec![said], false);
             if let Content::ToolResult { native, .. } = &mut part {
-                *native = part_fields(&["functionResponse"]);
+                *native = part_fields(&["functionResponse", SIGNATURE]);
             }
             part
         }
@@ -220,7 +220,7 @@ fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
             (mime, MediaSource::Url(uri.into()), &["mimeType", "fileUri"])
         }
     };
-    let mut fields = remainder(p, &[which]);
+    let mut fields = remainder(p, &[which, SIGNATURE]);
     respell(&mut fields, &["mediaResolution"]);
     let nested = remainder(data, known);
     if !nested.is_empty() {
@@ -528,9 +528,15 @@ pub(super) fn json_schema(schema: &Value) -> Value {
         Value::Object(fields) => {
             let mut out = Map::new();
             for (key, value) in fields {
+                if SCHEMA_FIELDS
+                    .iter()
+                    .any(|name| key != *name && is_field(key, name) && fields.contains_key(*name))
+                {
+                    continue;
+                }
                 let key = SCHEMA_FIELDS
                     .iter()
-                    .find(|name| is_field(key, name) && !fields.contains_key(**name))
+                    .find(|name| is_field(key, name))
                     .map_or(key.as_str(), |name| *name);
                 match key {
                     "type" if value.is_string() => {

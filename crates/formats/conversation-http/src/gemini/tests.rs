@@ -364,6 +364,35 @@ fn a_call_signed_in_the_apis_own_spelling_is_not_signed_again() {
 }
 
 #[test]
+fn signed_media_and_dual_spellings_do_not_duplicate_fields() {
+    let body = json!({
+        "contents": [{ "role": "model", "parts": [{
+            "inline_data": { "mime_type": "image/png", "data": "aGk=" },
+            "thought_signature": "sig",
+        }] }],
+        "tools": [{ "functionDeclarations": [{
+            "name": "f",
+            "parameters": { "type": "object", "maxLength": 5, "max_length": 9 },
+        }] }],
+        "generationConfig": { "maxOutputTokens": 50, "max_output_tokens": 99 },
+    });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let written = GeminiGenerate.encode_request(&input).expect("a request");
+    let part = &written["contents"][0]["parts"][0];
+    assert_eq!(part["thoughtSignature"], "sig");
+    assert!(part.get("thought_signature").is_none(), "{part}");
+    assert_eq!(written["generationConfig"]["maxOutputTokens"], 50);
+    assert!(
+        written["generationConfig"]
+            .get("max_output_tokens")
+            .is_none()
+    );
+    let params = &written["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+    assert_eq!(params["maxLength"], 5);
+    assert!(params.get("max_length").is_none(), "{params}");
+}
+
+#[test]
 fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     let body = json!({
         "contents": [{ "role": "user", "parts": [
