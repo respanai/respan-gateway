@@ -52,7 +52,8 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   name's, then its first bytes'.
 - Text a provider rendered (`srt`, say) is kept as it came and given back as
   `text/plain`; a client that asked for text a provider gave as JSON gets
-  the transcript's text, or SubRip or WebVTT of its segments.
+  the transcript's text, or SubRip or WebVTT of its segments. Generated
+  WebVTT cues escape `&`, `<` and `>` so players display the transcript literally.
 - Audio is relayed chunk by chunk as it comes, the provider read no faster
   than the client takes it. Speech asked with no `response_format` is asked
   for as `mp3`; its raw audio is labelled as its first bytes show (WAV, MP3,

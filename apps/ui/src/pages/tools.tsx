@@ -126,8 +126,12 @@ function useBulkSwitch(server: string) {
   const client = useQueryClient();
   const key = ["mcp-tools", server];
   return useMutation({
-    mutationFn: ({ names, enabled }: { names: string[]; enabled: boolean }) =>
-      Promise.all(names.map((name) => api.setToolEnabled(server, name, enabled))),
+    mutationFn: async ({ names, enabled }: { names: string[]; enabled: boolean }) => {
+      // A failed request must not refresh the list while others are still updating it.
+      const results = await Promise.allSettled(names.map((name) => api.setToolEnabled(server, name, enabled)));
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
+    },
     onMutate: ({ names, enabled }) =>
       client.setQueryData<McpTools>(key, (data) =>
         data && { ...data, tools: data.tools.map((t) => (names.includes(t.name) ? { ...t, enabled } : t)) }),
