@@ -1386,6 +1386,7 @@ fn a_namespaced_name_another_tool_has_is_not_read() {
             ] },
         ],
     });
+    assert_eq!(round_trip(&v)["tools"], v["tools"]);
     let chat = decode_request(&v);
     let names: Vec<&str> = chat.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["mcp__railway__deploy", "mcp__railway__status"]);
@@ -1414,6 +1415,7 @@ fn of_two_namespaces_whose_names_join_alike_the_longer_ones_is_read() {
             { "type": "namespace", "name": "mcp__railway", "tools": [tool("deploy")] },
         ],
     });
+    assert_eq!(round_trip(&v)["tools"], v["tools"]);
     let chat = decode_request(&v);
     let names: Vec<&str> = chat.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["mcp__railway__deploy"]);

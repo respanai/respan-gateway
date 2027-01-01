@@ -161,7 +161,10 @@ OpenAI's choosing) and the items they make (but the gateway's own calls,
 [below](#calls-the-gateway-ran)), refusals, and annotations. A
 relay in this format sends them back. Namespaces of function tools are
 flattened to `{namespace}__{name}` for other formats and rebuilt for Responses,
-returning calls of those functions with `{name, namespace}`. A function tool's `strict` is the kind's,
+returning calls of those functions with `{name, namespace}`. If names collide,
+a top-level tool takes precedence, then the longest namespace. A Responses
+relay keeps the original tool list in that case, so neither tool is lost.
+A function tool's `strict` is the kind's,
 as Chat Completions and Anthropic say it too: a tool that does not say it
 keeps the Responses default, and a tool another format sent is written with
 `strict: false`. So is a JSON schema's `strict`, which Chat Completions says
