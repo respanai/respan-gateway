@@ -100,9 +100,9 @@ describe("VideoTab", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Lost track of the job");
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     const posts = () => calls.filter((c) => c.key === "POST /v1/videos");
-    await waitFor(() => expect(posts().length + polls(calls).length).toBeGreaterThan(2));
+    await waitFor(() => expect(polls(calls)).toHaveLength(2));
+    expect(polls(calls)[1].key).toBe("GET /v1/videos/v_1");
     expect(posts()).toHaveLength(1);
-    expect(polls(calls)).toHaveLength(2);
     expect(await screen.findByLabelText("Generated video")).toBeInTheDocument();
   });
 
