@@ -406,6 +406,38 @@ fn search_grounding_does_not_count_tool_context_as_input() {
         })
         .collect();
     assert_eq!(inputs, [10, 160]);
+    let written = heard(&all).expect("written");
+    assert_eq!(written[3]["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(written[3]["usageMetadata"]["toolUsePromptTokenCount"], 150);
+}
+
+#[test]
+fn an_interrupted_grounded_turn_resets_grounding_for_the_next_turn() {
+    let applied = Shared::default();
+    let messages = [
+        json!({
+            "serverContent": {
+                "groundingMetadata": { "webSearchQueries": ["weather"] }
+            }
+        }),
+        json!({ "serverContent": { "interrupted": true } }),
+        json!({
+            "serverContent": { "turnComplete": true },
+            "usageMetadata": {
+                "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+                "responseTokenCount": 20
+            }
+        }),
+    ];
+    let events = outputs(&applied, &messages);
+    let usage = events.iter().find_map(|event| match event {
+        Output::Usage(usage) => Some(usage.tokens.input_tokens),
+        _ => None,
+    });
+    assert_eq!(usage, Some(160));
+    let written = heard(&events).expect("written");
+    assert_eq!(written[2]["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(written[2]["usageMetadata"]["toolUsePromptTokenCount"], 150);
 }
 
 #[test]

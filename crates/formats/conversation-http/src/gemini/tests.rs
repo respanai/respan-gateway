@@ -426,11 +426,14 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
 
 #[test]
 fn a_wildcard_type_is_not_sent() {
-    let image = Media::new("image/*", MediaSource::Url("u".into()));
-    assert_eq!(
-        media_part(&image),
-        json!({ "fileData": { "fileUri": "u" } })
-    );
+    for mime in ["image/*", "IMAGE/*"] {
+        let image = Media::new(mime, MediaSource::Url("u".into()));
+        assert_eq!(
+            media_part(&image),
+            json!({ "fileData": { "fileUri": "u" } }),
+            "{mime}"
+        );
+    }
 }
 
 #[test]
