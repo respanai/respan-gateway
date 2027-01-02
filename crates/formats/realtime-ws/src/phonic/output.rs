@@ -7,7 +7,7 @@ use std::time::Instant;
 use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::Decoder;
 use respan_gateway_http::bytes::Bytes;
-use respan_gateway_realtime::{Audio, Cause, Output, Status};
+use respan_gateway_realtime::{Audio, Cause, Output, SessionDuration, Status};
 use serde_json::{Value, json};
 
 use super::{Applied, Asked, Clock, DEFAULT_FORMAT, Key, NAME};
@@ -55,7 +55,7 @@ impl Provider {
         let now = (self.clock)();
         let seconds = now.saturating_duration_since(since).as_secs_f64();
         if seconds > 0.0 {
-            out.push(Output::Seconds(seconds));
+            out.push(Output::Duration(SessionDuration::audio(seconds)));
             self.billed = Some(now);
         }
     }

@@ -472,6 +472,37 @@ fn an_exception_in_the_stream_is_an_upstream_fault() {
 }
 
 #[test]
+fn the_events_before_a_damaged_message_come_before_its_fault() {
+    let stream = text_stream();
+    let mut damaged = stream[5].to_vec();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    // One chunk: the end of the message, then a damaged metadata event.
+    let mut chunk = stream[4].to_vec();
+    chunk.extend_from_slice(&damaged);
+    let mut decoder = ConverseDecoder::default();
+    let mut out = Vec::new();
+    for frame in &stream[..4] {
+        decoder
+            .decode(frame.clone(), &mut out)
+            .expect("whole events");
+    }
+    let before = out.len();
+    let fault = decoder
+        .decode(Bytes::from(chunk), &mut out)
+        .expect_err("a damaged message");
+    assert!(
+        fault.is(respan_gateway_core::FaultKind::Provider),
+        "{fault:?}"
+    );
+    assert!(
+        out[before..].iter().any(|o| matches!(o, Output::Finish(_))),
+        "the stop is lost with the damaged message: {:?}",
+        &out[before..]
+    );
+}
+
+#[test]
 fn a_whole_body_is_the_same_events() {
     let body = json!({
         "output": { "message": { "role": "assistant", "content": [
@@ -555,5 +586,43 @@ fn a_response_is_read_by_its_media_type() {
     let events = answer("application/json", body.to_string().into_bytes()).expect("a body");
     assert!(events.contains(&Output::text(0, "hi")));
     let refused = answer("application/json", b"{\"message\":\"no\"}".to_vec());
-    assert!(refused.is_err_and(|f| f.message().contains("success is not a response")));
+    assert!(refused.is_err_and(|f| f.message().contains("JSON that is not a response")));
+}
+
+#[test]
+fn stream_metadata_deduplicates_usage_and_message_stop_closes_open_blocks() {
+    let mut decoder = ConverseDecoder::default();
+    let mut out = Vec::new();
+    let messages = [
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+        ),
+        event(
+            "metadata",
+            json!({"usage": {"inputTokens": 10, "outputTokens": 4}}),
+        ),
+        event(
+            "metadata",
+            json!({"usage": {"inputTokens": 10, "outputTokens": 6}}),
+        ),
+        event("messageStop", json!({"stopReason": "guardrail_intervened"})),
+    ];
+    for frame in &messages {
+        decoder.decode(frame.clone(), &mut out).expect("decodes");
+    }
+    decoder.end(Ok(()), &mut out).expect("ends");
+    let usages: Vec<Usage> = out
+        .iter()
+        .filter_map(|event| match event {
+            Output::Usage(u) => Some(*u),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages, vec![Usage::new(10, 4), Usage::new(0, 2)]);
+    assert!(out.contains(&Output::block_end(0)));
+    assert!(
+        out.iter()
+            .any(|event| matches!(event, Output::Finish(f) if f.is_filtered()))
+    );
 }

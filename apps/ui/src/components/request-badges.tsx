@@ -21,7 +21,7 @@ export function StatusBadge({ record }: { record: RequestRecord }) {
         )}
         <span className={cn("relative size-2 rounded-full", tone)} />
       </span>
-      {record.status ?? "…"}
+      {record.status ?? (outcome === "error" ? "Failed" : "…")}
     </span>
   );
 }

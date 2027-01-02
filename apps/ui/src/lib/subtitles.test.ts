@@ -15,6 +15,19 @@ describe("parseCues", () => {
     expect(parseCues(vtt)).toEqual([{ start: 3, end: 5, text: "Hi." }]);
   });
 
+  it("reads a WebVTT cue with tab-separated settings", () => {
+    const vtt = "WEBVTT\n\n00:03.000\t-->\t00:05.000\talign:start\nHi.\n";
+    expect(parseCues(vtt)).toEqual([{ start: 3, end: 5, text: "Hi." }]);
+  });
+
+  it("reads WebVTT cues separated by carriage returns", () => {
+    const vtt = "WEBVTT\r\r00:03.000 --> 00:05.000\rHi.\r\r00:06.000 --> 00:07.000\rBye.\r";
+    expect(parseCues(vtt)).toEqual([
+      { start: 3, end: 5, text: "Hi." },
+      { start: 6, end: 7, text: "Bye." },
+    ]);
+  });
+
   it("finds nothing in plain text", () => {
     expect(parseCues("Just a sentence.")).toEqual([]);
   });
