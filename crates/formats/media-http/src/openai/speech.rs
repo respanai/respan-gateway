@@ -24,6 +24,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 const NAME: &str = "openai-speech";
+const SNIFF_PREFIX: usize = 12;
 
 type Key = crate::Own<OpenAiSpeech>;
 const SPEECH: &str = "/audio/speech";
@@ -195,6 +196,7 @@ fn respond(reply: Reply, asked: &Map<String, Value>) -> EventSink<Output> {
     let named = audio_type(format.unwrap_or("mp3"));
     EventSink::new(Labelled {
         unopened: Some((reply, head, named)),
+        prefix: BytesMut::new(),
         queued: VecDeque::new(),
         sink: None,
         heard: false,
@@ -218,12 +220,20 @@ fn heard_type(named: &str, bytes: &[u8]) -> Option<&'static str> {
     heard.filter(speech).filter(|_| named != "audio/pcm")
 }
 
-/// A response of raw audio whose head waits for its first audio, to be
-/// labelled as [`heard_type`] says, else as the client `named` it. What
-/// comes before is queued; a response that ends with no audio at all fails
-/// `upstream`, not as a success of no bytes.
+/// Add at most the bytes needed for format sniffing to `prefix`.
+fn hear_prefix(prefix: &mut BytesMut, bytes: &[u8]) -> bool {
+    let remaining = SNIFF_PREFIX.saturating_sub(prefix.len());
+    prefix.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+    prefix.len() == SNIFF_PREFIX
+}
+
+/// A response of raw audio whose head waits for enough audio to identify it,
+/// else uses the client `named` type. What comes before is queued; a response
+/// that ends with no audio at all fails `upstream`, not as a success of no
+/// bytes.
 struct Labelled {
     unopened: Option<(Reply, http::response::Parts, &'static str)>,
+    prefix: BytesMut,
     queued: VecDeque<Result<Output, Fault>>,
     sink: Option<EventSink<Output>>,
     /// Whether any audio has come.
@@ -237,6 +247,19 @@ impl Labelled {
             let label = audio.and_then(|a| heard_type(named, a)).unwrap_or(named);
             super::content_type(&mut head, label);
             self.sink = Some(reply.write(head, Box::new(raw_audio)));
+        }
+    }
+
+    /// Keep only enough bytes to identify the formats accepted by speech.
+    fn hear(&mut self, bytes: &[u8]) {
+        let Some((_, _, named)) = &self.unopened else {
+            return;
+        };
+        if *named == "audio/pcm" {
+            self.open(None);
+        } else if hear_prefix(&mut self.prefix, bytes) {
+            let prefix = std::mem::take(&mut self.prefix);
+            self.open(Some(&prefix));
         }
     }
 
@@ -272,10 +295,13 @@ impl Sink<Result<Output, Fault>> for Labelled {
         match &item {
             Ok(Output::Audio(bytes)) if !bytes.is_empty() => {
                 this.heard = true;
-                this.open(Some(bytes));
+                this.hear(bytes);
             }
             Ok(_) => {}
-            Err(_) => this.open(None),
+            Err(_) => {
+                let prefix = std::mem::take(&mut this.prefix);
+                this.open((!prefix.is_empty()).then_some(prefix.as_ref()));
+            }
         }
         this.queued.push_back(item);
         Ok(())
@@ -300,7 +326,10 @@ impl Sink<Result<Output, Fault>> for Labelled {
             this.queued
                 .push_back(Err(Fault::upstream("the provider's speech holds no audio")));
         }
-        this.open(None);
+        if this.unopened.is_some() {
+            let prefix = std::mem::take(&mut this.prefix);
+            this.open((!prefix.is_empty()).then_some(prefix.as_ref()));
+        }
         ready!(this.poll_send(cx))?;
         match &mut this.sink {
             Some(sink) => Pin::new(sink).poll_close(cx),
@@ -397,6 +426,95 @@ mod tests {
             .into_parts()
             .0;
         read_response(&head)
+    }
+
+    #[tokio::test]
+    async fn raw_speech_waits_for_a_split_header_but_relays_pcm_at_once() {
+        use futures::{SinkExt, StreamExt};
+        use respan_gateway_core::EventStream;
+        use respan_gateway_http::Body;
+
+        for (format, first, rest, mime) in [
+            ("pcm", "RI", "", "audio/pcm"),
+            ("mp3", "R", "IFF1234WAVEfmt ", "audio/wav"),
+        ] {
+            let request = http::Request::post("/audio/speech")
+                .header("content-type", "application/json")
+                .body(Body::full(
+                    json!({"input":"hi","response_format":format}).to_string(),
+                ))
+                .expect("request");
+            let (io, answer) = ClientIo::accept(request, 1024);
+            let (incoming, mut sink) = OpenAiSpeech.bind(io).expect("bind");
+            incoming.await.expect("input");
+            sink.prepare(&mut EventStream::empty()).expect("prepare");
+            let send = async {
+                for part in [first, rest].into_iter().filter(|s| !s.is_empty()) {
+                    sink.send(Ok(Output::Audio(Bytes::from_static(part.as_bytes()))))
+                        .await
+                        .expect("send");
+                }
+            };
+            let receive = async {
+                let (mut response, _completion) = answer.await.expect("response");
+                assert_eq!(response.headers()["content-type"], mime);
+                for part in [first, rest].into_iter().filter(|s| !s.is_empty()) {
+                    assert_eq!(
+                        response
+                            .body_mut()
+                            .next()
+                            .await
+                            .expect("chunk")
+                            .expect("audio"),
+                        part
+                    );
+                }
+                response
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                futures::join!(send, receive)
+            })
+            .await
+            .expect("audio before close");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_speech_sniffs_a_short_stream_on_close() {
+        use futures::{SinkExt, StreamExt};
+        use respan_gateway_core::EventStream;
+        use respan_gateway_http::Body;
+
+        let request = http::Request::post("/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::full(
+                json!({"input":"hi","response_format":"mp3"}).to_string(),
+            ))
+            .expect("request");
+        let (io, answer) = ClientIo::accept(request, 1024);
+        let (incoming, mut sink) = OpenAiSpeech.bind(io).expect("bind");
+        incoming.await.expect("input");
+        let writer = tokio::spawn(async move {
+            sink.prepare(&mut EventStream::empty()).expect("prepare");
+            sink.send(Ok(Output::Audio(Bytes::from_static(b"fLaC"))))
+                .await
+                .expect("send");
+            sink.close().await.expect("close");
+        });
+        let (mut response, _completion) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), answer)
+                .await
+                .expect("response timeout")
+                .expect("response");
+        assert_eq!(response.headers()["content-type"], "audio/flac");
+        let chunk = response
+            .body_mut()
+            .next()
+            .await
+            .expect("chunk")
+            .expect("audio");
+        assert_eq!(chunk, "fLaC");
+        writer.await.expect("writer");
     }
 
     #[test]
