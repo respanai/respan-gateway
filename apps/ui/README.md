@@ -63,3 +63,12 @@ Anthropic ends with `message_stop`, Responses with `response.completed`
 or `response.incomplete`, and Gemini with a finish reason or a blocked
 prompt. The latter is labeled with the original block reason rather than
 shown as a generated reply. Provider errors and a user's Stop action are handled separately.
+
+## Interrupting realtime playback
+
+The model can finish generating a reply while the browser still has
+audio queued. On APIs with an Interrupt button, it stays available
+until playback drains. Interrupting a completed reply stops local audio
+without sending another cancellation. For OpenAI Realtime, both a voice
+interruption and the button report how much of each unfinished audio
+part played, excluding gaps between chunks.
