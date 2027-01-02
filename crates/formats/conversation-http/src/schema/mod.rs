@@ -36,16 +36,18 @@ pub(crate) use values::{
     EFFORT_BUDGETS, claude_sampling, effort_for, effort_name, parse_effort, take_native,
 };
 pub(crate) use values::{
-    FAILED_RESULT_PREFIX, GATEWAY_SERVER, GatewaySteps, Names, UsageFields, arguments_object,
-    base64_field, check_usage, count, data_media, decode_content, decode_message, decode_tools,
-    each_tool, edit_native, encode_content, encode_message, ended, fits, is_gateway_step,
-    merge_fields, merge_into, merge_missing, only, own_fields, own_shapes, read_search, remainder,
-    required_str, sealed, set, source_url, stop_json, take_strict, take_text, tidy, unless_file_id,
-    unreadable_media, unsupported_fields, untranslatable, unwritable_content, usage_extra,
-    write_search,
+    FAILED_RESULT_PREFIX, GATEWAY_SERVER, GatewaySteps, Names, UsageFields, allowed_choice,
+    arguments_object, base64_field, check_usage, count, data_media, decode_content, decode_message,
+    decode_tools, each_tool, edit_native, encode_content, encode_message, ended, fits,
+    is_gateway_step, lift_marks, location_value, merge_fields, merge_into, merge_missing,
+    no_such_tool, only, openai_cache_field, openai_cache_mark, openai_detail, openai_detail_name,
+    own_fields, own_shapes, provided_fields, read_openai_options, remainder, required_str,
+    said_arguments, sealed, search_of, set, source_url, stop_json, take_location, take_strict,
+    take_strings, tidy, unless_file_id, unreadable_media, unsupported_fields, untranslatable,
+    unwritable_content, usage_extra, write_openai_options,
 };
 
-use respan_gateway_conversation::{Assembled, Content, Input, Output};
+use respan_gateway_conversation::{Assembled, CacheMark, Content, Input, Output};
 use respan_gateway_core::{Connection, EventSink, Fault, Native};
 use respan_gateway_http::bytes::{Bytes, BytesMut};
 use respan_gateway_http::http::{
@@ -171,14 +173,26 @@ pub trait Schema: Copy + Send + Sync + 'static {
     fn status(status: StatusCode) -> StatusCode {
         status
     }
+    /// The cache mark of a text part as this format's field of the part, by
+    /// name; `None` in a format that marks no part.
+    fn cache_field(_mark: CacheMark) -> Option<(&'static str, Value)> {
+        None
+    }
+    /// The cache mark a text part's `fields` say, and the name of the field
+    /// that says it, if all the field says is a mark the kind has.
+    fn cache_mark(_fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        None
+    }
     /// Prepare the request sent to a provider: add what the gateway needs of it,
     /// such as usage in a stream.
     fn prepare_call(_v: &mut Map<String, Value>) {}
     /// Prepare a call of `input` whose client speaks another format: say
     /// what the format must for a client that can name nothing it keeps.
     fn translated(_input: &Input, _v: &mut Map<String, Value>) {}
-    /// Spell the fields of `v` as `original`, the client's request in this
-    /// format, did, where the format has two spellings of one field.
+    /// Finish a call `v` whose client sent `original` in this format: spell
+    /// a field the format spells two ways as the client did, and drop what
+    /// was added to the call that the client did not ask and its model
+    /// refuses.
     fn respell(_original: &Value, _v: &mut Map<String, Value>) {}
     /// The path and query of the call for `input`, if they depend on it or on
     /// whether a stream is asked, such as a model named in the path; `None`

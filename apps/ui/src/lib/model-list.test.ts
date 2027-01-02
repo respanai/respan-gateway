@@ -31,6 +31,28 @@ describe("filterModels", () => {
     expect(ids({ traits: ["document"] })).toEqual(["claude"]);
   });
 
+  it("sorts duration-priced models by their per-second rate, not name", () => {
+    const priced = [
+      model("a-premium", { kind: "transcription", pricing: { input: 0, output: 0, per_second: 0.01 } }),
+      model("m-unpriced", { kind: "transcription" }),
+      model("z-budget", { kind: "transcription", pricing: { input: 0, output: 0, per_second: 0.001 } }),
+      model("z-free", { kind: "transcription", pricing: { input: 0, output: 0, per_second: 0 } }),
+    ];
+    expect(filterModels(priced, { ...all, kind: "transcription", sort: "price" }).map((m) => m.id))
+      .toEqual(["z-free", "z-budget", "a-premium", "m-unpriced"]);
+  });
+
+  it("does not compare a per-second rate numerically with a per-million-token price", () => {
+    const priced = [
+      model("a-duration", { kind: "transcription", pricing: { input: 0, output: 0, per_second: 0.001 } }),
+      model("z-tokens", { pricing: { input: 1, output: 1 } }),
+      model("b-unpriced"),
+      model("a-tokens", { pricing: { input: 0.5, output: 0.5 } }),
+    ];
+    expect(filterModels(priced, { ...all, sort: "price" }).map((m) => m.id))
+      .toEqual(["a-tokens", "z-tokens", "a-duration", "b-unpriced"]);
+  });
+
   it("sorts with what is unknown last", () => {
     expect(ids({ sort: "price" }).slice(0, 2)).toEqual(["gpt-small", "gpt-big"]);
     expect(ids({ sort: "context" }).slice(0, 2)).toEqual(["gpt-big", "gpt-small"]);

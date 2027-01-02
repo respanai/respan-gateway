@@ -1,7 +1,8 @@
-//! Together: Chat Completions, images and embeddings, as OpenAI serves them,
-//! and videos.
+//! Together: Chat Completions, Responses, images and embeddings, as OpenAI
+//! serves them, and videos.
 
 use respan_gateway_conversation_http::openai::OpenAiChat;
+use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_media_http::openai::{OpenAiEmbeddings, OpenAiImages};
 use respan_gateway_media_http::together::TogetherVideos;
 
@@ -19,6 +20,7 @@ pub const VENDOR: Vendor = Vendor {
     key_env: &["TOGETHER_API_KEY"],
     formats: &[
         (&OpenAiChat, Some(BASE_URL)),
+        (&OpenAiResponses, Some(BASE_URL)),
         (&OpenAiImages, Some(BASE_URL)),
         (&OpenAiEmbeddings, Some(BASE_URL)),
         (&TogetherVideos, Some(VIDEOS_URL)),
