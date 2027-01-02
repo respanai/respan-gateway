@@ -1374,14 +1374,36 @@ fn a_streamed_call_of_a_namespaces_function_is_answered_with_its_namespace() {
 }
 
 #[test]
+fn noncolliding_tools_are_rebuilt_from_the_kind() {
+    let mut v = codex_request();
+    v["tools"].as_array_mut().expect("tools").pop();
+    let mut chat = decode_request(&v);
+    assert!(!OpenAiResponses::fields(&chat.native).contains_key("tools"));
+    assert_eq!(round_trip(&v)["tools"], v["tools"]);
+
+    // A host may change the decoded tools before relaying the request.
+    chat.tools[1].description = Some("Updated description".into());
+    v["tools"][1]["tools"][0]["description"] = "Updated description".into();
+    let responses = OpenAiResponses.encode_request(&chat).expect("Responses");
+    assert_eq!(responses["tools"], v["tools"]);
+    let sent = OpenAiChat.encode_request(&chat).expect("Chat");
+    assert_eq!(sent["tools"][0]["function"]["name"], "shell");
+    assert_eq!(sent["tools"][1]["function"]["name"], "mcp__railway__deploy");
+    assert_eq!(
+        sent["tools"][1]["function"]["description"],
+        "Updated description"
+    );
+}
+
+#[test]
 fn a_namespaced_name_another_tool_has_is_not_read() {
     let v = json!({
         "model": "m",
         "input": "hi",
         "tools": [
-            { "type": "function", "name": "mcp__railway__deploy", "parameters": { "type": "object" } },
+            { "type": "function", "name": "mcp__railway__deploy", "description": "Top level", "parameters": { "type": "object" } },
             { "type": "namespace", "name": "mcp__railway", "tools": [
-                { "type": "function", "name": "deploy", "parameters": { "type": "object" } },
+                { "type": "function", "name": "deploy", "description": "Namespaced", "parameters": { "type": "object" } },
                 { "type": "function", "name": "status", "parameters": { "type": "object" } },
             ] },
         ],
@@ -1391,6 +1413,11 @@ fn a_namespaced_name_another_tool_has_is_not_read() {
     let names: Vec<&str> = chat.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["mcp__railway__deploy", "mcp__railway__status"]);
     assert_eq!(chat.tools[0].parameters, json!({ "type": "object" }));
+    let sent = OpenAiChat.encode_request(&chat).expect("Chat");
+    assert_eq!(sent["tools"].as_array().expect("tools").len(), 2);
+    assert_eq!(sent["tools"][0]["function"]["name"], "mcp__railway__deploy");
+    assert_eq!(sent["tools"][0]["function"]["description"], "Top level");
+    assert_eq!(sent["tools"][1]["function"]["name"], "mcp__railway__status");
     let replies = chat_calls(&["mcp__railway__deploy", "mcp__railway__status"]);
     let body: Value = serde_json::from_slice(&answer(&v, &replies)).expect("a body");
     let output = body["output"].as_array().expect("output");
