@@ -1,7 +1,7 @@
 // What each playground tab keeps the same way: the API it speaks, and the
 // record of its last call.
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useRoutes } from "@/hooks/queries";
 import type { RequestRecord } from "@/lib/api";
 import { servedApis, type ApiOption } from "@/lib/playground-apis";
@@ -18,18 +18,22 @@ export function useApiChoice<A extends ApiOption>(kind: string, all: A[]) {
 
 export type ApiChoice = ReturnType<typeof useApiChoice<ApiOption>>;
 
-/** The record of a tab's last call, found once the call ends. */
+/** The latest call's record, even if earlier lookups finish later. */
 export function useLastCall() {
   const [record, setRecord] = useState<RequestRecord>();
+  const latestCall = useRef(0);
   /** Runs `call`, then finds its record, as `want` says it. */
   const track = useCallback(async <T,>(want: Omit<Want, "since">, call: () => Promise<T>) => {
+    const callNumber = ++latestCall.current;
     const since = Date.now();
     setRecord(undefined);
     try {
       return await call();
     } finally {
       void locateCall({ ...want, since })
-        .then((found) => found && setRecord(found))
+        .then((found) => {
+          if (found && latestCall.current === callNumber) setRecord(found);
+        })
         .catch(() => undefined);
     }
   }, []);

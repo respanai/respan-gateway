@@ -244,23 +244,7 @@ impl OAuth {
         network: &Network,
     ) -> Result<Self, Fault> {
         let bad = |e: &str| Fault::config(format!("{owner}: oauth: {e}"));
-        let token_url =
-            reqwest::Url::parse(token_url.trim()).map_err(|_| bad("`token_url` is not a URL"))?;
-        if !matches!(token_url.scheme(), "http" | "https") || token_url.fragment().is_some() {
-            return Err(bad("`token_url` is an http(s) URL with no fragment"));
-        }
-        let host = token_url.host_str().unwrap_or_default();
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-        if token_url.scheme() == "http" && !loopback {
-            return Err(bad(
-                "`token_url` must be https: the client secret would be sent in clear \
-                 (plain http is for localhost only)",
-            ));
-        }
+        let token_url = parse_token_url(token_url).map_err(bad)?;
         if scopes.iter().any(|s| {
             s.is_empty() || s.contains(char::is_whitespace) || s.chars().any(char::is_control)
         }) {
@@ -311,7 +295,6 @@ impl OAuth {
         }
         state.access = None;
         let (token, lifetime, rotated) = self.fetch(state.refresh.as_deref()).await?;
-        let lifetime = lifetime.min(MAX_LIFETIME);
         state.access = Some((
             token.clone(),
             Instant::now() + lifetime.saturating_sub(SKEW),
@@ -416,14 +399,7 @@ impl OAuth {
                 "the OAuth token endpoint gave a token that is not a bearer token",
             ));
         }
-        let seconds = match &json["expires_in"] {
-            Value::Number(n) => n.as_f64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        };
-        let lifetime = seconds
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map_or(DEFAULT_LIFETIME, Duration::from_secs_f64);
+        let lifetime = token_lifetime(&json["expires_in"]);
         let rotated = json["refresh_token"]
             .as_str()
             .filter(|t| !t.is_empty())
@@ -432,9 +408,94 @@ impl OAuth {
     }
 }
 
+/// The endpoint's lifetime, bounded before converting it to a duration.
+fn token_lifetime(expires_in: &Value) -> Duration {
+    let seconds = match expires_in {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    };
+    seconds
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map_or(DEFAULT_LIFETIME, |s| {
+            Duration::from_secs_f64(s.min(MAX_LIFETIME.as_secs_f64()))
+        })
+}
+
+/// Validate the token endpoint before login or refresh sends credentials.
+pub(crate) fn parse_token_url(token_url: &str) -> Result<reqwest::Url, &'static str> {
+    let token_url =
+        reqwest::Url::parse(token_url.trim()).map_err(|_| "`token_url` is not a URL")?;
+    if !matches!(token_url.scheme(), "http" | "https") || token_url.fragment().is_some() {
+        return Err("`token_url` is an http(s) URL with no fragment");
+    }
+    let host = token_url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if token_url.scheme() == "http" && !loopback {
+        return Err(
+            "`token_url` must be https: the client secret would be sent in clear \
+             (plain http is for localhost only)",
+        );
+    }
+    Ok(token_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_url_is_https_unless_it_is_loopback() {
+        for url in [
+            "http://auth.example/token",
+            "ftp://auth.example/token",
+            "https://auth.example/token#fragment",
+            "not a URL",
+        ] {
+            assert!(parse_token_url(url).is_err(), "{url}");
+        }
+        for url in [
+            "https://auth.example/token",
+            "http://localhost/token",
+            "http://127.0.0.1:8080/token",
+            "http://[::1]/token",
+        ] {
+            assert!(parse_token_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn token_lifetime_observes_the_cache_cap() {
+        for value in [
+            serde_json::json!(172800),
+            serde_json::json!("172800"),
+            serde_json::json!(f64::MAX),
+            serde_json::json!(f64::MAX.to_string()),
+        ] {
+            assert_eq!(token_lifetime(&value), MAX_LIFETIME);
+        }
+    }
+
+    #[test]
+    fn token_lifetime_preserves_valid_values_and_invalid_defaults() {
+        assert_eq!(token_lifetime(&serde_json::json!(0)), Duration::ZERO);
+        assert_eq!(
+            token_lifetime(&serde_json::json!("0.5")),
+            Duration::from_millis(500)
+        );
+        for value in [
+            Value::Null,
+            serde_json::json!(-1),
+            serde_json::json!("NaN"),
+            serde_json::json!("invalid"),
+        ] {
+            assert_eq!(token_lifetime(&value), DEFAULT_LIFETIME);
+        }
+    }
 
     fn config(text: &str) -> Result<OAuth, String> {
         let config: OAuthConfig = toml::from_str(text).map_err(|e| e.to_string())?;

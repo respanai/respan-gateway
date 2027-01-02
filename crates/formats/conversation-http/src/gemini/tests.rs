@@ -228,6 +228,171 @@ fn a_request_reads_as_the_conversation_it_says_and_writes_back() {
 }
 
 #[test]
+fn a_request_reads_the_same_in_the_apis_own_field_names() {
+    let own = json!({
+        "system_instruction": { "parts": [{ "text": "be brief" }] },
+        "contents": [
+            { "role": "user", "parts": [
+                { "text": "weather here?" },
+                { "inline_data": { "mime_type": "image/png", "data": "aGk=" } },
+                { "file_data": { "mime_type": "application/pdf", "file_uri": "gs://b/f" } },
+            ] },
+            { "role": "model", "parts": [
+                { "function_call": { "name": "weather", "args": { "zip_code": "75001" } },
+                  "thought_signature": "sig" },
+            ] },
+            { "role": "user", "parts": [
+                { "function_response": { "name": "weather", "response": { "temp_c": 21 } } },
+            ] },
+        ],
+        "tools": [{ "function_declarations": [{
+            "name": "weather",
+            "parameters": { "type": "OBJECT", "properties": { "zip_code": {
+                "any_of": [{ "type": "STRING", "max_length": 5 }], "default": { "a_b": 1 },
+            } } },
+        }] }],
+        "tool_config": { "function_calling_config": {
+            "mode": "ANY", "allowed_function_names": ["weather"] } },
+        "generation_config": { "top_p": 0.9, "max_output_tokens": 50, "stop_sequences": ["END"],
+            "response_mime_type": "application/json",
+            "response_json_schema": { "properties": { "in_c": { "type": "number" } } },
+            "thinking_config": { "thinking_budget": 100 } },
+        "safety_settings": [{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF" }],
+    });
+    let json = json!({
+        "systemInstruction": { "parts": [{ "text": "be brief" }] },
+        "contents": [
+            { "role": "user", "parts": [
+                { "text": "weather here?" },
+                { "inlineData": { "mimeType": "image/png", "data": "aGk=" } },
+                { "fileData": { "mimeType": "application/pdf", "fileUri": "gs://b/f" } },
+            ] },
+            { "role": "model", "parts": [
+                { "functionCall": { "name": "weather", "args": { "zip_code": "75001" } },
+                  "thoughtSignature": "sig" },
+            ] },
+            { "role": "user", "parts": [
+                { "functionResponse": { "name": "weather", "response": { "temp_c": 21 } } },
+            ] },
+        ],
+        "tools": [{ "functionDeclarations": [{
+            "name": "weather",
+            "parameters": { "type": "OBJECT", "properties": { "zip_code": {
+                "anyOf": [{ "type": "STRING", "maxLength": 5 }], "default": { "a_b": 1 },
+            } } },
+        }] }],
+        "toolConfig": { "functionCallingConfig": {
+            "mode": "ANY", "allowedFunctionNames": ["weather"] } },
+        "generationConfig": { "topP": 0.9, "maxOutputTokens": 50, "stopSequences": ["END"],
+            "responseMimeType": "application/json",
+            "responseJsonSchema": { "properties": { "in_c": { "type": "number" } } },
+            "thinkingConfig": { "thinkingBudget": 100 } },
+        "safetySettings": [{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF" }],
+    });
+    let read = |body: &Value| GeminiGenerate.decode_json(body).expect("read");
+
+    // Another format's provider gets all of it.
+    let chat = OpenAiChat.encode_json(&read(&own)).expect("a request");
+    assert_eq!(chat["messages"][0]["content"], "be brief");
+    assert_eq!(chat["tools"][0]["function"]["name"], "weather");
+    assert_eq!(chat["messages"][1]["content"][1]["type"], "image_url");
+    let call = &chat["messages"][2]["tool_calls"][0]["function"];
+    assert_eq!(call["arguments"], r#"{"zip_code":"75001"}"#);
+
+    // And Gemini gets each field once, its tools as the client wrote them.
+    let written = |body: &Value| {
+        let mut v = GeminiGenerate
+            .encode_request(&read(body))
+            .expect("a request");
+        GeminiGenerate::respell(body, &mut v);
+        v
+    };
+    // What only Gemini reads goes back in the spelling it came in.
+    let mut expected = written(&json);
+    let safety = expected.shift_remove("safetySettings");
+    expected.insert("safety_settings".into(), safety.expect("settings"));
+    expected["tools"][0]["functionDeclarations"][0]["parameters"] =
+        own["tools"][0]["function_declarations"][0]["parameters"].clone();
+    assert_eq!(written(&own), expected);
+}
+
+#[test]
+fn a_name_that_is_not_geminis_keeps_its_spelling() {
+    let schema = json!({
+        "type": "object",
+        "$defs": { "max_length": { "type": "integer" } },
+        "properties": { "any_of": { "$ref": "#/$defs/max_length" } },
+        "patternProperties": { "^min_items": { "type": "string" } },
+        "dependentRequired": { "max_items": ["any_of"] },
+        "const": { "any_of": 1 },
+        "enum": [{ "min_length": 1, "nullable": true }],
+    });
+    let body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "tools": [{ "functionDeclarations": [{ "name": "f", "parameters": schema }] }],
+        "generationConfig": {
+            "responseMimeType": "application/json", "responseSchema": schema, "host_option": 1 },
+        "host_trace_id": "t",
+        "labels": { "cost_center": "a" },
+    });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let native = GeminiGenerate::fields(&input.native);
+    assert_eq!(native["host_trace_id"], "t");
+    assert_eq!(native["labels"], json!({ "cost_center": "a" }));
+    assert_eq!(native["generationConfig"], json!({ "host_option": 1 }));
+    assert_eq!(input.tools[0].parameters, schema);
+
+    let mut written = GeminiGenerate.encode_request(&input).expect("a request");
+    GeminiGenerate::respell(&body, &mut written);
+    assert_eq!(Value::from(written), body);
+}
+
+#[test]
+fn a_call_signed_in_the_apis_own_spelling_is_not_signed_again() {
+    let call = json!({
+        "function_call": { "name": "f", "args": {}, "will_continue": false },
+        "thought_signature": "sig",
+    });
+    let body = json!({ "contents": [
+        { "role": "user", "parts": [{ "text": "hi" }] },
+        { "role": "model", "parts": [call] },
+    ] });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let mut written = GeminiGenerate.encode_request(&input).expect("a request");
+    request::sign_calls(&mut written);
+    assert_eq!(written["contents"][1]["parts"][0], call);
+}
+
+#[test]
+fn signed_media_and_dual_spellings_do_not_duplicate_fields() {
+    let body = json!({
+        "contents": [{ "role": "model", "parts": [{
+            "inline_data": { "mime_type": "image/png", "data": "aGk=" },
+            "thought_signature": "sig",
+        }] }],
+        "tools": [{ "functionDeclarations": [{
+            "name": "f",
+            "parameters": { "type": "object", "maxLength": 5, "max_length": 9 },
+        }] }],
+        "generationConfig": { "maxOutputTokens": 50, "max_output_tokens": 99 },
+    });
+    let input = GeminiGenerate.decode_json(&body).expect("read");
+    let written = GeminiGenerate.encode_request(&input).expect("a request");
+    let part = &written["contents"][0]["parts"][0];
+    assert_eq!(part["thoughtSignature"], "sig");
+    assert!(part.get("thought_signature").is_none(), "{part}");
+    assert_eq!(written["generationConfig"]["maxOutputTokens"], 50);
+    assert!(
+        written["generationConfig"]
+            .get("max_output_tokens")
+            .is_none()
+    );
+    let params = &written["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+    assert_eq!(params["maxLength"], 5);
+    assert!(params.get("max_length").is_none(), "{params}");
+}
+
+#[test]
 fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     let body = json!({
         "contents": [{ "role": "user", "parts": [
@@ -235,9 +400,9 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
             { "videoMetadata": { "startOffset": "1s" }, "fileData": { "mimeType": "video/mp4", "fileUri": "gs://v" } },
         ] }],
         "safetySettings": [{ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" }],
-        "tools": [{ "codeExecution": {} }],
+        "tools": [{ "googleMaps": {} }],
         "toolConfig": { "functionCallingConfig": { "mode": "VALIDATED" } },
-        "generationConfig": { "seed": 3, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
+        "generationConfig": { "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 }, "temperature": 1 },
     });
     let chat = GeminiGenerate.decode_json(&body).expect("read");
     let native = GeminiGenerate::fields(&chat.native);
@@ -246,7 +411,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     }
     assert_eq!(
         native["generationConfig"],
-        json!({ "seed": 3, "thinkingConfig": { "thinkingBudget": -1 } })
+        json!({ "responseLogprobs": true, "thinkingConfig": { "thinkingBudget": -1 } })
     );
     assert_eq!(chat.options.temperature, Some(1.0));
     assert!(matches!(chat.messages[0].content[1], Content::Native(..)));
@@ -255,7 +420,7 @@ fn what_the_kind_has_no_form_for_stays_native_and_goes_back() {
     assert_eq!(back["tools"], body["tools"]);
     assert_eq!(back["toolConfig"], body["toolConfig"]);
     assert_eq!(back["contents"], body["contents"]);
-    assert_eq!(back["generationConfig"]["seed"], 3);
+    assert_eq!(back["generationConfig"]["responseLogprobs"], true);
     assert_eq!(back["generationConfig"]["temperature"], 1.0);
 }
 
@@ -266,6 +431,14 @@ fn a_wildcard_type_is_not_sent() {
         media_part(&image),
         json!({ "fileData": { "fileUri": "u" } })
     );
+}
+
+#[test]
+fn a_jpg_is_sent_as_the_jpeg_gemini_takes() {
+    let bytes = Media::new("image/jpg", MediaSource::Bytes(vec![1].into()));
+    assert_eq!(media_part(&bytes)["inlineData"]["mimeType"], "image/jpeg");
+    let url = Media::new("IMAGE/JPG", MediaSource::Url("u".into()));
+    assert_eq!(media_part(&url)["fileData"]["mimeType"], "image/jpeg");
 }
 
 #[test]
@@ -366,6 +539,7 @@ fn structured_output_is_a_mime_type_and_a_schema() {
             name: "response".into(),
             description: None,
             schema: schema.clone(),
+            strict: None,
         })
     );
     let back = written(body, |_| {}).expect("a request");
@@ -445,8 +619,8 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
-            reasoning_tokens: 3
+            reasoning_tokens: 3,
+            ..Usage::default()
         }
     );
     let words: Vec<_> = events
@@ -473,6 +647,46 @@ fn a_stream_is_a_block_of_text_a_finish_and_usage() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_finish_keeps_the_whole_last_response_and_ignores_later_events() {
+    let mut last = last_chunk("Hi", "STOP");
+    let other = json!({"index": 1, "finishReason": "MAX_TOKENS"});
+    last["candidates"] = json!([last["candidates"][0], other]);
+    let error = json!({"error": {"message": "overloaded"}});
+    assert!(decode(std::slice::from_ref(&error)).is_err());
+    let events = decode(&[
+        last,
+        text_chunk("late"),
+        json!({"usageMetadata": {"candidatesTokenCount": 20}}),
+        error,
+    ])
+    .expect("complete");
+    assert!(events.contains(&Output::text(0, "Hi")));
+    assert!(!events.contains(&Output::text(1, "late")));
+    let tokens: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Output::Usage(u) => Some(u.output_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens, [5]);
+    let extra = events.iter().find_map(|e| match e {
+        Output::Native(n) => GeminiGenerate::value(n)?.get("candidate"),
+        _ => None,
+    });
+    assert_eq!(extra, Some(&other));
+}
+
+#[test]
+fn an_empty_finish_reason_does_not_end_the_stream() {
+    let mut first = text_chunk("Hi");
+    first["candidates"][0]["finishReason"] = "".into();
+    let empty = json!({"promptFeedback": {"blockReason": ""}});
+    let events = decode(&[empty, first, last_chunk("!", "STOP")]).expect("complete");
+    assert!(events.contains(&Output::text(0, "!")));
 }
 
 #[test]
@@ -513,6 +727,104 @@ fn a_tool_use_prompt_is_input_and_is_written_back_as_it_came() {
         ),
         (json!(160), json!(180))
     );
+}
+
+#[test]
+fn search_grounding_does_not_count_tool_context_as_input() {
+    let body = json!({
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": "answer" }] },
+            "groundingMetadata": { "webSearchQueries": ["weather"] },
+            "finishReason": "STOP", "index": 0
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+            "candidatesTokenCount": 20, "totalTokenCount": 180
+        }
+    });
+    let events = decode_body(&body);
+    let usage = events.iter().find_map(|event| match event {
+        Output::Usage(usage) => Some(usage.input_tokens),
+        _ => None,
+    });
+    assert_eq!(usage, Some(10));
+    let written = body_of(&events).expect("body");
+    assert_eq!(written["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(written["usageMetadata"]["toolUsePromptTokenCount"], 150);
+    assert_eq!(written["usageMetadata"]["totalTokenCount"], 180);
+
+    let url_context = json!({
+        "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+        "candidatesTokenCount": 20
+    });
+    assert_eq!(usage_of(&url_context).expect("usage").input_tokens, 160);
+
+    let mut grounding = text_chunk("answer");
+    grounding["candidates"][0]["groundingMetadata"] = json!({ "webSearchQueries": ["weather"] });
+    let mut usage = last_chunk("", "STOP");
+    usage["usageMetadata"] = json!({
+        "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+        "candidatesTokenCount": 20
+    });
+    let events = decode(&[grounding, usage]).expect("stream");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Output::Usage(Usage {
+            input_tokens: 10,
+            ..
+        })
+    )));
+    let canonical: Vec<_> = events
+        .iter()
+        .filter(|event| super::decode::Chunk::of(event).is_none())
+        .cloned()
+        .collect();
+    let streamed = stream_events(&stream_of(&canonical).expect("encoded stream"));
+    let last_usage = streamed
+        .iter()
+        .find_map(|chunk| chunk.get("usageMetadata"))
+        .expect("usageMetadata");
+    assert_eq!(last_usage["promptTokenCount"], 10);
+    assert_eq!(last_usage["toolUsePromptTokenCount"], 150);
+    assert_eq!(last_usage["totalTokenCount"], 180);
+
+    let extra_candidate = json!({
+        "candidates": [
+            {
+                "content": { "role": "model", "parts": [{ "text": "first" }] },
+                "finishReason": "STOP", "index": 0
+            },
+            {
+                "content": { "role": "model", "parts": [{ "text": "second" }] },
+                "groundingMetadata": { "webSearchQueries": ["weather"] },
+                "finishReason": "STOP", "index": 1
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+            "candidatesTokenCount": 20, "totalTokenCount": 180
+        }
+    });
+    let extra_events = decode_body(&extra_candidate);
+    let extra_written = body_of(&extra_events).expect("multi-candidate body");
+    assert_eq!(extra_written["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(extra_written["usageMetadata"]["totalTokenCount"], 180);
+
+    let top_level = json!({
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": "answer" }] },
+            "finishReason": "STOP", "index": 0
+        }],
+        "groundingMetadata": { "webSearchQueries": ["weather"] },
+        "usageMetadata": {
+            "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+            "candidatesTokenCount": 20, "totalTokenCount": 180
+        }
+    });
+    let top_events = decode_body(&top_level);
+    let top_written = body_of(&top_events).expect("top-level body");
+    assert_eq!(top_written["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(top_written["usageMetadata"]["totalTokenCount"], 180);
 }
 
 #[test]
@@ -670,8 +982,8 @@ fn a_stream_is_written_a_response_per_delta_and_a_last_with_the_finish() {
             input_tokens: 4,
             output_tokens: 5,
             cached_input_tokens: 1,
-            cache_write_input_tokens: 0,
             reasoning_tokens: 3,
+            ..Usage::default()
         }),
         Output::finished(Finish::ToolUse),
     ];
@@ -756,12 +1068,88 @@ fn signed_for(model: &str) -> Value {
 
 #[test]
 fn a_gemini_3_turns_first_call_without_a_signature_takes_the_placeholder() {
-    let parts = &signed_for("gemini-3-flash-preview")["contents"][1]["parts"];
-    assert_eq!(parts[0]["thoughtSignature"], SIGNATURE_PLACEHOLDER);
-    assert_eq!(parts[1]["thoughtSignature"], "own");
+    for model in [
+        "models/gemini-2.5-flash",
+        "google/gemini-2.5-flash",
+        "Gemini-2.5-Flash",
+        "google/models/GEMINI-1-5-pro",
+    ] {
+        let parts = &signed_for(model)["contents"][1]["parts"];
+        assert!(
+            parts[0].get("thoughtSignature").is_none(),
+            "{model}: {parts}"
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "own");
+    }
+    for model in ["gemini-3-flash-preview", "gemini-10-flash", "other"] {
+        let parts = &signed_for(model)["contents"][1]["parts"];
+        assert_eq!(
+            parts[0]["thoughtSignature"], SIGNATURE_PLACEHOLDER,
+            "{model}"
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "own");
+    }
+    assert!(needs_signatures(None));
+}
 
-    let parts = &signed_for("models/gemini-2.5-flash")["contents"][1]["parts"];
-    assert!(parts[0].get("thoughtSignature").is_none(), "{parts}");
+/// The signatures of the `model` contents of `contents`, written for a Gemini 3
+/// or later model: each content's parts as their signature, or `-` for none.
+fn signatures(contents: Value) -> Vec<Vec<String>> {
+    let body = json!({ "contents": contents });
+    let v = written(body, |chat| chat.model = Some("gemini-4-argon".into())).expect("a request");
+    let sig = |p: &Value| {
+        p.get("thoughtSignature")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_owned()
+    };
+    v["contents"]
+        .as_array()
+        .expect("contents")
+        .iter()
+        .filter(|c| c["role"] == "model")
+        .map(|c| {
+            c["parts"]
+                .as_array()
+                .expect("parts")
+                .iter()
+                .map(sig)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_after_text_takes_the_placeholder_too() {
+    // Gemini 3.8 and 4 refuse [call, text, call] with only the first call signed.
+    let call = |n: &str| json!({ "functionCall": { "name": n, "args": {} } });
+    let answer = |n: &str| json!({ "functionResponse": { "name": n, "response": {} } });
+    let got = signatures(json!([
+        { "role": "user", "parts": [{ "text": "go" }] },
+        { "role": "model", "parts": [call("f"), call("g"), { "text": "and" }, call("h"), call("i")] },
+        { "role": "user", "parts": [answer("f"), answer("g"), answer("h"), answer("i")] },
+    ]));
+    let p = SIGNATURE_PLACEHOLDER;
+    assert_eq!(got, [[p, "-", "-", p, "-"]]);
+}
+
+#[test]
+fn only_the_current_turn_is_signed() {
+    // A turn starts at the last user content that answers no call.
+    let call = json!({ "functionCall": { "name": "f", "args": {} } });
+    let answer = json!({ "functionResponse": { "name": "f", "response": {} } });
+    let got = signatures(json!([
+        { "role": "user", "parts": [{ "text": "first" }] },
+        { "role": "model", "parts": [call] },
+        { "role": "user", "parts": [answer] },
+        { "role": "model", "parts": [{ "text": "done" }] },
+        { "role": "user", "parts": [{ "text": "second" }] },
+        { "role": "model", "parts": [call] },
+        { "role": "user", "parts": [answer] },
+        { "role": "model", "parts": [call] },
+    ]));
+    let p = SIGNATURE_PLACEHOLDER;
+    assert_eq!(got, [vec!["-"], vec!["-"], vec![p], vec![p]]);
 }
 
 /// Writes each value as one event whose data spans two lines.
@@ -789,9 +1177,9 @@ fn a_json_array_element_joins_the_data_lines_of_its_event() {
 }
 
 #[test]
-fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
+fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_own() {
     use respan_gateway_conversation::{Effort, Reasoning};
-    for level in ["minimal", "low", "medium", "high"] {
+    for level in ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] {
         let v = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
             "generationConfig": { "thinkingConfig": { "thinkingLevel": level } } });
         let chat = GeminiGenerate.decode_json(&v).expect("read");
@@ -815,7 +1203,95 @@ fn a_thinking_level_gemini_lacks_stays_native_and_the_kinds_is_its_highest() {
     });
     assert_eq!(
         sent.ok().map(|v| v["generationConfig"].clone()),
-        Some(json!({ "thinkingConfig": { "thinkingLevel": "high" } }))
+        Some(json!({ "thinkingConfig": { "thinkingLevel": "XHIGH" } }))
+    );
+}
+
+#[test]
+fn thinking_level_round_trip_preserves_original_case() {
+    for (input_level, expected_encoded, expected_respelled) in [
+        ("XHIGH", "XHIGH", "XHIGH"),
+        ("xhigh", "XHIGH", "xhigh"),
+        ("HIGH", "HIGH", "HIGH"),
+    ] {
+        let original = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "x" }] }],
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": input_level } },
+        });
+        let chat = GeminiGenerate.decode_json(&original).expect("read");
+        let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode");
+        assert_eq!(
+            encoded["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected_encoded,
+            "{input_level}"
+        );
+        GeminiGenerate::respell(&original, &mut encoded);
+        assert_eq!(
+            encoded["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected_respelled,
+            "{input_level}"
+        );
+    }
+}
+
+#[test]
+fn native_gemini_round_trip_preserves_property_ordering_and_plain_mime() {
+    let response_schema = json!({
+        "type": "OBJECT",
+        "properties": {
+            "b": { "type": "STRING" },
+            "a": { "type": "INTEGER" },
+        },
+        "propertyOrdering": ["b", "a"],
+    });
+    let tool_params = json!({
+        "type": "OBJECT",
+        "properties": {
+            "city": { "type": "STRING" },
+            "unit": { "type": "STRING", "nullable": true },
+        },
+        "propertyOrdering": ["city", "unit"],
+    });
+    let original = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "weather?" }] }],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": tool_params,
+            }]
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+        },
+    });
+    let chat = GeminiGenerate.decode_json(&original).expect("read");
+    let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode");
+    GeminiGenerate::respell(&original, &mut encoded);
+    assert_eq!(
+        encoded["generationConfig"]["responseSchema"],
+        response_schema
+    );
+    assert!(
+        encoded["generationConfig"]
+            .get("responseJsonSchema")
+            .is_none()
+    );
+    let decl = &encoded["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["parameters"], tool_params);
+    assert!(decl.get("parametersJsonSchema").is_none());
+
+    // `responseMimeType: "text/plain"` survives even when `generationConfig` would be empty.
+    let plain = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "responseMimeType": "text/plain" },
+    });
+    let chat = GeminiGenerate.decode_json(&plain).expect("read plain");
+    let mut encoded = GeminiGenerate.encode_request(&chat).expect("encode plain");
+    assert!(encoded.get("generationConfig").is_none());
+    GeminiGenerate::respell(&plain, &mut encoded);
+    assert_eq!(
+        encoded["generationConfig"]["responseMimeType"],
+        "text/plain"
     );
 }
 
@@ -831,6 +1307,33 @@ fn effort_thinking(model: &str, effort: &str) -> Result<Value, Fault> {
 }
 
 #[test]
+fn older_models_receive_no_translated_thinking_settings() {
+    for thinking in [
+        json!({"thinkingBudget": 2048}),
+        json!({"includeThoughts": true}),
+        json!({"thinkingLevel": "HIGH", "includeThoughts": false}),
+    ] {
+        let mut call = Map::from_iter([(
+            "generationConfig".into(),
+            json!({"temperature": 1, "thinkingConfig": thinking}),
+        )]);
+        let mut newer = call.clone();
+        super::request::effort_thinking("gemini-2.0-flash", &mut call);
+        assert_eq!(
+            Value::Object(call),
+            json!({"generationConfig": {"temperature": 1}})
+        );
+        super::request::effort_thinking("gemini-2.5-flash", &mut newer);
+        let expected = if thinking.get("thinkingLevel").is_some() {
+            json!({"thinkingBudget": 4096, "includeThoughts": false})
+        } else {
+            thinking
+        };
+        assert_eq!(newer["generationConfig"]["thinkingConfig"], expected);
+    }
+}
+
+#[test]
 fn a_chats_effort_is_the_thinking_its_gemini_has() {
     let budget = |n: u64, shown: bool| json!({ "thinkingBudget": n, "includeThoughts": shown });
     let level = |l: &str, shown: bool| json!({ "thinkingLevel": l, "includeThoughts": shown });
@@ -842,17 +1345,30 @@ fn a_chats_effort_is_the_thinking_its_gemini_has() {
         ("gemini-2.5-flash-lite", "low", budget(1024, true)),
         ("gemini-2.5-flash-lite", "medium", budget(2048, true)),
         ("gemini-2.5-flash-lite", "high", budget(4096, true)),
-        ("gemini-3.5-flash-lite", "none", level("low", false)),
-        ("gemini-3.5-flash-lite", "minimal", level("low", true)),
-        ("gemini-3.5-flash-lite", "low", level("low", true)),
-        ("gemini-3.5-flash-lite", "medium", level("high", true)),
-        ("gemini-3.5-flash-lite", "high", level("high", true)),
-        ("gemini-3-flash-preview", "none", level("minimal", false)),
-        ("gemini-3-flash-preview", "minimal", level("minimal", true)),
-        ("gemini-3-flash-preview", "medium", level("medium", true)),
-        ("gemini-3.1-pro-preview", "minimal", level("low", true)),
-        ("gemini-3.1-pro-preview", "medium", level("medium", true)),
+        ("gemini-3.5-flash-lite", "none", level("LOW", false)),
+        ("gemini-3.5-flash-lite", "minimal", level("LOW", true)),
+        ("gemini-3.5-flash-lite", "low", level("LOW", true)),
+        ("gemini-3.5-flash-lite", "medium", level("HIGH", true)),
+        ("gemini-3.5-flash-lite", "high", level("HIGH", true)),
+        ("gemini-3-flash-preview", "none", level("MINIMAL", false)),
+        ("gemini-3-flash-preview", "minimal", level("MINIMAL", true)),
+        ("gemini-3-flash-preview", "medium", level("MEDIUM", true)),
+        ("gemini-3.1-pro-preview", "minimal", level("LOW", true)),
+        ("gemini-3.1-pro-preview", "medium", level("MEDIUM", true)),
+        ("gemini-3-1-flash", "minimal", level("MINIMAL", true)),
+        (
+            "google/models/Gemini-3-1-Pro-Preview",
+            "medium",
+            level("MEDIUM", true),
+        ),
+        ("gemini-3-5-flash-lite", "medium", level("HIGH", true)),
+        ("gemini-4-neon", "xhigh", level("XHIGH", true)),
+        ("gemini-4.0-neon", "xhigh", level("XHIGH", true)),
+        ("gemini-4-0-neon", "xhigh", level("XHIGH", true)),
+        ("gemini-4.1-neon", "xhigh", level("HIGH", true)),
         ("gemini-2.0-flash", "high", Value::Null),
+        ("google/GEMINI-2-0-FLASH", "high", Value::Null),
+        ("models/gemini-2-5-flash", "minimal", budget(1, true)),
     ];
     for (model, effort, want) in cases {
         assert_eq!(
@@ -909,6 +1425,33 @@ fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
     }
 }
 
+#[test]
+fn an_empty_text_beside_a_call_is_no_empty_part() {
+    let call = json!({ "id": "c1", "type": "function",
+        "function": { "name": "f", "arguments": "{}" } });
+    let body = json!({ "model": "gemini-2.5-flash", "messages": [
+        { "role": "system", "content": "" },
+        { "role": "user", "content": "hi" },
+        { "role": "assistant", "content": "", "tool_calls": [call] },
+        { "role": "tool", "tool_call_id": "c1", "content": "ok" },
+    ] });
+    let chat = OpenAiChat
+        .decode_request(Bytes::from(body.to_string()))
+        .expect("read");
+    let v = Value::Object(GeminiGenerate.encode_request(&chat).expect("written"));
+    let call = json!({ "functionCall": { "name": "f", "args": {}, "id": "c1" } });
+    assert_eq!(v["contents"][1]["parts"], json!([call]), "{v}");
+    assert!(v.get("systemInstruction").is_none(), "{v}");
+    // An empty text that carries a signature is Gemini's own, and kept.
+    let signed = json!({ "contents": [{ "role": "model", "parts": [
+        { "functionCall": { "name": "f", "args": {} } },
+        { "text": "", "thoughtSignature": "t" },
+    ] }] });
+    let v = written(signed, |_| {}).expect("written");
+    let kept = json!({ "text": "", "thoughtSignature": "t" });
+    assert_eq!(v["contents"][0]["parts"][1], kept, "{v}");
+}
+
 /// Gemini has no part for a call the gateway ran: a client of it gets what
 /// it got before such calls were shown.
 #[test]
@@ -950,4 +1493,45 @@ fn a_call_the_gateway_ran_and_its_result_are_left_out() {
     assert_eq!(stream(true), stream(false));
     let body = |ran| body_of(&reply(ran)).expect("a body");
     assert_eq!(body(true), body(false));
+}
+
+#[test]
+fn translated_media_resolution_omitted_for_gemma_and_pre_gemini_3() {
+    let translated = |model: &str| {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": [
+                { "type": "image_url", "image_url": {
+                    "url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high" } }
+            ] }],
+        });
+        let chat = OpenAiChat
+            .decode_request(Bytes::from(body.to_string()))
+            .expect("read");
+        let mut v = GeminiGenerate.encode_request(&chat).expect("written");
+        GeminiGenerate::translated(&chat, &mut v);
+        Value::Object(v)["contents"][0]["parts"][0]
+            .get("mediaResolution")
+            .cloned()
+    };
+    assert_eq!(translated("gemma-4-31b-it"), None);
+    assert_eq!(translated("google/GEMMA-4-26B-A4B-IT"), None);
+    assert_eq!(translated("gemini-2.5-flash"), None);
+    assert_eq!(
+        translated("gemini-3.8-flash"),
+        Some(json!({ "level": "MEDIA_RESOLUTION_HIGH" }))
+    );
+
+    // Native Gemini requests keep an explicit per-part mediaResolution.
+    let native = json!({
+        "contents": [{ "role": "user", "parts": [{
+            "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+            "mediaResolution": { "level": "MEDIA_RESOLUTION_HIGH" },
+        }] }],
+    });
+    let back = written(native, |c| c.model = Some("gemma-4-31b-it".into())).expect("written");
+    assert_eq!(
+        back["contents"][0]["parts"][0]["mediaResolution"],
+        json!({ "level": "MEDIA_RESOLUTION_HIGH" })
+    );
 }

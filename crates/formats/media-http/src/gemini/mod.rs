@@ -23,6 +23,16 @@ use respan_gateway_conversation_http::gemini::GeminiGenerate;
 use respan_gateway_core::Fault;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::{self, response::Parts as ResponseHead};
+use serde_json::Value;
+
+/// A field of `v` by its name in JSON, `camel`, or in the API's own, `snake`:
+/// Gemini reads both.
+fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> &'a Value {
+    match &v[camel] {
+        Value::Null => &v[snake],
+        said => said,
+    }
+}
 
 /// Whether `s` is a path segment that every reader reads as it is.
 fn is_segment(s: &str) -> bool {
