@@ -10,6 +10,17 @@ export interface ChatStats {
   ttfbMs: number | null;
   totalMs: number;
   finishReason: string | null;
+  blockedReason?: string;
+}
+
+export class InterruptedChatError extends Error {
+  readonly stats: ChatStats;
+
+  constructor(stats: ChatStats) {
+    super("stream ended before completion");
+    this.name = "InterruptedChatError";
+    this.stats = stats;
+  }
 }
 
 /**
@@ -47,16 +58,26 @@ export async function streamChat({
   });
   if (!res.body) throw new Error("The gateway sent an empty response");
 
+  let done = false;
+  let counted = false;
   await readSse(res.body, (event) => {
     const delta = adapter.read(event);
+    if (delta.done) done = true;
+    if (delta.counted) counted = true;
     if (delta.text) {
       stats.ttfbMs ??= performance.now() - started;
       onDelta(delta.text);
     }
     if (delta.finishReason) stats.finishReason = delta.finishReason;
+    if (delta.blockedReason) stats.blockedReason = delta.blockedReason;
     if (delta.inputTokens !== undefined) stats.inputTokens = delta.inputTokens;
     if (delta.outputTokens !== undefined) stats.outputTokens = delta.outputTokens;
   });
+  // A proxy can close an SSE response cleanly in the middle of a reply.
+  // Match the gateway decoders, including Chat's finish + usage fallback.
   stats.totalMs = performance.now() - started;
+  if (!done && !(counted && stats.finishReason)) {
+    throw new InterruptedChatError(stats);
+  }
   return stats;
 }

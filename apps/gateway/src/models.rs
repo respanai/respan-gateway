@@ -15,10 +15,11 @@ use respan_gateway_core::Fault;
 use respan_gateway_core::futures::future::join_all;
 use respan_gateway_http::http::{HeaderMap, StatusCode};
 use respan_gateway_http_faults::Status;
+use respan_gateway_media_http::gemini::GeminiEmbeddings;
 use serde_json::{Value, json};
 
 use crate::auth;
-use crate::compose::Upstream;
+use crate::compose::Plan;
 use crate::formats::{first_of_each_kind, kind};
 use crate::requests::rfc3339;
 use respan_gateway_plugin_routing::Routes;
@@ -69,14 +70,15 @@ pub struct Probe {
 pub struct Models {
     listings: Vec<Listing>,
     routes: Arc<Routes>,
+    gemini_embeddings: bool,
     cached: Mutex<Option<(Instant, Value)>>,
     /// Whether every provider has answered its first listing, or failed to.
     listed: tokio::sync::watch::Sender<bool>,
 }
 
 impl Models {
-    pub fn new(upstreams: &[Upstream], routes: Arc<Routes>) -> Self {
-        let listings = upstreams.iter().map(|u| Listing {
+    pub fn new(plan: &Plan) -> Self {
+        let listings = plan.upstreams.iter().map(|u| Listing {
             provider: u.name.clone(),
             source: u.provider.clone(),
             kinds: first_of_each_kind(u.entries.iter().map(|e| (e.kind, e.format.clone()))),
@@ -84,7 +86,8 @@ impl Models {
         });
         Self {
             listings: listings.collect(),
-            routes,
+            routes: plan.routes.clone(),
+            gemini_embeddings: plan.serves(GeminiEmbeddings::NAME),
             cached: Mutex::default(),
             listed: tokio::sync::watch::channel(false).0,
         }
@@ -218,14 +221,16 @@ impl Models {
 
     /// One provider's models, or why it did not say.
     async fn fetch(&self, listing: &Listing) -> Result<Vec<Value>, String> {
-        let Some(listed) = self.get(listing).await else {
-            return Ok(Vec::new());
-        };
-        let models = listed.map_err(|r| format!("{}: {}", listing.provider, r.why))?;
         // The list's models, each of the kind the list says, else its name,
         // with the config's declaration laid over it; then the models it
         // declares that the list does not name.
-        let mut cards: Vec<Model> = models;
+        // A session-only provider can have declarations without an HTTP list.
+        let mut cards = self
+            .get(listing)
+            .await
+            .transpose()
+            .map_err(|r| format!("{}: {}", listing.provider, r.why))?
+            .unwrap_or_default();
         for card in &mut cards {
             card.provider.clone_from(&listing.provider);
             card.kind
@@ -270,9 +275,11 @@ impl Models {
 /// name says otherwise.
 pub(crate) fn kind_of(id: &str) -> &'static str {
     let id = id.to_ascii_lowercase();
+    let name = id.rsplit('/').next().unwrap_or_default();
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
     let has = |words: &[&str]| words.iter().any(|w| id.contains(w));
     match () {
-        _ if has(&["embed"]) => kind::EMBEDDING,
+        _ if has(&["embed"]) || name == "bge-m3" => kind::EMBEDDING,
         _ if has(&[
             "dall-e",
             "gpt-image",
@@ -289,7 +296,17 @@ pub(crate) fn kind_of(id: &str) -> &'static str {
         _ if has(&["whisper", "transcribe"]) => kind::TRANSCRIPTION,
         _ if has(&["tts"]) => kind::SPEECH,
         _ if has(&["sora", "veo", "gemini-omni"]) => kind::VIDEO,
-        _ if has(&["jev", "clef", "span-02", "decision", "systemone"]) => kind::DECISION,
+        _ if has(&[
+            "jev",
+            "clef",
+            "span-02",
+            "subq-snap",
+            "decision",
+            "systemone",
+        ]) =>
+        {
+            kind::DECISION
+        }
         _ => kind::CHAT,
     }
 }
@@ -348,19 +365,23 @@ fn gemini_error(status: StatusCode, name: &str, message: &str) -> Response {
     (status, Json(body)).into_response()
 }
 
-/// The chat models of an OpenAI-shaped `list` as Gemini lists them: the ones
-/// `generateContent` serves.
-fn gemini_models(list: &Value) -> Vec<Value> {
+/// The chat models as Gemini lists them, plus embedding models when
+/// the gateway serves the native Gemini embedding format.
+fn gemini_models(list: &Value, embeddings: bool) -> Vec<Value> {
     let models = list["data"].as_array().into_iter().flatten();
     models
-        .filter(|m| m["kind"] == "chat")
         .filter_map(|m| {
+            let methods: &[&str] = match m["kind"].as_str() {
+                Some(kind::CHAT) => &["generateContent", "streamGenerateContent"],
+                Some(kind::EMBEDDING) if embeddings => &["embedContent"],
+                _ => return None,
+            };
             let id = m["id"].as_str()?;
             let mut model = json!({
                 "name": format!("models/{id}"),
                 "baseModelId": id,
                 "displayName": m["display_name"].as_str().unwrap_or(id),
-                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                "supportedGenerationMethods": methods,
             });
             let fields = [
                 ("description", "description"),
@@ -380,7 +401,8 @@ fn gemini_models(list: &Value) -> Vec<Value> {
 /// `GET /v1beta/models`: the merged list in Gemini's shape.
 pub async fn list_gemini(State(models): State<Arc<Models>>) -> Response {
     match models.list().await {
-        Ok(list) => Json(json!({ "models": gemini_models(&list) })).into_response(),
+        Ok(list) => Json(json!({ "models": gemini_models(&list, models.gemini_embeddings) }))
+            .into_response(),
         Err(why) => gemini_error(StatusCode::BAD_GATEWAY, "UNAVAILABLE", &why),
     }
 }
@@ -393,7 +415,7 @@ pub async fn get_gemini(State(models): State<Arc<Models>>, Path(model): Path<Str
         Err(why) => return gemini_error(StatusCode::BAD_GATEWAY, "UNAVAILABLE", &why),
     };
     let wanted = format!("models/{model}");
-    match gemini_models(&list)
+    match gemini_models(&list, models.gemini_embeddings)
         .into_iter()
         .find(|m| m["name"] == wanted)
     {
@@ -409,6 +431,126 @@ pub async fn get_gemini(State(models): State<Arc<Models>>, Path(model): Path<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gemini_model_endpoints_discover_native_embeddings_when_served() {
+        use axum::{Router, body::Body, routing::get};
+        use respan_gateway_http::{http::Request, http_body_util::BodyExt};
+        use tower::ServiceExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local provider listener");
+        let addr = listener.local_addr().expect("local provider address");
+        let upstream = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{"id": "local-embedding", "object": "model", "owned_by": "test"}],
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, upstream)
+                .await
+                .expect("local provider");
+        });
+
+        for (format, listed) in [("gemini-embeddings", true), ("openai-embeddings", false)] {
+            let config = crate::Config::parse(&format!(
+                r#"
+formats = ["{format}"]
+
+[providers.local]
+formats = ["openai-embeddings"]
+base_url = "http://{addr}/v1"
+key = "test"
+
+[plugins.routing]
+listings = false
+"#,
+            ))
+            .expect("embedding gateway config");
+            let app = crate::App::new(config).expect("embedding gateway");
+            let request = async |path: &str| {
+                let req = Request::builder()
+                    .uri(path)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .expect("model request");
+                let response = app.router().oneshot(req).await.expect("model response");
+                let status = response.status();
+                let bytes = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("response body")
+                    .to_bytes();
+                let data = serde_json::from_slice::<Value>(&bytes).expect("response JSON");
+                (status, data)
+            };
+
+            let (status, list) = request("/v1beta/models").await;
+            assert_eq!(status, StatusCode::OK, "{list}");
+            let (status, model) = request("/v1beta/models/local-embedding").await;
+            if listed {
+                assert_eq!(
+                    list["models"][0]["name"], "models/local-embedding",
+                    "{list}"
+                );
+                assert_eq!(status, StatusCode::OK, "{model}");
+                assert_eq!(model, list["models"][0]);
+                assert_eq!(model["supportedGenerationMethods"], json!(["embedContent"]));
+            } else {
+                assert_eq!(list["models"], json!([]));
+                assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declared_realtime_model_is_listed_without_an_http_api() {
+        let config = crate::config::Config::parse(
+            r#"
+formats = ["openai-realtime"]
+
+[providers.voice]
+formats = ["openai-realtime"]
+base_url = "wss://voice.example/v1"
+
+[models."voice/production-voice"]
+kind = "realtime"
+display_name = "Realtime Voice"
+
+[plugins.routing]
+listings = false
+"#,
+        )
+        .expect("a realtime configuration");
+        let app = crate::App::new(config).expect("a realtime gateway");
+        let (models, failures) = app.models().await;
+
+        assert!(failures.is_empty());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "production-voice");
+        assert_eq!(models[0]["owned_by"], "voice");
+        assert_eq!(models[0]["kind"], "realtime");
+        assert_eq!(models[0]["display_name"], "Realtime Voice");
+    }
+
+    #[test]
+    fn bge_m3_is_an_embedding_model_with_or_without_a_namespace_and_tag() {
+        for id in [
+            "bge-m3",
+            "BAAI/bge-m3",
+            "bge-m3:latest",
+            "example/bge-m3:q8_0",
+        ] {
+            assert_eq!(kind_of(id), kind::EMBEDDING, "{id}");
+        }
+        assert_eq!(kind_of("BAAI/bge-reranker-v2-m3"), kind::CHAT);
+    }
 
     #[test]
     fn a_models_kind_is_read_from_its_name() {
@@ -438,6 +580,8 @@ mod tests {
         assert_eq!(kind("gemini-embedding-001"), "embedding");
         assert_eq!(kind("jev-latest"), "decision");
         assert_eq!(kind("span-02"), "decision");
+        assert_eq!(kind("subq-snap-1.3"), "decision");
+        assert_eq!(kind("subq-savant-1.4"), "chat");
         assert_eq!(kind("gpt-6-luna-decisions"), "decision");
     }
 }

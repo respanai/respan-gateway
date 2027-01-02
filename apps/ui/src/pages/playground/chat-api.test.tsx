@@ -1,7 +1,8 @@
-import { screen } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { json, renderApp, serve } from "@/test/render";
+import * as served from "@/lib/served";
 import { ChatTab } from "./chat";
 
 const serveAll = [
@@ -27,6 +28,7 @@ describe("ChatTab API selector", () => {
           ["message_start", { message: { usage: { input_tokens: 3 } } }],
           ["content_block_delta", { delta: { type: "text_delta", text: "Bonjour" } }],
           ["message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }],
+          ["message_stop", { type: "message_stop" }],
         ),
       "GET /ui/api/requests": () =>
         json({
@@ -84,30 +86,150 @@ describe("ChatTab API selector", () => {
   });
 });
 
-it("keeps partial replies in the conversation after a stream error", async () => {
-  let count = 0;
-  const calls = serve({
+const interruptedCases = [
+  {
+    format: "openai-chat", endpoint: "/v1/chat/completions",
+    partial: ["message", { choices: [{ delta: { content: "The answer starts here." } }] }],
+    error: ["message", { error: { message: "stream ended before completion" } }],
+    complete: [
+      ["message", { choices: [{ delta: { content: "And continues here." }, finish_reason: "stop" }] }],
+      ["message", { choices: [], usage: { prompt_tokens: 7, completion_tokens: 3 } }],
+    ],
+    history: { messages: [{ role: "user", content: "Start" }, { role: "assistant", content: "The answer starts here." }, { role: "user", content: "Continue" }] },
+  },
+  {
+    format: "anthropic-messages", endpoint: "/v1/messages",
+    partial: ["content_block_delta", { delta: { type: "text_delta", text: "The answer starts here." } }],
+    error: ["error", { error: { message: "stream ended before completion" } }],
+    complete: [
+      ["message_start", { message: { usage: { input_tokens: 7 } } }],
+      ["content_block_delta", { delta: { type: "text_delta", text: "And continues here." } }],
+      ["message_delta", { usage: { output_tokens: 3 } }], ["message_stop", {}],
+    ],
+    history: { messages: [{ role: "user", content: "Start" }, { role: "assistant", content: "The answer starts here." }, { role: "user", content: "Continue" }] },
+  },
+  {
+    format: "openai-responses", endpoint: "/v1/responses",
+    partial: ["response.output_text.delta", { delta: "The answer starts here." }],
+    error: ["error", { message: "stream ended before completion" }],
+    complete: [
+      ["response.output_text.delta", { delta: "And continues here." }],
+      ["response.completed", { response: { usage: { input_tokens: 7, output_tokens: 3 } } }],
+    ],
+    history: { input: [{ role: "user", content: "Start" }, { role: "assistant", content: "The answer starts here." }, { role: "user", content: "Continue" }] },
+  },
+  {
+    format: "gemini-generate", endpoint: "/v1beta/models/gpt-6-luna:streamGenerateContent",
+    partial: ["message", { candidates: [{ content: { parts: [{ text: "The answer starts here." }] } }] }],
+    error: ["message", { error: { message: "stream ended before completion" } }],
+    complete: [
+      ["message", { candidates: [{ content: { parts: [{ text: "And continues here." }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3 } }],
+    ],
+    history: { contents: [{ role: "user", parts: [{ text: "Start" }] }, { role: "model", parts: [{ text: "The answer starts here." }] }, { role: "user", parts: [{ text: "Continue" }] }] },
+  },
+] satisfies { format: string; endpoint: string; partial: [string, unknown]; error: [string, unknown]; complete: [string, unknown][]; history: object }[];
+
+describe.each(interruptedCases)("$format interrupted reply", ({ format, endpoint, partial, error, complete, history }) => {
+  it.each(["error event", "silent EOF"])("keeps partial replies after %s", async (end) => {
+    let count = 0;
+    const key = `POST ${endpoint}`;
+    const calls = serve({
+      "GET /v1/models": () => json({ object: "list", data: [] }),
+      "GET /ui/api/routes": () => json({ serve: [{ format, kind: "chat", endpoints: [key] }], routes: [], defaults: [] }),
+      "GET /ui/api/providers": () => json({ providers: [] }),
+      "GET /ui/api/requests": () => json({ requests: [] }),
+      [key]: () => ++count === 1
+        ? stream(partial, ...(end === "silent EOF" ? [] : [error]))
+        : stream(...complete),
+    });
+    renderApp(<ChatTab />);
+    await userEvent.type(await screen.findByLabelText("Message"), "Start{Enter}");
+    expect(await screen.findByText("Response interrupted")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy reply" })).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Message"), "Continue{Enter}");
+    expect(await screen.findByText(/3 tokens/)).toBeInTheDocument();
+    expect(await screen.findByText("And continues here.")).toBeInTheDocument();
+    expect(screen.getByText("The answer starts here.")).toBeInTheDocument();
+    const request = calls.filter((c) => c.key === key)[1];
+    expect(JSON.parse(String(request.init.body))).toMatchObject(history);
+  });
+});
+
+it("labels a blocked Gemini prompt without presenting a generated reply", async () => {
+  serve({
+    "GET /v1/models": () => json({ object: "list", data: [] }),
+    "GET /ui/api/routes": () => json({ serve: [{ format: "gemini-generate", kind: "chat", endpoints: ["POST /v1beta/models/{model}:streamGenerateContent"] }], routes: [], defaults: [] }),
+    "GET /ui/api/providers": () => json({ providers: [] }),
+    "GET /ui/api/requests": () => json({ requests: [] }),
+    "POST /v1beta/models/gpt-6-luna:streamGenerateContent": () => stream(["message", { promptFeedback: { blockReason: "SAFETY" } }]),
+  });
+  renderApp(<ChatTab />);
+  await userEvent.type(await screen.findByLabelText("Message"), "Start{Enter}");
+  expect(await screen.findByText("Prompt blocked: SAFETY")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Copy reply" })).not.toBeInTheDocument();
+});
+
+it("keeps request details with the current conversation after clearing", async () => {
+  const record = (id: string, provider: string) => ({
+    id,
+    started_at: new Date().toISOString(),
+    method: "POST",
+    path: "/v1/chat/completions",
+    format: "openai-chat",
+    kind: "chat" as const,
+    model: "gpt-6-luna",
+    provider,
+    status: 200,
+    duration_ms: 50,
+    ttfb_ms: null,
+    stream: true,
+    usage: null,
+    error: null,
+  });
+  let resolvePrevious!: (value: ReturnType<typeof record>) => void;
+  const delayed = new Promise<ReturnType<typeof record>>((resolve) => { resolvePrevious = resolve; });
+  // Spy on locateCall so background retries from earlier tests in this file
+  // (which share the global fetch stub) cannot consume this test's mock calls.
+  const lookup = vi.spyOn(served, "locateCall")
+    .mockReturnValueOnce(delayed)
+    .mockResolvedValueOnce(record("r_current", "current-provider"))
+    .mockResolvedValue(undefined);
+  const complete = (reply: string) => stream(
+    ["message", { choices: [{ delta: { content: reply }, finish_reason: "stop" }] }],
+  );
+  const answer = vi.fn()
+    .mockImplementationOnce(() => complete("Previous reply."))
+    .mockImplementationOnce(() => complete("Current reply."));
+  serve({
     "GET /v1/models": () => json({ object: "list", data: [] }),
     "GET /ui/api/routes": () => json({ serve: serveAll.slice(0, 1), routes: [], defaults: [] }),
     "GET /ui/api/providers": () => json({ providers: [] }),
     "GET /ui/api/requests": () => json({ requests: [] }),
-    "POST /v1/chat/completions": () => ++count === 1
-      ? stream(
-          ["message", { choices: [{ delta: { content: "The answer starts here." } }] }],
-          ["message", { error: { message: "stream ended before completion", code: "truncated" } }],
-        )
-      : stream(["message", { choices: [{ delta: { content: "And continues here." }, finish_reason: "stop" }] }]),
+    "POST /v1/chat/completions": answer,
   });
-  renderApp(<ChatTab />);
-  await userEvent.type(await screen.findByLabelText("Message"), "Start{Enter}");
-  expect(await screen.findByText("Response interrupted")).toBeInTheDocument();
-  await userEvent.type(screen.getByLabelText("Message"), "Continue{Enter}");
-  expect(await screen.findByText("And continues here.")).toBeInTheDocument();
-  expect(screen.getByText("The answer starts here.")).toBeInTheDocument();
-  const request = calls.filter((c) => c.key === "POST /v1/chat/completions")[1];
-  expect(JSON.parse(String(request.init.body)).messages).toEqual([
-    { role: "user", content: "Start" },
-    { role: "assistant", content: "The answer starts here." },
-    { role: "user", content: "Continue" },
-  ]);
+  try {
+    renderApp(<ChatTab />);
+
+    await userEvent.type(await screen.findByLabelText("Message"), "First{Enter}");
+    expect(await screen.findByText("Previous reply.")).toBeInTheDocument();
+    await waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
+    await userEvent.click(screen.getByRole("button", { name: "Clear conversation" }));
+
+    await userEvent.type(screen.getByLabelText("Message"), "Second{Enter}");
+    expect(await screen.findByText("Current reply.")).toBeInTheDocument();
+    const details = await screen.findByRole("link", { name: "Request details" });
+    expect(details).toHaveAttribute("href", "/requests/r_current");
+    expect(screen.getByText("current-provider")).toBeInTheDocument();
+
+    await act(async () => {
+      resolvePrevious(record("r_previous", "previous-provider"));
+      await delayed;
+    });
+    expect(screen.queryByText("Previous reply.")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Request details" })).toHaveAttribute("href", "/requests/r_current");
+    expect(screen.getByText("current-provider")).toBeInTheDocument();
+    expect(screen.queryByText("previous-provider")).not.toBeInTheDocument();
+  } finally {
+    lookup.mockRestore();
+  }
 });
