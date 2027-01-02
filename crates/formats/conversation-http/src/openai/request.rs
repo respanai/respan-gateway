@@ -537,6 +537,14 @@ pub(crate) fn write_response_format(input: &Input) -> Option<Value> {
     })
 }
 
+/// Whether `model` may be asked for its reasoning encrypted
+/// (`include: ["reasoning.encrypted_content"]`): every model but a GPT before
+/// GPT-5, which has no reasoning and refuses the ask. A model whose name is no
+/// GPT's, such as an o-series one, may.
+pub(crate) fn takes_encrypted_reasoning(model: &str) -> bool {
+    gpt_version(&model.to_ascii_lowercase()).is_none_or(|version| version >= (5, 0))
+}
+
 /// The version a GPT `model` names, as `gpt-5.4-mini` is 5.4.
 fn gpt_version(model: &str) -> Option<(u32, u32)> {
     fn number(s: &str) -> Option<(u32, &str)> {

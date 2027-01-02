@@ -18,10 +18,11 @@ use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
 use respan_gateway_http::http::{self, request::Parts as RequestHead};
 use respan_gateway_http::path::{escape, set_path};
 use respan_gateway_http::{Connect, Decoder, Encoder, ProviderIo, Upstream, Whole};
-use respan_gateway_media::embedding::{Embedding, Input, InputType, Item, Output, Start};
+use respan_gateway_media::embedding::{Input, InputType, Item, Output, Start};
 use serde_json::{Value, json};
 
-use crate::edge::{bind_provider, sends};
+use crate::edge::{bind_provider, embedding_vectors, sends};
+use std::sync::{Arc, OnceLock};
 
 const NAME: &str = "bedrock-embeddings";
 /// The header Bedrock counts a call's input tokens in.
@@ -112,11 +113,26 @@ impl Format<ProviderIo, Output, Input> for BedrockEmbeddings {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(bind_provider(io, NAME, post, |head, call| {
-            let tokens = head.headers.get(INPUT_TOKENS).and_then(|v| v.to_str().ok());
-            let tokens = tokens.and_then(|n| n.parse::<u64>().ok());
-            Some(read_response(model_of(call.uri()), tokens))
-        }))
+        // How many vectors the call asks for: one a text.
+        let asked = Arc::new(OnceLock::new());
+        let seen = Arc::clone(&asked);
+        Ok(bind_provider(
+            io,
+            NAME,
+            move |head, input: &Input| {
+                _ = seen.set(input.items.len());
+                post(head, input)
+            },
+            move |head, call| {
+                let tokens = head.headers.get(INPUT_TOKENS).and_then(|v| v.to_str().ok());
+                let tokens = tokens.and_then(|n| n.parse::<u64>().ok());
+                Some(read_response(
+                    model_of(call.uri()),
+                    tokens,
+                    asked.get().copied(),
+                ))
+            },
+        ))
     }
 }
 
@@ -182,9 +198,13 @@ fn model_of(uri: &http::Uri) -> Option<String> {
     Some(percent_decode_str(model).decode_utf8_lossy().into_owned())
 }
 
-/// The decoder of an answer to a call of `model`, its input tokens as the
-/// header counts them.
-fn read_response(model: Option<String>, tokens: Option<u64>) -> Box<dyn Decoder<Output>> {
+/// The decoder of an answer to a call of `model` for `asked` vectors, if
+/// known, its input tokens as the header counts them.
+fn read_response(
+    model: Option<String>,
+    tokens: Option<u64>,
+    asked: Option<usize>,
+) -> Box<dyn Decoder<Output>> {
     Box::new(Whole::new(move |raw: Bytes, out: &mut Vec<Output>| {
         let v: Value = serde_json::from_slice(&raw)
             .map_err(|_| Fault::upstream("Bedrock's answer is not JSON"))?;
@@ -198,15 +218,18 @@ fn read_response(model: Option<String>, tokens: Option<u64>) -> Box<dyn Decoder<
         if vectors.is_empty() {
             return Err(Fault::upstream("Bedrock's answer holds no vector"));
         }
-        out.push(Output::Start(Start::new(model.clone())));
-        for (at, vector) in vectors.into_iter().enumerate() {
-            let numbers = vector.as_array().into_iter().flatten();
-            let vector = numbers
-                .map(|n| n.as_f64().map(|n| n as f32))
-                .collect::<Option<_>>();
-            let vector = vector.ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
-            out.push(Output::Embedding(Embedding::new(at as u32, vector)));
+        if let Some(asked) = asked.filter(|&asked| asked != vectors.len()) {
+            let held = vectors.len();
+            let what = format!("Bedrock's answer holds {held} vectors for {asked} texts");
+            return Err(Fault::upstream(what));
         }
+        let staged = embedding_vectors(
+            vectors,
+            true,
+            "Bedrock returned vectors of different dimensions",
+        )?;
+        out.push(Output::Start(Start::new(model.clone())));
+        out.extend(staged.into_iter().map(Output::Embedding));
         let counted = v["inputTextTokenCount"].as_u64().or(tokens);
         out.extend(counted.map(|n| Output::Usage(Usage::new(n, 0))));
         Ok(())
@@ -216,7 +239,8 @@ fn read_response(model: Option<String>, tokens: Option<u64>) -> Box<dyn Decoder<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use respan_gateway_core::Native;
+    use respan_gateway_core::{FaultKind, Native};
+    use respan_gateway_media::embedding::Embedding;
 
     fn call(
         model: &str,
@@ -303,13 +327,50 @@ mod tests {
     }
 
     fn read(model: &str, tokens: Option<u64>, answer: Value) -> Vec<Output> {
-        let mut decoder = read_response(Some(model.into()), tokens);
+        let mut decoder = read_response(Some(model.into()), tokens, None);
         let mut out = Vec::new();
         decoder
             .decode(answer.to_string().into(), &mut out)
             .expect("read");
         decoder.end(Ok(()), &mut out).expect("ended");
         out
+    }
+
+    #[test]
+    fn an_empty_cohere_vector_is_a_provider_fault() {
+        let mut decoder = read_response(Some("cohere.embed-v4:0".into()), None, Some(1));
+        let mut out = Vec::new();
+        let answer = json!({"embeddings":{"float":[[]]},"texts":["a"]});
+        let fault = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out))
+            .expect_err("empty vector");
+        assert!(fault.is(FaultKind::Provider));
+        assert!(fault.message().contains("non-empty array"));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn inconsistent_dimensions() {
+        let mut decoder = read_response(Some("cohere.embed-v4:0".into()), None, Some(2));
+        let mut out = Vec::new();
+        let answer = json!({"embeddings":{"float":[[1,2],[3]]},"texts":["a","b"]});
+        let result = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out));
+        assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{out:?}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn an_answer_of_another_count_of_vectors_than_texts_is_refused() {
+        let mut decoder = read_response(Some("cohere.embed-v4:0".into()), None, Some(2));
+        let mut out = Vec::new();
+        let answer = json!({ "embeddings": { "float": [[0.5]] }, "texts": ["a", "b"] });
+        let read = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out));
+        assert!(read.is_err_and(|f| f.message().contains("1 vectors for 2 texts")));
     }
 
     #[test]
@@ -345,5 +406,44 @@ mod tests {
             .parse()
             .expect("a path");
         assert_eq!(model_of(&uri).as_deref(), Some("us.cohere.embed-v4:0"));
+    }
+
+    #[test]
+    fn json_vectors_outside_f32_range_are_refused() {
+        let decode = |model: &str, answer: Value| -> Result<Vec<Output>, Fault> {
+            let mut decoder = read_response(Some(model.into()), None, None);
+            let mut out = Vec::new();
+            decoder.decode(answer.to_string().into(), &mut out)?;
+            decoder.end(Ok(()), &mut out)?;
+            Ok(out)
+        };
+        for number in [1e100, -1e100] {
+            let cohere = decode(
+                "cohere.embed-v4:0",
+                json!({ "embeddings": { "float": [[number]] } }),
+            );
+            assert!(cohere.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+            let titan = decode(
+                "amazon.titan-embed-text-v2:0",
+                json!({ "embedding": [number] }),
+            );
+            assert!(titan.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+        let finite = [
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+        let events = decode(
+            "amazon.titan-embed-text-v2:0",
+            json!({ "embedding": crate::edge::floats(&finite) }),
+        )
+        .expect("finite vector");
+        assert_eq!(
+            events[1],
+            Output::Embedding(Embedding::new(0, finite.to_vec()))
+        );
     }
 }

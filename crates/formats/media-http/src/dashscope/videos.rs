@@ -166,9 +166,7 @@ pub(super) fn read_job(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         return Err(super::said_error(raw, &v));
     }
     let task = &v["output"];
-    let id = task["task_id"]
-        .as_str()
-        .ok_or_else(|| unreadable("has no id"))?;
+    let id = crate::edge::non_empty(&task["task_id"]).ok_or_else(|| unreadable("has no id"))?;
     let state = task["task_status"].as_str();
     let status = match state {
         Some("PENDING") => Status::Queued,

@@ -41,10 +41,10 @@ pub(crate) use values::{
     decode_tools, each_tool, edit_native, encode_content, encode_message, ended, fits,
     is_gateway_step, lift_marks, location_value, merge_fields, merge_into, merge_missing,
     no_such_tool, only, openai_cache_field, openai_cache_mark, openai_detail, openai_detail_name,
-    own_fields, own_shapes, provided_fields, read_openai_options, remainder, required_str, sealed,
-    search_of, set, source_url, stop_json, take_location, take_strict, take_strings, tidy,
-    unless_file_id, unreadable_media, unsupported_fields, untranslatable, unwritable_content,
-    usage_extra, write_openai_options,
+    own_fields, own_shapes, provided_fields, read_openai_options, remainder, required_str,
+    said_arguments, sealed, search_of, set, source_url, stop_json, take_location, take_strict,
+    take_strings, tidy, unless_file_id, unreadable_media, unsupported_fields, untranslatable,
+    unwritable_content, usage_extra, write_openai_options,
 };
 
 use respan_gateway_conversation::{Assembled, CacheMark, Content, Input, Output};
@@ -189,8 +189,10 @@ pub trait Schema: Copy + Send + Sync + 'static {
     /// Prepare a call of `input` whose client speaks another format: say
     /// what the format must for a client that can name nothing it keeps.
     fn translated(_input: &Input, _v: &mut Map<String, Value>) {}
-    /// Spell the fields of `v` as `original`, the client's request in this
-    /// format, did, where the format has two spellings of one field.
+    /// Finish a call `v` whose client sent `original` in this format: spell
+    /// a field the format spells two ways as the client did, and drop what
+    /// was added to the call that the client did not ask and its model
+    /// refuses.
     fn respell(_original: &Value, _v: &mut Map<String, Value>) {}
     /// The path and query of the call for `input`, if they depend on it or on
     /// whether a stream is asked, such as a model named in the path; `None`

@@ -17,10 +17,11 @@ use respan_gateway_core::Fault;
 use respan_gateway_core::Native;
 use serde_json::{Map, Value, json};
 
+use super::names::{field, is_field, remainder, respell};
 use super::{ROLES, SIGNATURE, SYNTHETIC};
 use crate::schema::{
-    Own, arguments_object, base64_field, edit_native, effort_name, merge_fields, merge_missing,
-    no_such_tool, parse_effort, remainder, required_str, sealed, set, untranslatable,
+    Own, arguments_object, base64_field, edit_native, merge_fields, merge_missing, no_such_tool,
+    parse_effort, required_str, sealed, set, untranslatable,
 };
 
 /// The id a call of Gemini's without one is given: its position, so that its
@@ -58,7 +59,7 @@ impl Calls {
 
 /// A request body's `contents` and `systemInstruction` as messages.
 pub(super) fn read_messages(v: &Value, chat: &mut Input) -> Result<(), Fault> {
-    if let Some(system) = v.get("systemInstruction").filter(|s| !s.is_null()) {
+    if let Some(system) = field(v, "systemInstruction").filter(|s| !s.is_null()) {
         let mut message = Message::new(Role::System, "");
         message.content = Vec::new();
         let mut calls = Calls::default();
@@ -94,7 +95,10 @@ fn read_parts(parts: &Value, message: usize, calls: &mut Calls) -> Result<Vec<Co
         let signed = !matches!(part, Content::Native(_));
         out.push(part);
         // A part's signature is a signature after it.
-        if let Some(s) = p[SIGNATURE].as_str().filter(|_| signed) {
+        if let Some(s) = field(p, SIGNATURE)
+            .and_then(Value::as_str)
+            .filter(|_| signed)
+        {
             out.push(Content::Signature(s.into()));
         }
     }
@@ -115,7 +119,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
     let which: Vec<&str> = payloads
         .iter()
         .copied()
-        .filter(|k| p.get(*k).is_some())
+        .filter(|k| field(p, k).is_some())
         .collect();
     let [which] = which[..] else { return Ok(own()) };
     let part_fields = |known: &[&str]| GeminiGenerate::native(remainder(p, known));
@@ -146,7 +150,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
         }
         "inlineData" | "fileData" => read_media(p, which)?.unwrap_or_else(own),
         "functionCall" => {
-            let call = &p["functionCall"];
+            let call = field(p, which).unwrap_or(&Value::Null);
             let clean = call["args"].is_object() || call["args"].is_null();
             let (Some(name), true) = (call["name"].as_str(), clean) else {
                 return Ok(own());
@@ -173,7 +177,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
             part
         }
         _ => {
-            let response = &p["functionResponse"];
+            let response = field(p, which).unwrap_or(&Value::Null);
             let clean = response.as_object().is_some_and(|o| {
                 o.keys()
                     .all(|k| matches!(k.as_str(), "name" | "response" | "id"))
@@ -186,7 +190,7 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
             let said = Content::from(response["response"].to_string());
             let mut part = Content::tool_result(id, vec![said], false);
             if let Content::ToolResult { native, .. } = &mut part {
-                *native = part_fields(&["functionResponse"]);
+                *native = part_fields(&["functionResponse", SIGNATURE]);
             }
             part
         }
@@ -196,10 +200,11 @@ fn read_part(p: &Value, message: usize, at: usize, calls: &mut Calls) -> Result<
 /// An `inlineData` or `fileData` part, if the kind can say it; one whose
 /// `data` is missing or does not decode is refused.
 fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
-    let data = &p[which];
+    let data = field(p, which).unwrap_or(&Value::Null);
+    let said = |name| field(data, name).unwrap_or(&Value::Null);
     let (mime, source, known): (&str, MediaSource, &[&str]) = match which {
         "inlineData" => {
-            let mime = required_str(&data["mimeType"], "`inlineData.mimeType`")?;
+            let mime = required_str(said("mimeType"), "`inlineData.mimeType`")?;
             let bytes = base64_field(&data["data"], "`inlineData.data`")?;
             (
                 mime,
@@ -208,14 +213,15 @@ fn read_media(p: &Value, which: &str) -> Result<Option<Content>, Fault> {
             )
         }
         _ => {
-            let uri = required_str(&data["fileUri"], "`fileData.fileUri`")?;
-            let Some(mime) = data["mimeType"].as_str() else {
+            let uri = required_str(said("fileUri"), "`fileData.fileUri`")?;
+            let Some(mime) = said("mimeType").as_str() else {
                 return Ok(None);
             };
             (mime, MediaSource::Url(uri.into()), &["mimeType", "fileUri"])
         }
     };
-    let mut fields = remainder(p, &[which]);
+    let mut fields = remainder(p, &[which, SIGNATURE]);
+    respell(&mut fields, &["mediaResolution"]);
     let nested = remainder(data, known);
     if !nested.is_empty() {
         fields.insert(which.into(), nested.into());
@@ -258,9 +264,16 @@ pub(super) fn split_system(chat: &Input) -> Result<(Option<Value>, &[Message]), 
             parts.push(write_part(c, &mut names)?);
         }
     }
-    parts.retain(|p| !p.is_null());
+    parts.retain(|p| !p.is_null() && !empty_text(p));
     let instruction = (!parts.is_empty()).then(|| json!({ "parts": parts }));
     Ok((instruction, rest))
+}
+
+/// Whether `part` is a text part of no text and nothing else, as a Chat
+/// client's `"content": ""` beside its calls is: Gemini refuses one.
+fn empty_text(part: &Value) -> bool {
+    part.as_object()
+        .is_some_and(|p| p.len() == 1 && p.get("text").and_then(Value::as_str) == Some(""))
 }
 
 /// Whether a message's fields are none Gemini writes: none, or another
@@ -294,6 +307,10 @@ pub(super) fn write_messages(messages: &[Message]) -> Result<Vec<Value>, Fault> 
             if let Some(s) = signature {
                 part[SIGNATURE] = s.into();
             }
+            // WARN: an empty text part, which Gemini refuses, is dropped.
+            if empty_text(&part) {
+                continue;
+            }
             parts.push(part);
         }
         // WARN: a message whose every part was dropped is left out.
@@ -326,25 +343,40 @@ pub(super) fn write_messages(messages: &[Message]) -> Result<Vec<Value>, Fault> 
 /// Whether a call to `model` signs the function calls in its history: one
 /// to any model but those before Gemini 3.
 pub fn needs_signatures(model: Option<&str>) -> bool {
-    let model = model.unwrap_or_default();
-    let model = model.strip_prefix("models/").unwrap_or(model);
-    !(model.starts_with("gemini-1") || model.starts_with("gemini-2"))
+    let model = model.unwrap_or_default().to_ascii_lowercase();
+    !matches!(gemini_version(&model), Some((1 | 2, ..)))
 }
 
-/// The first call of each `model` content in request `v` signed with the
-/// placeholder, unless it has a signature of its own.
+/// Request `v` with the placeholder on each call Gemini checks that has no
+/// signature of its own: in the current turn (from the last `user` content
+/// that answers no call), the first call of each run of calls in a `model`
+/// content, as Gemini signs only the first of parallel calls but again each
+/// call after text.
 pub(super) fn sign_calls(v: &mut Map<String, Value>) {
     let Some(Value::Array(contents)) = v.get_mut("contents") else {
         return;
     };
-    for content in contents.iter_mut().filter(|c| c["role"] == "model") {
+    let answers = |c: &Value| {
+        c["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| field(p, "functionResponse").is_some()))
+    };
+    let turn = contents
+        .iter()
+        .rposition(|c| c["role"] == "user" && !answers(c))
+        .unwrap_or(0);
+    for content in contents[turn..].iter_mut().filter(|c| c["role"] == "model") {
         let Some(parts) = content["parts"].as_array_mut() else {
             continue;
         };
-        let first = parts.iter_mut().find(|p| p.get("functionCall").is_some());
-        if let Some(Value::Object(call)) = first {
-            call.entry("thoughtSignature")
-                .or_insert_with(|| super::SIGNATURE_PLACEHOLDER.into());
+        let mut after_call = false;
+        for part in parts.iter_mut() {
+            let call = field(part, "functionCall").is_some();
+            let signed = field(part, SIGNATURE).is_some();
+            if let (true, false, false, Value::Object(part)) = (call, after_call, signed, part) {
+                part.insert(SIGNATURE.into(), super::SIGNATURE_PLACEHOLDER.into());
+            }
+            after_call = call;
         }
     }
 }
@@ -444,10 +476,12 @@ pub fn media_part(media: &Media) -> Value {
             json!({ "fileData": { "fileUri": uri } })
         }
         MediaSource::Url(uri) => {
-            json!({ "fileData": { "mimeType": media.mime_type, "fileUri": uri } })
+            let mime = crate::fields::media_type(&media.mime_type);
+            json!({ "fileData": { "mimeType": mime, "fileUri": uri } })
         }
         MediaSource::Bytes(bytes) => {
-            json!({ "inlineData": { "mimeType": media.mime_type, "data": STANDARD.encode(bytes) } })
+            let mime = crate::fields::media_type(&media.mime_type);
+            json!({ "inlineData": { "mimeType": mime, "data": STANDARD.encode(bytes) } })
         }
     }
 }
@@ -474,6 +508,19 @@ fn write_media(media: &Media, in_result: bool) -> Value {
     part
 }
 
+/// The fields of Gemini's `Schema` that its two spellings differ in.
+const SCHEMA_FIELDS: &[&str] = &[
+    "anyOf",
+    "maxItems",
+    "minItems",
+    "maxLength",
+    "minLength",
+    "maxProperties",
+    "minProperties",
+    "propertyOrdering",
+    "additionalProperties",
+];
+
 /// Gemini's `Schema` (OpenAPI's subset, with upper-case type names) as JSON
 /// Schema, which is what the kind holds: type names in lower case, and
 /// `nullable` as a type that may be null.
@@ -483,18 +530,36 @@ pub(super) fn json_schema(schema: &Value) -> Value {
         Value::Object(fields) => {
             let mut out = Map::new();
             for (key, value) in fields {
-                match key.as_str() {
+                if SCHEMA_FIELDS
+                    .iter()
+                    .any(|name| key != *name && is_field(key, name) && fields.contains_key(*name))
+                {
+                    continue;
+                }
+                let key = SCHEMA_FIELDS
+                    .iter()
+                    .find(|name| is_field(key, name))
+                    .map_or(key.as_str(), |name| *name);
+                match key {
                     "type" if value.is_string() => {
                         let name = value.as_str().unwrap_or_default().to_ascii_lowercase();
-                        out.insert(key.clone(), name.into());
+                        out.insert(key.into(), name.into());
                     }
                     "nullable" | "propertyOrdering" => {}
-                    "properties" if value.is_object() => {
+                    // The names in these are the client's.
+                    "properties" | "patternProperties" | "$defs" | "defs" | "definitions"
+                    | "dependentSchemas" | "dependentRequired" | "dependencies"
+                        if value.is_object() =>
+                    {
                         let props = value.as_object().into_iter().flatten();
                         let props = props.map(|(k, v)| (k.clone(), json_schema(v)));
-                        out.insert(key.clone(), Value::Object(props.collect()));
+                        out.insert(key.into(), Value::Object(props.collect()));
                     }
-                    _ => _ = out.insert(key.clone(), json_schema(value)),
+                    // And these are the client's own JSON.
+                    "default" | "example" | "examples" | "enum" | "const" => {
+                        out.insert(key.into(), value.clone());
+                    }
+                    _ => _ = out.insert(key.into(), json_schema(value)),
                 }
             }
             if fields.get("nullable") == Some(&Value::Bool(true))
@@ -514,7 +579,9 @@ pub(super) fn json_schema(schema: &Value) -> Value {
 fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
     let mut out = (Vec::new(), Vec::new(), true);
     for tool in tools.as_array()? {
-        if *tool == json!({ "googleSearch": {} }) {
+        let one = tool.as_object().is_some_and(|o| o.len() == 1);
+        let runs = |name| one && field(tool, name) == Some(&json!({}));
+        if runs("googleSearch") {
             out.1.push(ProviderTool::WebSearch {
                 allowed_domains: Vec::new(),
                 blocked_domains: Vec::new(),
@@ -523,25 +590,25 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
             });
             continue;
         }
-        if *tool == json!({ "codeExecution": {} }) {
+        if runs("codeExecution") {
             let native = Native::default();
             out.1.push(ProviderTool::CodeExecution { native });
             continue;
         }
-        if *tool == json!({ "urlContext": {} }) {
+        if runs("urlContext") {
             let native = Native::default();
             out.1.push(ProviderTool::UrlFetch { native });
             continue;
         }
         let clean = tool
             .as_object()
-            .is_some_and(|o| o.keys().all(|k| k == "functionDeclarations"));
+            .is_some_and(|o| o.keys().all(|k| is_field(k, "functionDeclarations")));
         if !clean {
             out.2 = false;
             continue;
         }
-        for d in tool["functionDeclarations"]
-            .as_array()
+        for d in field(tool, "functionDeclarations")
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
@@ -556,12 +623,8 @@ fn declarations(tools: &Value) -> Option<(Vec<Tool>, Vec<ProviderTool>, bool)> {
 
 /// A function declaration as the kind's tool, if the kind can say it.
 fn declaration(d: &Value) -> Option<Tool> {
-    let function = d.as_object()?;
     let known = ["name", "description", "parameters", "parametersJsonSchema"];
-    let schema = match (
-        function.get("parameters"),
-        function.get("parametersJsonSchema"),
-    ) {
+    let schema = match (field(d, "parameters"), field(d, "parametersJsonSchema")) {
         (Some(_), Some(_)) => return None,
         (Some(p), None) => json_schema(p),
         (None, Some(p)) => p.clone(),
@@ -578,16 +641,16 @@ fn declaration(d: &Value) -> Option<Tool> {
 
 /// The tool choice `toolConfig` says, if the kind has it all.
 fn choice_of(config: &Value) -> Option<ToolChoice> {
-    let fc = config.get("functionCallingConfig")?;
+    let fc = field(config, "functionCallingConfig")?;
     if !fc
         .as_object()?
         .keys()
-        .all(|k| k == "mode" || k == "allowedFunctionNames")
+        .all(|k| k == "mode" || is_field(k, "allowedFunctionNames"))
     {
         return None;
     }
-    let names: Vec<&str> = fc["allowedFunctionNames"]
-        .as_array()
+    let names: Vec<&str> = field(fc, "allowedFunctionNames")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -617,7 +680,7 @@ pub(super) fn read_tools(v: &Value, chat: &mut Input) {
         let tools = v["tools"].clone();
         edit_native::<GeminiGenerate, _>(&mut chat.native, |f| f.insert("tools".into(), tools));
     }
-    let config = &v["toolConfig"];
+    let config = field(v, "toolConfig").unwrap_or(&Value::Null);
     if !config.is_object() || config.as_object().is_some_and(Map::is_empty) {
         return;
     }
@@ -628,7 +691,9 @@ pub(super) fn read_tools(v: &Value, chat: &mut Input) {
         None => {
             _ = rest.insert(
                 "functionCallingConfig".into(),
-                config["functionCallingConfig"].clone(),
+                field(config, "functionCallingConfig")
+                    .cloned()
+                    .unwrap_or_default(),
             )
         }
     }
@@ -678,7 +743,7 @@ pub(super) fn write_tools(chat: &Input, v: &mut Map<String, Value>) -> Result<()
     let tools = match native("tools") {
         Some(Value::Array(mut own)) => {
             let listed = |name: &Value| {
-                let declared = |t: &Value| t["functionDeclarations"].as_array().cloned();
+                let declared = |t: &Value| field(t, "functionDeclarations")?.as_array().cloned();
                 (own.iter().filter_map(declared).flatten()).any(|d| d["name"] == *name)
             };
             let added: Vec<Value> = (declarations.into_iter())
@@ -755,13 +820,28 @@ fn read_format(config: &mut Map<String, Value>) -> Option<ResponseFormat> {
     Some(format)
 }
 
+/// The fields of `generationConfig` read here that its two spellings differ
+/// in.
+const CONFIG_FIELDS: &[&str] = &[
+    "maxOutputTokens",
+    "topP",
+    "topK",
+    "stopSequences",
+    "candidateCount",
+    "thinkingConfig",
+    "responseMimeType",
+    "responseSchema",
+    "responseJsonSchema",
+];
+
 /// The sampling and output fields of `generationConfig` the kind has; the
 /// rest stay in the request's `native`.
 pub(super) fn read_config(v: &Value, chat: &mut Input) {
-    let Some(config) = v["generationConfig"].as_object() else {
+    let Some(config) = field(v, "generationConfig").and_then(Value::as_object) else {
         return;
     };
     let mut rest = config.clone();
+    respell(&mut rest, CONFIG_FIELDS);
     let mut take = |key: &str| rest.shift_remove(key).filter(|v| !v.is_null());
     chat.options.max_output_tokens = take("maxOutputTokens").and_then(|v| v.as_u64());
     chat.options.temperature = take("temperature").and_then(|v| v.as_f64());
@@ -843,6 +923,8 @@ fn read_thinking(config: &mut Map<String, Value>) -> Option<Reasoning> {
     let Some(Value::Object(thinking)) = config.get_mut("thinkingConfig") else {
         return None;
     };
+    let names = ["thinkingBudget", "thinkingLevel", "includeThoughts"];
+    respell(thinking, &names);
     let mut r = Reasoning::default();
     let both = thinking.contains_key("thinkingBudget") && thinking.contains_key("thinkingLevel");
     if !both {
@@ -875,42 +957,54 @@ fn read_thinking(config: &mut Map<String, Value>) -> Option<Reasoning> {
 /// Thinking budgets per effort on Gemini 2.5; `minimal`'s is per model.
 const EFFORT_BUDGETS: &[(&str, u64)] = &[("low", 1024), ("medium", 2048), ("high", 4096)];
 
-/// The least thinking budget of a Gemini 2.5 `model`.
-fn minimal_budget(model: &str) -> u64 {
-    if model.contains("flash-lite") {
+/// The least thinking budget of a Gemini 2.5 model line.
+fn minimal_budget(line: &str) -> u64 {
+    if line.starts_with("flash-lite") {
         512
-    } else if model.contains("2.5-pro") || model.contains("2-5-pro") {
-        128
-    } else if model.contains("flash") {
+    } else if line.starts_with("flash") {
         1
     } else {
         128
     }
 }
 
-/// The major version of a Gemini `model`, if its name says one.
-fn gemini_version(model: &str) -> Option<u32> {
-    let (_, after) = model.split_once("gemini-")?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+/// A Gemini model's major, minor and line. Both `3.1-flash` and
+/// `3-1-flash` name 3.1, and `4-neon` names 4.0.
+fn gemini_version(model: &str) -> Option<(u32, u32, &str)> {
+    let id = model.rsplit('/').next()?.strip_prefix("gemini-")?;
+    let mut parts = id.splitn(2, ['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let rest = parts.next().unwrap_or_default();
+    let (minor, line) = rest.split_once('-').unwrap_or((rest, ""));
+    Some(match minor.parse() {
+        Ok(minor) => (major, minor, line),
+        Err(_) => (major, 0, rest),
+    })
 }
 
 /// A call whose `thinkingConfig` is an effort the kind wrote, its level or
 /// a budget of 0 for none, as a client of another format names it: on
 /// Gemini 3 and later, the level the model has for it (the flash line has
-/// `minimal` and `medium`, Gemini 3.1 Pro `medium`, Gemini 4 Neon `xhigh`;
-/// others round to `low` or `high`, and none is the least level without
+/// `MINIMAL` and `MEDIUM`, Gemini 3.1 Pro `MEDIUM`, Gemini 4 Neon `XHIGH`;
+/// others round to `LOW` or `HIGH`, and none is the least level without
 /// thoughts); on Gemini 2.5 a
 /// thinking budget for it (none is 0); before 2.5, which does not think,
 /// none. Thoughts are included but for none.
 pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
     let model = model.to_ascii_lowercase();
-    let Some(version) = gemini_version(&model) else {
+    let Some((major, minor, line)) = gemini_version(&model) else {
         return;
     };
     let Some(Value::Object(config)) = v.get_mut("generationConfig") else {
         return;
     };
+    if major < 2 || (major, minor) == (2, 0) {
+        config.shift_remove("thinkingConfig");
+        if config.is_empty() {
+            v.shift_remove("generationConfig");
+        }
+        return;
+    }
     let Some(Value::Object(thinking)) = config.get_mut("thinkingConfig") else {
         return;
     };
@@ -918,32 +1012,28 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
         thinking.get("thinkingLevel"),
         thinking.get("thinkingBudget"),
     ) {
-        (Some(level), None) => level.as_str().unwrap_or_default().to_owned(),
+        (Some(level), None) => level.as_str().unwrap_or_default().to_ascii_lowercase(),
         (None, Some(budget)) if budget.as_u64() == Some(0) => "none".to_owned(),
         _ => return,
     };
     let none = effort == "none";
-    let older = version < 2 || model.contains("gemini-2.0") || model.contains("gemini-2-0");
-    if older {
-        thinking.shift_remove("thinkingLevel");
-        thinking.shift_remove("thinkingBudget");
-    } else if version >= 3 {
-        let flash = model.contains("gemini-3-flash") || model.contains("gemini-3.1-flash");
-        let medium = flash || model.contains("gemini-3.1-pro-preview");
-        let floor = if flash { "minimal" } else { "low" };
+    if major >= 3 {
+        let flash = major == 3 && minor <= 1 && line.starts_with("flash");
+        let medium = flash || (major, minor) == (3, 1) && line.starts_with("pro-preview");
+        let floor = if flash { "MINIMAL" } else { "LOW" };
         let level = match effort.as_str() {
             "minimal" | "none" => floor,
-            "low" => "low",
-            "medium" if medium => "medium",
-            "xhigh" if model.contains("gemini-4-neon") => "xhigh",
-            _ => "high",
+            "low" => "LOW",
+            "medium" if medium => "MEDIUM",
+            "xhigh" if (major, minor) == (4, 0) && line.starts_with("neon") => "XHIGH",
+            _ => "HIGH",
         };
         thinking.shift_remove("thinkingBudget");
         thinking.insert("thinkingLevel".into(), level.into());
     } else {
         let budget = match effort.as_str() {
             "none" => 0,
-            "minimal" => minimal_budget(&model),
+            "minimal" => minimal_budget(line),
             effort => EFFORT_BUDGETS
                 .iter()
                 .find(|(e, _)| *e == effort)
@@ -952,20 +1042,39 @@ pub(crate) fn effort_thinking(model: &str, v: &mut Map<String, Value>) {
         thinking.shift_remove("thinkingLevel");
         thinking.insert("thinkingBudget".into(), budget.into());
     }
-    if !older {
-        thinking.entry("includeThoughts").or_insert((!none).into());
-    }
-    if thinking.is_empty() {
-        config.shift_remove("thinkingConfig");
-    }
-    if config.is_empty() {
-        v.shift_remove("generationConfig");
+    thinking.entry("includeThoughts").or_insert((!none).into());
+}
+
+/// Whether `model` accepts per-part `mediaResolution`: Gemma and Gemini 1.x/2.x
+/// reject it.
+fn supports_part_media_resolution(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let id = model.rsplit('/').next().unwrap_or(&model);
+    !id.starts_with("gemma") && !matches!(gemini_version(&model), Some((1 | 2, ..)))
+}
+
+/// Remove per-part `mediaResolution` from `parts` and any nested
+/// `functionResponse.parts`.
+fn strip_media_resolution(parts: &mut [Value]) {
+    for part in parts {
+        let Some(fields) = part.as_object_mut() else {
+            continue;
+        };
+        fields.shift_remove("mediaResolution");
+        if let Some(nested) = fields
+            .get_mut("functionResponse")
+            .and_then(|r| r.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+        {
+            strip_media_resolution(nested);
+        }
     }
 }
 
 /// The call `v` to `model` of a client of another format, as Gemini takes
-/// it: at most five stop sequences, and, on Gemini 3 and later, the tools
-/// Google runs allowed beside function declarations.
+/// it: at most five stop sequences, per-part `mediaResolution` omitted on
+/// Gemma and Gemini 1.x/2.x, and, on Gemini 3 and later, the tools Google
+/// runs allowed beside function declarations.
 pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
     let stops = v
         .get_mut("generationConfig")
@@ -974,11 +1083,27 @@ pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
         // WARN: Gemini takes five stop sequences; the rest are dropped.
         stops.truncate(5);
     }
+    if !supports_part_media_resolution(model) {
+        if let Some(contents) = v.get_mut("contents").and_then(Value::as_array_mut) {
+            for content in contents {
+                if let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) {
+                    strip_media_resolution(parts);
+                }
+            }
+        }
+        if let Some(parts) = v
+            .get_mut("systemInstruction")
+            .and_then(|s| s.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+        {
+            strip_media_resolution(parts);
+        }
+    }
     let tools = v.get("tools").and_then(Value::as_array);
     let tools = tools.map(Vec::as_slice).unwrap_or_default();
-    let functions = |t: &&Value| t.get("functionDeclarations").is_some();
+    let functions = |t: &&Value| field(t, "functionDeclarations").is_some();
     let both = tools.iter().any(|t| functions(&t)) && !tools.iter().all(|t| functions(&t));
-    if both && gemini_version(&model.to_ascii_lowercase()).is_some_and(|v| v >= 3) {
+    if both && matches!(gemini_version(&model.to_ascii_lowercase()), Some((3.., ..))) {
         let config = v.entry("toolConfig").or_insert_with(|| json!({}));
         if let Some(config) = config.as_object_mut() {
             config
@@ -989,17 +1114,21 @@ pub(crate) fn fit_call(model: &str, v: &mut Map<String, Value>) {
 }
 
 /// Gemini's `thinkingLevel` of a named `effort`, which has none for `Off`
-/// (a budget of 0) and whose highest is `xhigh`.
+/// (a budget of 0) and whose highest is `XHIGH`.
 fn level_name(effort: Effort) -> Option<&'static str> {
     match effort {
         Effort::Off => None,
-        Effort::Max => Some("xhigh"),
-        effort => effort_name(effort).ok(),
+        Effort::Minimal => Some("MINIMAL"),
+        Effort::Low => Some("LOW"),
+        Effort::Medium => Some("MEDIUM"),
+        Effort::High => Some("HIGH"),
+        Effort::XHigh | Effort::Max => Some("XHIGH"),
+        _ => None,
     }
 }
 
 /// `thinkingConfig` of `config` with the kind's reasoning over its own: an
-/// effort above Gemini's levels is its highest, `xhigh`.
+/// effort above Gemini's levels is its highest, `XHIGH`.
 fn write_thinking(r: &Reasoning, config: &mut Value) {
     let Some(config) = config.as_object_mut() else {
         return;
@@ -1015,7 +1144,7 @@ fn write_thinking(r: &Reasoning, config: &mut Value) {
     match (r.effort, r.budget_tokens) {
         (Some(Effort::Off), _) => _ = thinking.insert("thinkingBudget".into(), 0.into()),
         (Some(effort), _) => {
-            let level = level_name(effort).unwrap_or("high");
+            let level = level_name(effort).unwrap_or("HIGH");
             thinking.insert("thinkingLevel".into(), level.into());
         }
         (None, Some(n)) => _ = thinking.insert("thinkingBudget".into(), n.into()),

@@ -43,10 +43,11 @@ const EMBEDDINGS: &str = "/embeddings";
 /// A usage's `prompt_tokens_details` are the input tokens of each
 /// [`Modality`], as `text_tokens`, `image_tokens`, `audio_tokens`,
 /// `video_tokens` and `file_tokens`. A vector is decoded from a list of
-/// numbers or from base64 (little-endian `f32`s), whichever the provider
-/// answers, and written as the client's `encoding_format` asks, `float`
-/// unless it says `base64`. The field is relayed to the provider as the
-/// client wrote it.
+/// numbers or from base64 (little-endian `f32`s), refusing non-finite
+/// components rather than writing them as JSON nulls, whichever the
+/// provider answers, and written as the client's `encoding_format` asks,
+/// `float` unless it says `base64`. The field is relayed to the provider
+/// as the client wrote it.
 ///
 /// An answer holds one vector for each item asked, each at its own
 /// `index`, in any order; a list relayed as written gets one or more. An
@@ -317,9 +318,10 @@ fn decode_whole(raw: Bytes, asked: Option<usize>, out: &mut Vec<Output>) -> Resu
         _ => {}
     }
     let mut indexes = HashSet::new();
+    let mut dimensions = None;
     let mut start = Start::new(v["model"].as_str().map(Into::into));
     start.native = Native::json::<Key>(rest_of(&v, &["object", "data", "model", "usage"]));
-    out.push(Output::Start(start));
+    let mut embeddings = Vec::with_capacity(held);
     for (at, item) in v["data"].as_array().into_iter().flatten().enumerate() {
         let index = match &item["index"] {
             Value::Null => {
@@ -338,10 +340,15 @@ fn decode_whole(raw: Bytes, asked: Option<usize>, out: &mut Vec<Output>) -> Resu
             return Err(unreadable(NAME, &format!("holds index {index} twice")));
         }
         let vector = vector_of(&item["embedding"])?;
+        if vector.len() != *dimensions.get_or_insert(vector.len()) {
+            return Err(unreadable(NAME, "holds vectors of different dimensions"));
+        }
         let mut embedding = Embedding::new(index, vector);
         embedding.native = Native::json::<Key>(rest_of(item, &["object", "index", "embedding"]));
-        out.push(Output::Embedding(embedding));
+        embeddings.push(embedding);
     }
+    out.push(Output::Start(start));
+    out.extend(embeddings.into_iter().map(Output::Embedding));
     if v["usage"].is_object() {
         let count = |key: &str| match &v["usage"][key] {
             Value::Null => Ok(0),
@@ -369,7 +376,7 @@ fn decode_whole(raw: Bytes, asked: Option<usize>, out: &mut Vec<Output>) -> Resu
 
 /// A vector, as a list of numbers or as base64 of little-endian `f32`s.
 fn vector_of(v: &Value) -> Result<Vec<f32>, Fault> {
-    match v {
+    let vector: Vec<f32> = match v {
         Value::Array(numbers) => numbers
             .iter()
             .map(|n| n.as_f64().map(|n| n as f32))
@@ -383,7 +390,14 @@ fn vector_of(v: &Value) -> Result<Vec<f32>, Fault> {
             })
             .ok_or_else(|| unreadable(NAME, "holds a vector not in base64 of `f32`s")),
         _ => Err(unreadable(NAME, "holds an item with no vector")),
+    }?;
+    if vector.is_empty() {
+        return Err(unreadable(NAME, "holds an empty vector"));
     }
+    if vector.iter().any(|number| !number.is_finite()) {
+        return Err(unreadable(NAME, "holds a vector with non-finite numbers"));
+    }
+    Ok(vector)
 }
 
 /// The encoder of a response to a client's `request`, with the vectors
@@ -582,6 +596,41 @@ mod tests {
         Ok(events)
     }
 
+    #[test]
+    fn empty_vectors_in_either_encoding_are_refused() {
+        for embedding in [json!([]), json!("")] {
+            let answer = json!({"data": [{"index": 0, "embedding": embedding}]});
+            let mut out = Vec::new();
+            let result = decode_whole(Bytes::from(answer.to_string()), Some(1), &mut out);
+            assert!(
+                result.is_err_and(|f| f.is(FaultKind::Provider)),
+                "{embedding}"
+            );
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_batch_with_inconsistent_vector_dimensions_is_refused() {
+        let input = json!(["a", "b"]);
+        for first in [false, true] {
+            for second in [false, true] {
+                let batch = |vector: &[f32]| {
+                    json!({"data": [
+                        {"index": 0, "embedding": vector_json(&[1.0, 2.0], first)},
+                        {"index": 1, "embedding": vector_json(vector, second)}
+                    ]})
+                };
+                answered(input.clone(), batch(&[3.0, 4.0])).expect("equal dimensions");
+                let mut out = Vec::new();
+                let result =
+                    decode_whole(Bytes::from(batch(&[3.0]).to_string()), Some(2), &mut out);
+                assert!(result.is_err_and(|f| f.is(FaultKind::Provider)));
+                assert!(out.is_empty());
+            }
+        }
+    }
+
     fn vectors(indexes: &[Value]) -> Value {
         let data: Vec<_> = indexes
             .iter()
@@ -628,6 +677,48 @@ mod tests {
         let parts = json!([{"type": "text", "text": "a"}, {"type": "image", "url": "u"}]);
         let each = answered(parts, vectors(&[json!(0), json!(1)]));
         assert_eq!(indexes(each.expect("events")), [0, 1]);
+    }
+
+    #[test]
+    fn non_finite_base64_vectors_are_refused_before_json_conversion() {
+        for number in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let raw = json!({"data": [{"index": 0,
+                "embedding": b64(&number.to_le_bytes())}]});
+            let result = decode_whole(Bytes::from(raw.to_string()), None, &mut Vec::new());
+            assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+    }
+
+    #[test]
+    fn json_vectors_outside_f32_range_are_refused() {
+        for number in [1e100, -1e100] {
+            let raw = json!({"data": [{"index": 0, "embedding": [number]}]});
+            let result = decode_whole(Bytes::from(raw.to_string()), None, &mut Vec::new());
+            assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+    }
+
+    #[test]
+    fn finite_f32_boundary_values_survive_either_encoding() {
+        let vector = [
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+        for base64 in [false, true] {
+            let raw = json!({"data": [{"index": 0,
+                "embedding": vector_json(&vector, base64)}]});
+            let mut events = Vec::new();
+            decode_whole(Bytes::from(raw.to_string()), None, &mut events).expect("finite vector");
+            let encoded = encode_whole(&events, base64).expect("JSON response");
+            let response: Value = serde_json::from_slice(&encoded).expect("JSON");
+            assert_eq!(
+                vector_of(&response["data"][0]["embedding"]).expect("vector"),
+                vector
+            );
+        }
     }
 
     #[test]

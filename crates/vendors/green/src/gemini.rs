@@ -13,10 +13,10 @@ use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
-use respan_gateway_realtime_ws::GeminiLive;
+use respan_gateway_realtime_ws::{GeminiLive, GeminiLiveInteractions};
 
 use respan_gateway_vendor_kit::{
-    Body, BoxFuture, Capability, Dialect, Dialected, Model, Models, Vendor, VendorProvider,
+    Ask, Body, BoxFuture, Capability, Dialect, Dialected, Model, Models, Vendor, VendorProvider,
     built_wrong, http, json as body_json, models,
 };
 
@@ -42,6 +42,7 @@ pub const VENDOR: Vendor = Vendor {
         (&GeminiGenerate, Some(API)),
         (&Dialected::new(OpenAiChat, Gemini), Some(OPENAI_API)),
         (&GeminiLive, Some(LIVE)),
+        (&GeminiLiveInteractions, Some(API)),
         (&GeminiImages, Some(API)),
         (&GeminiOmni, Some(API)),
         (&GeminiDecisions, Some(API)),
@@ -50,8 +51,33 @@ pub const VENDOR: Vendor = Vendor {
         (&GeminiTranscriptions, Some(API)),
     ],
     models: list_models,
-    ..Vendor::DEFAULT
+    format_for: Some(format_for),
 };
+
+/// Whether `model` runs exclusively on the Live Interactions API
+/// (`gemini-live-duplex-*`).
+fn is_live_interactions_only(model: &str) -> bool {
+    model.starts_with("gemini-live-duplex-")
+}
+
+/// Whether `model` accepts Live Interactions sessions (`gemini-live-duplex-*`
+/// and `gemini-live-1`).
+fn supports_live_interactions(model: &str) -> bool {
+    is_live_interactions_only(model) || model == "gemini-live-1"
+}
+
+fn format_for(ask: &Ask, model: &Model) -> Option<&'static str> {
+    if ask.kind != "realtime" {
+        return None;
+    }
+    if is_live_interactions_only(&model.id)
+        || (ask.format == GeminiLiveInteractions::NAME && supports_live_interactions(&model.id))
+    {
+        Some(GeminiLiveInteractions::NAME)
+    } else {
+        Some(GeminiLive::NAME)
+    }
+}
 
 /// What a Gemini 3 model accepts as the signature of a function call made
 /// elsewhere, as Google documents it.

@@ -311,7 +311,7 @@ fn decode_whole(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         matches!(
             v["object"].as_str(),
             Some("video" | "list" | "video.deleted")
-        ) || v["id"].is_string()
+        ) || crate::edge::non_empty(&v["id"]).is_some()
             || v["data"].is_array()
     })?;
     let job = !matches!(v["object"].as_str(), Some("list" | "video.deleted"))
@@ -345,7 +345,7 @@ fn each_id(v: &mut Value, f: &mut impl FnMut(&mut String)) {
 }
 
 fn id_of(v: &Value) -> Result<String, Fault> {
-    let id = v["id"].as_str().map(str::to_owned);
+    let id = crate::edge::non_empty(&v["id"]).map(str::to_owned);
     id.ok_or_else(|| unreadable(NAME, "names no video id"))
 }
 
@@ -476,7 +476,15 @@ fn job_json(job: &Job) -> Result<Map<String, Value>, Fault> {
         "error": error,
     });
     let mut v = v.as_object().cloned().unwrap_or_default();
-    merge_missing(&mut v, job.native.fields::<Key>());
+    let native = job.native.fields::<Key>();
+    // A field the kind could not read, such as a fractional length, was kept
+    // native: it is written as it came, not as the `null` the job says.
+    for (key, value) in v.iter_mut() {
+        if let (true, Some(kept)) = (value.is_null(), native.get(key)) {
+            *value = kept.clone();
+        }
+    }
+    merge_missing(&mut v, native);
     for key in [
         "created_at",
         "progress",
@@ -636,6 +644,21 @@ mod tests {
     }
 
     #[test]
+    fn a_field_the_kind_could_not_read_is_written_back() {
+        // A compatible vendor's job: a fractional length and an error as text.
+        let job = json!({"id": "video_1", "object": "video", "status": "failed",
+            "model": "sora-2", "seconds": "4.5", "size": "1280x720", "expires_at": null,
+            "error": "content policy violation", "created_at": 1, "progress": 100,
+            "completed_at": null, "remixed_from_video_id": null});
+        let mut out = Vec::new();
+        decode_whole(Bytes::from(job.to_string()), &mut out).expect("read");
+        let written = encode_whole(&out).expect("written");
+        let written: Value = serde_json::from_slice(&written).expect("JSON");
+        assert_eq!(written["seconds"], job["seconds"], "{written}");
+        assert_eq!(written["error"], job["error"], "{written}");
+    }
+
+    #[test]
     fn a_job_is_written_back_with_its_times_and_progress() {
         let job = json!({"id": "video_1", "object": "video", "status": "in_progress",
             "model": "sora-2", "seconds": "8", "size": "1280x720", "expires_at": null,
@@ -665,5 +688,13 @@ mod tests {
         let (body, _) = create_body(&create, false).expect("a body");
         let sent: Value = serde_json::from_slice(&body).expect("JSON");
         assert!(sent.get("provider").is_none());
+    }
+
+    #[test]
+    fn an_empty_id_beside_an_error_reads_the_error() {
+        let body = json!({ "id": "", "error": { "message": "bad prompt", "code": "invalid" } });
+        let mut out = Vec::new();
+        let err = decode_whole(Bytes::from(body.to_string()), &mut out).expect_err("refused");
+        assert!(err.message().contains("bad prompt"), "{err:?}");
     }
 }

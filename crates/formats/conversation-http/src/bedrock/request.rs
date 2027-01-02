@@ -194,17 +194,14 @@ fn media_block(kind: &str, media: &Media) -> Option<Value> {
     let MediaSource::Bytes(bytes) = &media.source else {
         return None;
     };
-    let mime = match media.mime_type.as_str() {
-        "image/jpg" => "image/jpeg",
-        mime => mime,
-    };
+    let mime = crate::fields::media_type(&media.mime_type);
     let table = match kind {
         "image" => IMAGES,
         "audio" => AUDIO,
         _ => DOCUMENTS,
     };
     let source = json!({ "bytes": STANDARD.encode(bytes) });
-    let mut block = json!({ "format": format_of(table, mime)?, "source": source });
+    let mut block = json!({ "format": format_of(table, &mime)?, "source": source });
     if kind == "document" {
         block["name"] = document_name(media.name.as_deref().unwrap_or("document")).into();
     }
@@ -324,7 +321,10 @@ pub(super) fn write_config(chat: &Input, v: &mut Map<String, Value>) -> Result<(
 /// Converse's temperature is at most 1, too.
 fn claude_call(chat: &Input, v: &mut Map<String, Value>) -> Map<String, Value> {
     let o = &chat.options;
-    let claude = chat.model.as_deref().is_some_and(|m| m.contains("claude"));
+    let claude = chat
+        .model
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("claude"));
     // WARN: an effort Anthropic has no level for is dropped.
     let effort = o.reasoning.as_ref().and_then(|r| r.effort);
     let effort = effort.and_then(|e| effort_name(e).ok().flatten());

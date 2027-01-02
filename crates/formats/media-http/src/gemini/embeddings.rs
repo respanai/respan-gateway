@@ -2,8 +2,8 @@
 //! `batchEmbedContents`: a format of the
 //! [`embedding`](respan_gateway_media::embedding) kind, [`GeminiEmbeddings`].
 
-use super::{is_segment, refusal};
-use crate::edge::{bind_provider, floats, sends};
+use super::{field, is_segment, refusal};
+use crate::edge::{bind_provider, embedding_vectors, floats, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing};
 use respan_gateway_conversation_http::gemini::{media_part, method_of};
@@ -16,9 +16,10 @@ use respan_gateway_http::http::{
 use respan_gateway_http::{All, ClientIo, Decoder, Encoder, ProviderIo, Whole, native::Json};
 use respan_gateway_http::{Connect, KeyIn, Upstream};
 use respan_gateway_media::embedding::{
-    Embedding, Input, InputType, Item, Modality, Output, Part, Parts, Start,
+    Input, InputType, Item, Modality, Output, Part, Parts, Start,
 };
 use serde_json::{Map, Value, json};
+use std::sync::{Arc, OnceLock};
 
 const NAME: &str = "gemini-embeddings";
 
@@ -111,10 +112,22 @@ impl Format<ProviderIo, Output, Input> for GeminiEmbeddings {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(bind_provider(io, NAME, post, |_, call| {
-            let model = call_of(call.uri()).map(|(model, _)| model);
-            Some(read_response(model))
-        }))
+        // How many vectors the call asks for: a request, so a vector, an item.
+        let asked = Arc::new(OnceLock::new());
+        let seen = Arc::clone(&asked);
+        Ok(bind_provider(
+            io,
+            NAME,
+            move |head, input: &Input| {
+                _ = seen.set((input.items.len(), uniform_dimensions(input)));
+                post(head, input)
+            },
+            move |_, call| {
+                let model = call_of(call.uri()).map(|(model, _)| model);
+                let (count, uniform) = asked.get().copied().unzip();
+                Some(read_response(model, count, uniform.unwrap_or(false)))
+            },
+        ))
     }
 }
 
@@ -192,25 +205,46 @@ fn part_json(part: &Part) -> Result<Value, Fault> {
     }
 }
 
-/// The decoder of an answer to a call of `model`: its vectors, then the
-/// tokens Gemini counts.
-fn read_response(model: Option<String>) -> Box<dyn Decoder<Output>> {
+/// A native batch can request a different output size per item.
+fn uniform_dimensions(input: &Input) -> bool {
+    if input.dimensions.is_some() {
+        return true;
+    }
+    let mut sizes = input.items.iter().map(|item| match item {
+        Item::Parts(parts) => SIZE
+            .iter()
+            .find_map(|key| parts.native.fields::<Key>().get(*key)),
+        _ => None,
+    });
+    let first = sizes.next().flatten();
+    sizes.all(|size| size == first)
+}
+
+/// The decoder of an answer to a call of `model` for `asked` vectors, if
+/// known: its vectors, then the tokens Gemini counts.
+fn read_response(
+    model: Option<String>,
+    asked: Option<usize>,
+    uniform: bool,
+) -> Box<dyn Decoder<Output>> {
     Box::new(Whole::new(move |raw: Bytes, out: &mut Vec<Output>| {
         let v: Value = serde_json::from_slice(&raw)
             .map_err(|_| Fault::upstream("Gemini's answer is not JSON"))?;
         let Some(embeddings) = v["embeddings"].as_array().filter(|e| !e.is_empty()) else {
             return Err(Fault::upstream("Gemini's answer holds no vector"));
         };
-        out.push(Output::Start(Start::new(model.clone())));
-        for (at, embedding) in embeddings.iter().enumerate() {
-            let numbers = embedding["values"].as_array().into_iter().flatten();
-            let vector = numbers
-                .map(|n| n.as_f64().map(|n| n as f32))
-                .collect::<Option<_>>();
-            let vector = vector.ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
-            let at = u32::try_from(at).map_err(|_| Fault::upstream("too many vectors"))?;
-            out.push(Output::Embedding(Embedding::new(at, vector)));
+        if let Some(asked) = asked.filter(|&asked| asked != embeddings.len()) {
+            let held = embeddings.len();
+            let what = format!("Gemini's answer holds {held} vectors for {asked} inputs");
+            return Err(Fault::upstream(what));
         }
+        let staged = embedding_vectors(
+            embeddings.iter().map(|e| &e["values"]),
+            uniform,
+            "Gemini returned vectors of different dimensions",
+        )?;
+        out.push(Output::Start(Start::new(model.clone())));
+        out.extend(staged.into_iter().map(Output::Embedding));
         let counted = v["usageMetadata"]["promptTokenCount"].as_u64();
         out.extend(counted.map(|n| Output::Usage(Usage::new(n, 0))));
         let details = v["usageMetadata"]["promptTokenDetails"].as_array();
@@ -256,15 +290,6 @@ impl Format<ClientIo, Input, Output> for GeminiEmbeddings {
     }
 }
 
-/// A field of `v` by its name in JSON, `camel`, or in the API's own, `snake`:
-/// Gemini reads both.
-fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> &'a Value {
-    match &v[camel] {
-        Value::Null => &v[snake],
-        said => said,
-    }
-}
-
 /// A client's call: its model, and an item of each of its requests.
 fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     let (model, batch) = call_of(&head.uri)
@@ -304,7 +329,17 @@ fn read_request(head: &RequestHead, raw: &[u8]) -> Result<Input, Fault> {
     let input_type = input_type.filter(|t| requests.iter().all(|r| task(r) == Some(*t)));
     let mut items = Vec::with_capacity(requests.len());
     for (i, request) in requests.iter_mut().enumerate() {
-        request.remove("model");
+        if let Some(named) = request.remove("model").filter(|v| !v.is_null())
+            && batch
+            && !named
+                .as_str()
+                .is_some_and(|id| id == model || id.strip_prefix("models/") == Some(&model))
+        {
+            return Err(invalid(
+                &format!("requests[{i}].model"),
+                "must match the model in the path",
+            ));
+        }
         if dimensions.is_some() {
             SIZE.iter().for_each(|key| drop(request.remove(*key)));
         }
@@ -445,6 +480,8 @@ fn response_of(events: &[Output], batch: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use respan_gateway_core::FaultKind;
+    use respan_gateway_media::embedding::Embedding;
 
     fn call(items: Vec<Item>, f: impl FnOnce(&mut Input)) -> Result<(String, Value), Fault> {
         let mut input = Input::new(items);
@@ -503,11 +540,68 @@ mod tests {
         assert_eq!(body["requests"][0]["content"]["parts"], sent);
     }
 
+    fn check_invalid_batch(answer: Value) {
+        let mut decoder = read_response(Some("m".into()), Some(2), true);
+        let mut out = Vec::new();
+        let result = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out));
+        assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{out:?}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn inconsistent_dimensions() {
+        check_invalid_batch(json!({"embeddings":[{"values":[1,2]},{"values":[3]}]}));
+    }
+
+    #[test]
+    fn missing_vector_values() {
+        check_invalid_batch(json!({"embeddings":[{},{}]}));
+        for values in [json!(null), json!("invalid"), json!([])] {
+            check_invalid_batch(json!({"embeddings":[{"values":values},{"values":values}]}));
+        }
+    }
+
+    #[test]
+    fn a_batch_can_request_distinct_vector_sizes() {
+        let input = request(
+            "/v1beta/models/m:batchEmbedContents",
+            json!({"requests":[
+                {"content":{"parts":[{"text":"a"}]}, "outputDimensionality":2},
+                {"content":{"parts":[{"text":"b"}]}, "output_dimensionality":1}
+            ]}),
+        )
+        .expect("valid batch");
+        let mut decoder = read_response(
+            Some("m".into()),
+            Some(input.items.len()),
+            uniform_dimensions(&input),
+        );
+        let answer = json!({"embeddings":[{"values":[1,2]},{"values":[3]}]});
+        let mut out = Vec::new();
+        decoder
+            .decode(answer.to_string().into(), &mut out)
+            .expect("read");
+        decoder.end(Ok(()), &mut out).expect("valid dimensions");
+    }
+
+    #[test]
+    fn an_answer_of_another_count_of_vectors_than_inputs_is_refused() {
+        let mut decoder = read_response(Some("m".into()), Some(2), true);
+        let mut out = Vec::new();
+        let answer = json!({ "embeddings": [{ "values": [0.5] }] });
+        let read = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out));
+        assert!(read.is_err_and(|f| f.message().contains("1 vectors for 2 inputs")));
+    }
+
     #[test]
     fn an_answer_is_its_vectors_and_the_tokens_gemini_counts() {
         let read = |answer: Value| {
             let uri = Uri::from_static("/v1beta/models/m:batchEmbedContents");
-            let mut decoder = read_response(call_of(&uri).map(|(model, _)| model));
+            let mut decoder = read_response(call_of(&uri).map(|(model, _)| model), None, false);
             let mut out = Vec::new();
             decoder
                 .decode(answer.to_string().into(), &mut out)
@@ -543,6 +637,52 @@ mod tests {
         );
         let uncounted = read(json!({ "embeddings": [{ "values": [0.5] }] }));
         assert_eq!(uncounted.len(), 2);
+    }
+
+    #[test]
+    fn json_vectors_outside_f32_range_are_refused() {
+        let decode = |answer: Value| -> Result<Vec<Output>, Fault> {
+            let mut decoder = read_response(Some("m".into()), None, true);
+            let mut out = Vec::new();
+            decoder.decode(answer.to_string().into(), &mut out)?;
+            decoder.end(Ok(()), &mut out)?;
+            Ok(out)
+        };
+        for number in [1e100, -1e100] {
+            let result = decode(json!({ "embeddings": [{ "values": [number] }] }));
+            assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{number}");
+        }
+        let finite = [
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+        let events = decode(json!({ "embeddings": [{ "values": floats(&finite) }] }))
+            .expect("finite vector");
+        assert_eq!(
+            events[1],
+            Output::Embedding(Embedding::new(0, finite.to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_batch_cannot_embed_an_item_with_a_different_model() {
+        let path = "/v1beta/models/m:batchEmbedContents";
+        let content = json!({"parts": [{"text": "a"}]});
+        let mut batch = json!({"requests": [
+            {"model": "models/m", "content": content},
+            {"model": "m", "content": content},
+            {"model": null, "content": content},
+            {"content": content}
+        ]});
+        assert!(request(path, batch.clone()).is_ok());
+        for model in [json!("models/other"), json!(42)] {
+            batch["requests"][1]["model"] = model;
+            let fault = request(path, batch.clone()).expect_err("another model");
+            assert!(fault.message().contains("requests[1].model"));
+        }
     }
 
     #[test]

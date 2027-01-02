@@ -23,6 +23,13 @@ events.
 - `StreamResponse(bool)`: a call extension choosing whether the provider is
   asked to stream; without it the call follows the client's request.
 
+A provider's SSE stream ends at Chat's `[DONE]`, Responses'
+`response.completed` or `response.incomplete`, Anthropic's `message_stop`
+or Gemini's last response (a finish reason or a blocked prompt). The
+decoder reads that event in full, including its usage, and leaves the
+rest of the body unread. Chat's `finish_reason` alone leaves room for a
+usage chunk.
+
 The helpers the formats share (messages and parts, the `native` fields a
 value keeps for its own format, usage totals and the faults of what cannot be
 written) are private to this crate. How a provider's error body reads,
@@ -58,14 +65,24 @@ can read it (the module docs give each shape): the response's own fields in the 
 `native`, or, when a later chunk changes them, as a native
 `{"response": {..}}`; a choice's and its message's or delta's as a native
 `{"choices": [..]}`; usage's own as a native `{"usage": {..}}`. A vendor's
-departures from the spec, such as reasoning in `reasoning_content`, are its
-plugins' in the [vendors crate](../../vendors/README.md), which read
-these. Reasoning has no field in this format, and is dropped; media in a tool
-result leads the message after the results. An answer's `content` that is
+other departures from the spec are its plugins' in the
+[vendors crate](../../vendors/README.md), which read these. A compatible
+vendor's filter reason (`sensitive`, `content_filtered`,
+`guardrail_intervened`) is a native finish whose fallback is filtered, and an
+`error` on the first choice is the response's error. A response's
+reasoning is read from `reasoning_content`, else `reasoning`, where
+OpenAI-compatible vendors that reason say it, and written as
+`reasoning_content`; a request has no field for a past turn's reasoning,
+which is dropped. Media in a tool result leads the message after the
+results. An answer's `content` that is
 an array of `text` and `thinking` parts, as some servers send for a model
 that reasons, is read as its text and reasoning, so a client gets strings;
 content with any other part stays native. A part Chat has no form for
 (audio but WAV or MP3, a document by URL) is dropped.
+
+Chat tool calls can interleave. A streamed argument follows its call's
+`index` or, when that is absent, its `id`, even if the entry omits the
+function name. An entry with neither continues the last open call.
 
 A block is any number unique in a response, such as a plugin's own: both
 formats' encoders write blocks in the order they open.
@@ -83,11 +100,17 @@ path ending in `/v1/messages`; its provider base URL leaves the version out,
 such as `https://api.anthropic.com`, and `anthropic-version: 2023-06-01` is
 sent if the request names none.
 
+An inline `system` message is read as instructions at that point in the
+conversation. Written back to Anthropic it stays an inline `system`
+message with its fields intact; other formats apply their own placement
+rules, and a non-leading `system` message translated from another format
+becomes a `user` message.
+
 Thinking is the kind's reasoning; its signature, and what else the kind has
 no form for, stays native to this format. Reasoning without its signature,
 which Anthropic refuses, is left out of a request. A full context window
-(`model_context_window_exceeded`) is a native finish whose fallback is the
-token limit.
+(`model_context_window_exceeded`) or a pause after compaction (`compaction`)
+is a native finish whose fallback is the token limit.
 
 A call the gateway ran ([below](#calls-the-gateway-ran)) is an `mcp_tool_use`
 block of `server_name` `respan-gateway`, then the `mcp_tool_result` that
@@ -111,7 +134,10 @@ an assistant's consecutive messages, function calls and reasoning items are one
 assistant message, and consecutive function call outputs are one user message
 of results. A response's output text, function calls and reasoning (its
 summary) are the kind's blocks, and its status and `incomplete_details` the
-finish. A stream is written as the documented sequence (`response.created`,
+finish. If a stream opens a text part but sends its text only in
+`response.output_item.done`, the decoder reads it there. It does not repeat
+text already streamed for that part. A stream is written as the documented
+sequence (`response.created`,
 `response.in_progress`, each item's `output_item.added`, content part, delta and
 `done` events, then `response.completed` or `response.incomplete` with the
 response whole), one item at a time, with the ids, `output_index`,
@@ -136,7 +162,12 @@ and the user's location, its other options its own, and so is the code
 interpreter, its container its own: another format's is given one of
 OpenAI's choosing) and the items they make (but the gateway's own calls,
 [below](#calls-the-gateway-ran)), refusals, and annotations. A
-relay in this format sends them back. A function tool's `strict` is the kind's,
+relay in this format sends them back. Namespaces of function tools are
+flattened to `{namespace}__{name}` for other formats and rebuilt for Responses,
+returning calls of those functions with `{name, namespace}`. If names collide,
+a top-level tool takes precedence, then the longest namespace. A Responses
+relay keeps the original tool list in that case, so neither tool is lost.
+A function tool's `strict` is the kind's,
 as Chat Completions and Anthropic say it too: a tool that does not say it
 keeps the Responses default, and a tool another format sent is written with
 `strict: false`. So is a JSON schema's `strict`, which Chat Completions says
@@ -166,7 +197,10 @@ with the key in `x-goog-api-key`.
 
 The model is in the path, not the body: a client's request names it there
 (with no `models/`), and a call to a provider writes it from the input's
-model. Whether to stream is the method, not a field. `contents` are
+model. Whether to stream is the method, not a field. A request's fields are
+read in either of Gemini's spellings (`systemInstruction` or
+`system_instruction`); one the kind has no form for goes back to Gemini in
+the spelling it came in. `contents` are
 messages (`model` is the assistant), `systemInstruction` a leading system
 message, `thought` parts reasoning, `inlineData` and `fileData` an image,
 audio or document by MIME type, and `functionCall` and `functionResponse` the
@@ -202,8 +236,8 @@ A response's first candidate is the events: consecutive text parts one text
 block, a function call a tool block (its arguments whole), `STOP` a tool use
 when calls were made. Reasons that filter (`SAFETY`, `RECITATION`, `BLOCKLIST`,
 ..) are filtered, a blocked prompt too; others (`MALFORMED_FUNCTION_CALL`,
-`OTHER`, ..) stay native, and another format refuses them rather than call
-the answer finished. Usage counts the thoughts in the output, and the cached
+`OTHER`, ..) stay native, and another format writes them as a stop. Usage
+counts the thoughts in the output, and the cached
 tokens in the input. A stream with no `finishReason` was cut. Errors are
 `{"error": {"code", "message", "status"}}`.
 
@@ -268,8 +302,8 @@ to its own format unchanged, and is dropped by another.
 | --- | --- | --- | --- | --- | --- |
 | `effort: Off` | `reasoning_effort: "none"` | `reasoning.effort: "none"` | `thinking: {type: "disabled"}`, the least effort where refused (below) | `thinkingBudget: 0` | as Anthropic's for a Claude, else dropped |
 | `effort: Minimal/Low/Medium/High` | `reasoning_effort` | `reasoning.effort` | `output_config.effort` (`low` for `Minimal`) | `thinkingLevel` | as Anthropic's for a Claude, else dropped |
-| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
-| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "xhigh"` | as Anthropic's for a Claude, else dropped |
+| `effort: XHigh` | `reasoning_effort: "xhigh"` | `reasoning.effort` | `output_config.effort` | `thinkingLevel: "XHIGH"` | as Anthropic's for a Claude, else dropped |
+| `effort: Max` | `reasoning_effort: "xhigh"` | `reasoning.effort: "max"` | `output_config.effort: "max"` | `thinkingLevel: "XHIGH"` | as Anthropic's for a Claude, else dropped |
 | `budget_tokens: n` | the nearest effort (below) | the nearest effort | `thinking: {type: "enabled", budget_tokens: n}` (at least 1024), on Claude 4.6+ adaptive at the nearest effort | `thinkingBudget: n` | as Anthropic's for a Claude, else dropped |
 | `summary: true` | (dropped) | `reasoning.summary: "auto"` | `thinking.display: "summarized"`, beside a budget or the request's own `thinking` | `includeThoughts: true` | as Anthropic's for a Claude |
 | `summary: false` | (nothing) | (no summary) | `thinking.display: "omitted"`, likewise | `includeThoughts: false` | as Anthropic's for a Claude |
@@ -280,21 +314,24 @@ writes the nearest, by the budgets the gateway gives a Claude's efforts
 (`low` 1024, `medium` 2048, `high` 4096, `xhigh` 8192, `max` 16384; a budget is at most
 `high`). Asked for both at once, a format writes the one it takes, the
 effort if it takes either. A Claude on Converse is written as Anthropic
-writes it, in `additionalModelRequestFields`. Claude 4.6 and later think
-adaptively to an effort (`thinking: {type: "adaptive"}`) and 3.7 to 4.5 to a
-budget, so a translated effort is the one its model takes. Beside a budget,
-Anthropic drops a temperature but 1 and a `top_p` under 0.95, and its
-`max_tokens` exceeds the budget (a smaller one is raised by it); a Claude
-on Converse thinks to its effort before that, and drops them beside adaptive
-thinking too. Claude is sent no thinking it refuses: none beside a forced
-tool, and, to a budget, none beside another temperature or `top_p`, a
-`top_k`, an assistant's last turn, or a tool loop's assistant turn that does
-not open with its thinking. Opus and Sonnet 5.5, Fable and Mythos refuse
-`disabled`: it is the least effort there. Opus 4.7, Sonnet and Haiku 5, Fable
-and Mythos, and later refuse a `top_k`, a `top_p` and a temperature but 1: a
-client of another format sends them none. Opus and Sonnet 5.5, and Fable and
-Mythos 5.1 and later, refuse to force a tool: their forced tool choice is
+writes it, in `additionalModelRequestFields`. Claude 4.6 and later think adaptively to an effort
+(`thinking: {type: "adaptive"}`) and 3.7 to 4.5 to a budget, so a translated
+effort is the one its model takes. Beside a budget, Anthropic drops a
+temperature but 1 and a `top_p` under 0.95, and its `max_tokens` exceeds the
+budget (a smaller one is raised by it); a Claude on Converse thinks to its
+effort before that, and drops them beside adaptive thinking too. Claude is sent no thinking it refuses: none
+beside a forced tool, and, to a budget, none beside another temperature or
+`top_p`, a `top_k`, an assistant's last turn, or a tool loop's assistant turn
+that does not open with its thinking. Opus and Sonnet 5.5, Fable and Mythos
+refuse `disabled`: it is the least effort there. Opus 4.7, Sonnet and Haiku 5,
+Fable and Mythos, and later refuse a `top_k`, a `top_p` and a temperature but
+1: a client of another format sends them none. Opus and Sonnet 5.5, and Fable
+and Mythos 5.1 and later, refuse to force a tool: their forced tool choice is
 `auto`. Claude 4.6 has no `xhigh`: a client of another format sends it `high`.
+A Messages client's own `thinking`, `tool_choice`, `max_tokens`,
+`temperature`, `top_p` and `output_config.effort` (beside
+`thinking: {type: "disabled"}` too) are sent as written, then fitted to the
+model as above.
 
 A client of another format sends a GPT-5 or later only what it takes, on
 Chat Completions and Responses alike: the nearest effort its model has
@@ -306,11 +343,27 @@ later one unless its effort is `none`, which GPT-5.1 to 5.4 take an unnamed
 effort as. A GPT before 5.6 refuses a cache breakpoint, so its call is sent
 none.
 
-Gemini levels are read in either case and written in lower case. A client of
-another format sends a Gemini 3 or later the level its model has (only
-Gemini 4 Neon has `xhigh`; the others get `high`), at most five stop
-sequences, and `toolConfig.includeServerSideToolInvocations` when a tool
-Google runs is beside function declarations, which Gemini refuses without.
+A client of another format, which can name no response, asks Responses to
+store nothing (`store: false`) and for its reasoning encrypted
+(`include: ["reasoning.encrypted_content"]`), whose signature the client
+sends back. A GPT before GPT-5 has no reasoning and refuses the ask, so its
+call is sent none: neither this one, nor one a plugin added to a Responses
+client's call, before the model it is sent was chosen. An ask the client
+made itself is written as it is.
+
+Gemini's signature and thinking rules read the model name after the last
+`/` in either case. For example, `google/models/Gemini-3-1-Flash` and
+`gemini-3.1-flash` take the same thinking levels and call signatures.
+Gemini levels are read in either case and written in upper case (the
+canonical Proto3 form); a native Gemini request keeps the exact casing it
+sent on round-trip. Translated requests to Gemini 1.x and 2.0 omit
+`thinkingConfig`, including budgets and summary requests. Translated
+requests to Gemma and Gemini 1.x/2.x omit per-part `mediaResolution`.
+A client of another format sends a Gemini 3 or later the
+level its model has (only Gemini 4 Neon has `XHIGH`; the others get `HIGH`),
+at most five stop sequences, and
+`toolConfig.includeServerSideToolInvocations` when a tool Google runs is
+beside function declarations, which Gemini refuses without.
 
 ## Finish
 

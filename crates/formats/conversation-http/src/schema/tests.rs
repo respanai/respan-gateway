@@ -14,6 +14,45 @@ use crate::responses::OpenAiResponses;
 use crate::schema::errors::answer;
 use crate::schema::{Own, decode_content, encode_content};
 
+#[test]
+fn a_stream_ends_at_its_last_event_without_waiting_for_the_body() {
+    fn check(schema: impl Schema, last: &str) {
+        let (head, _) = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(())
+            .expect("response")
+            .into_parts();
+        let mut reader = schema
+            .read_response(&head, &http::Request::new(Bytes::new()))
+            .expect("stream");
+        let mut out = Vec::new();
+        assert!(!reader.done());
+        reader.limit(Some(512));
+        // Even an oversized tail in the same frame goes unread.
+        let frame = format!("data: {last}\n\ndata: {}", "x".repeat(1024));
+        reader.decode(frame.into(), &mut out).expect("complete");
+        assert!(reader.done(), "{last}");
+    }
+    check(OpenAiChat, "[DONE]");
+    check(AnthropicMessages, r#"{"type":"message_stop"}"#);
+    check(
+        OpenAiResponses,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    );
+    check(
+        OpenAiResponses,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete"}}"#,
+    );
+    check(
+        GeminiGenerate,
+        r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+    );
+    check(
+        GeminiGenerate,
+        r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+    );
+}
+
 /// Asserts `a` and `b` are the same events, their natives by `C`'s JSON.
 #[track_caller]
 pub(crate) fn assert_same<C: Schema>(a: &[Output], b: &[Output]) {
@@ -571,6 +610,55 @@ fn a_tool_the_kind_cannot_say_costs_another_format_only_that_tool() {
 }
 
 #[test]
+fn a_tool_call_cut_at_the_token_limit_is_still_written_whole() {
+    let call = json!({ "id": "call_1", "type": "function",
+        "function": { "name": "f", "arguments": "{\"code\": \"def f(" } });
+    let body = json!({ "id": "c1", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [{ "index": 0, "finish_reason": "length",
+            "message": { "role": "assistant", "content": null, "tool_calls": [call] } }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 9, "total_tokens": 14 } });
+    let mut events = Vec::new();
+    OpenAiChat.decode_body(&body, &mut events).expect("read");
+    let mut whole = Assembled::default();
+    for e in &events {
+        whole.push(e).expect("pushed");
+    }
+    let written = AnthropicMessages.encode_whole(&whole).expect("anthropic");
+    assert_eq!(written["content"][0]["input"], json!({}), "{written}");
+    assert_eq!(written["stop_reason"], "max_tokens", "{written}");
+    let written = GeminiGenerate.encode_whole(&whole).expect("gemini");
+    let part = &written["candidates"][0]["content"]["parts"][0];
+    assert_eq!(part["functionCall"]["args"], json!({}), "{written}");
+}
+
+#[test]
+fn a_gemini_clients_own_call_keeps_its_thinking_as_it_asked() {
+    use respan_gateway_http::raw::Original;
+    let body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "thinkingConfig": { "thinkingLevel": "low" } },
+    });
+    let raw = Bytes::from(body.to_string());
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/v1beta/models/gemini-3-flash-preview:generateContent")
+        .body(raw.clone())
+        .expect("request");
+    let original = Original::new(request);
+    let mut chat = GeminiGenerate.decode_request(raw).expect("read");
+    chat.model = Some("gemini-3-flash-preview".into());
+    let mut head = http::Request::new(()).into_parts().0;
+    let call = Some(&original);
+    let mut encoder =
+        super::exchange::post(GeminiGenerate, &mut head, Some(&chat), call, None).expect("a call");
+    let mut frames = Vec::new();
+    encoder.encode(&chat, &mut frames).expect("encoded");
+    let sent: Value = serde_json::from_slice(&frames.concat()).expect("json");
+    let thinking = &sent["generationConfig"]["thinkingConfig"];
+    assert_eq!(thinking, &json!({ "thinkingLevel": "low" }), "{sent}");
+}
+
+#[test]
 fn openai_request_options_survive_both_openai_formats() {
     let fields = json!({
         "prompt_cache_key": "shared-prefix",
@@ -602,4 +690,48 @@ fn openai_request_options_survive_both_openai_formats() {
             }
         }
     }
+}
+
+#[test]
+fn an_unseeded_request_streams_by_the_path_its_own_format_reads() {
+    use respan_gateway_http::raw::Original;
+
+    let body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+    });
+    let raw = Bytes::from(body.to_string());
+    let mut chat = GeminiGenerate.decode_request(raw.clone()).expect("read");
+    chat.model = Some("gemini-2.5-flash".into());
+    let sent_to = |uri: &'static str| {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(raw.clone())
+            .expect("request");
+        let original = Original::new(request);
+        let mut head = http::Request::new(()).into_parts().0;
+        super::exchange::post(
+            GeminiGenerate,
+            &mut head,
+            Some(&chat),
+            Some(&original),
+            None,
+        )
+        .expect("call");
+        head.uri.to_string()
+    };
+    for stream_uri in [
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+    ] {
+        assert_eq!(
+            sent_to(stream_uri),
+            "/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+            "{stream_uri}"
+        );
+    }
+    assert_eq!(
+        sent_to("/v1beta/models/gemini-2.5-flash:generateContent"),
+        "/models/gemini-2.5-flash:generateContent"
+    );
 }

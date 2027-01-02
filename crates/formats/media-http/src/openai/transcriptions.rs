@@ -425,6 +425,10 @@ fn render(events: &[Output], format: &str) -> Result<String, Fault> {
             out.push_str("WEBVTT\n\n");
             for (start, end, text) in cues {
                 let (start, end) = (timestamp(start, '.'), timestamp(end, '.'));
+                let text = text
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
                 out.push_str(&format!("{start} --> {end}\n{text}\n\n"));
             }
         }
@@ -503,6 +507,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_transcription_stream_stops_at_its_done_event() {
+        let stream = concat!(
+            "data: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: {\"type\":\"transcript.text.done\",\"text\":\"hi\",\"usage\":{\"type\":\"tokens\",\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}\n\n",
+            "data: {\"error\":{\"message\":\"after completion\"}}\n\n",
+        );
+        let head = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(())
+            .expect("response")
+            .into_parts()
+            .0;
+        for cut in 0..=stream.len() {
+            let mut decoder = read_response(&head);
+            let mut events = Vec::new();
+            for part in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                decoder
+                    .decode(Bytes::copy_from_slice(part), &mut events)
+                    .unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+            }
+            assert!(decoder.done(), "cut at {cut}");
+            decoder.end(Ok(()), &mut events).expect("complete");
+            assert_eq!(
+                events,
+                [
+                    Output::Delta(Delta::new("hi")),
+                    Output::Transcript(Transcript::new("hi")),
+                    Output::Usage(Usage::new(2, 3)),
+                ],
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
     fn a_transcript_renders_as_subrip_and_webvtt() {
         let mut t = Transcript::new("Hi there. Bye.");
         t.segments = vec![
@@ -528,5 +567,17 @@ mod tests {
         );
         let rendered = [Output::Rendered("1\nkept\n".into())];
         assert_eq!(render(&rendered, "srt").ok().as_deref(), Some("1\nkept\n"));
+    }
+
+    #[test]
+    fn webvtt_preserves_literal_transcript_text() {
+        let text = "Show <b> & copy &amp;";
+        let mut transcript = Transcript::new(text);
+        transcript.segments = vec![Segment::new(0.0, 1.5, text)];
+        let events = [Output::Transcript(transcript)];
+        assert_eq!(
+            render(&events, "vtt").expect("WebVTT"),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nShow &lt;b&gt; &amp; copy &amp;amp;\n\n"
+        );
     }
 }

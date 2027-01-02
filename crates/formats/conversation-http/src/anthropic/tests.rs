@@ -257,6 +257,19 @@ fn stream_usage_is_counted_once_and_thinking_is_reasoning() {
 }
 
 #[test]
+fn a_thinking_delta_of_progress_alone_is_written_as_it_was_read() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
+    let open = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
+    let progress = json!({ "type": "thinking_delta", "thinking": "", "estimated_tokens": 50 });
+    let event = json!({ "type": "content_block_delta", "index": 0, "delta": progress });
+    let said = format!("event: content_block_delta\ndata: {event}\n\n");
+    let out = decode(&[start, open, &said]);
+    assert!(!out.contains(&Output::reasoning(0, "")));
+    let stream = stream_of(&out).expect("writable");
+    assert!(stream_events(&stream).contains(&event));
+}
+
+#[test]
 fn an_event_it_cannot_read_is_content_filters_see() {
     let out = decode(&[
         "event: future\ndata: {\"type\":\"future\",\"text\":\"secret\"}\n\n",
@@ -311,6 +324,134 @@ fn a_system_message_goes_in_the_system_prompt_only_before_the_conversation() {
     assert_eq!(
         v.unwrap_or_default()["messages"][1],
         json!({ "role": "user", "content": "later" })
+    );
+}
+
+#[test]
+fn an_inline_system_message_keeps_its_place_in_openai_chat() {
+    let body = json!({
+        "model": "claude", "max_tokens": 10, "system": "be brief",
+        "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "system", "content": [{ "type": "text", "text": "use the repo" }] },
+            { "role": "assistant", "content": "hello" },
+        ],
+    });
+    let chat = AnthropicMessages
+        .decode_json(&body)
+        .expect("an inline system message can be read");
+    let translated = crate::openai::OpenAiChat
+        .encode_request(&chat)
+        .expect("an inline system message can be written as OpenAI Chat");
+    assert_eq!(
+        translated["messages"],
+        json!([
+            { "role": "system", "content": "be brief" },
+            { "role": "user", "content": "hi" },
+            { "role": "system", "content": "use the repo" },
+            { "role": "assistant", "content": "hello" },
+        ])
+    );
+}
+
+#[test]
+fn an_inline_system_message_keeps_its_role_and_fields_in_anthropic() {
+    let body = json!({
+        "model": "claude", "max_tokens": 10, "system": "be brief",
+        "messages": [
+            { "role": "user", "content": "hi" },
+            {
+                "role": "system",
+                "content": [{ "type": "text", "text": "use the repo" }],
+                "output_config": { "effort": "high" }
+            },
+            { "role": "assistant", "content": "hello" },
+        ],
+    });
+    let translated = written(body.clone(), |_| {}).expect("inline system stays in messages");
+    assert_eq!(translated["system"], json!("be brief"));
+    assert_eq!(
+        translated["messages"],
+        json!([
+            { "role": "user", "content": "hi" },
+            {
+                "role": "system",
+                "content": "use the repo",
+                "output_config": { "effort": "high" }
+            },
+            { "role": "assistant", "content": "hello" },
+        ])
+    );
+
+    let chat = AnthropicMessages
+        .decode_json(&body)
+        .expect("inline system message can be read");
+    let openai = OpenAiChat
+        .encode_request(&chat)
+        .expect("inline system message translates to OpenAI Chat");
+    assert_eq!(
+        openai["messages"],
+        json!([
+            { "role": "system", "content": "be brief" },
+            { "role": "user", "content": "hi" },
+            { "role": "system", "content": "use the repo" },
+            { "role": "assistant", "content": "hello" },
+        ])
+    );
+
+    let leading = json!({
+        "model": "claude", "max_tokens": 10, "system": "be brief",
+        "messages": [
+            {
+                "role": "system",
+                "content": "use the repo",
+                "output_config": { "effort": "medium" }
+            },
+            { "role": "user", "content": "hi" },
+        ],
+    });
+    let written_leading =
+        written(leading, |_| {}).expect("leading inline system stays in messages");
+    assert_eq!(written_leading["system"], json!("be brief"));
+    assert_eq!(
+        written_leading["messages"],
+        json!([
+            {
+                "role": "system",
+                "content": "use the repo",
+                "output_config": { "effort": "medium" }
+            },
+            { "role": "user", "content": "hi" },
+        ])
+    );
+}
+
+#[test]
+fn a_directive_only_inline_system_message_keeps_empty_content_and_fields() {
+    let body = json!({
+        "model": "claude", "max_tokens": 10,
+        "messages": [
+            { "role": "user", "content": "hi" },
+            {
+                "role": "system",
+                "content": [],
+                "output_config": { "effort": "low" }
+            },
+            { "role": "assistant", "content": "hello" },
+        ],
+    });
+    let translated = written(body, |_| {}).expect("directive-only inline system stays intact");
+    assert_eq!(
+        translated["messages"],
+        json!([
+            { "role": "user", "content": "hi" },
+            {
+                "role": "system",
+                "content": [],
+                "output_config": { "effort": "low" }
+            },
+            { "role": "assistant", "content": "hello" },
+        ])
     );
 }
 
@@ -797,6 +938,25 @@ fn a_text_part_that_says_more_keeps_it_in_its_extra_and_is_still_plain() {
     assert_eq!(
         again.map(|v| v["messages"][0]["content"][0].clone()).ok(),
         Some(part)
+    );
+}
+
+#[test]
+fn a_tool_result_with_cited_text_is_a_result_in_any_format() {
+    let result = json!({ "type": "tool_result", "tool_use_id": "t1", "content": [
+        { "type": "text", "text": "hi", "citations": [{ "type": "c" }] }] });
+    let chat = AnthropicMessages
+        .decode_json(&json!({ "model": "m", "max_tokens": 1,
+            "messages": [{ "role": "user", "content": [result] }] }))
+        .expect("read");
+    let again = AnthropicMessages.encode_request(&chat).expect("written");
+    assert_eq!(again["messages"][0]["content"][0], result);
+    let other = crate::openai::OpenAiChat
+        .encode_request(&chat)
+        .expect("translated");
+    assert_eq!(
+        other["messages"][0],
+        json!({ "role": "tool", "tool_call_id": "t1", "content": "hi" })
     );
 }
 
@@ -1406,6 +1566,127 @@ fn media_that_does_not_decode_is_refused_and_unusual_base64_is_read() {
     }
 }
 
+#[test]
+fn a_dotted_claude_3_7_keeps_its_thinking_budget() {
+    for (model, expects_budget) in [
+        ("claude-3-7-sonnet-20250219", true),
+        ("anthropic/claude-3.7-sonnet", true),
+        ("claude-sonnet-3.7", true),
+        ("claude-sonnet-3-7", true),
+        ("3.7-sonnet", true),
+        ("claude-sonnet-4-latest", true),
+        ("claude-opus-4:thinking", true),
+        ("claude-sonnet-4.5", true),
+        ("claude-3-5-sonnet-20241022", false),
+        ("claude-3-haiku-20240307", false),
+    ] {
+        let mut v = serde_json::Map::new();
+        v.insert("model".into(), model.into());
+        v.insert("max_tokens".into(), 8000.into());
+        v.insert(
+            "messages".into(),
+            json!([{ "role": "user", "content": "hi" }]),
+        );
+        let thinking = json!({ "type": "enabled", "budget_tokens": 2048 });
+        v.insert("thinking".into(), thinking.clone());
+        crate::anthropic::fit_thinking(&mut v);
+        assert_eq!(
+            v.get("thinking"),
+            expects_budget.then_some(&thinking),
+            "{model}"
+        );
+    }
+    // 4.6+ upgrades budget to adaptive rather than dropping thinking.
+    let mut v = serde_json::Map::new();
+    v.insert("model".into(), "claude-opus-4-6".into());
+    v.insert("max_tokens".into(), 8000.into());
+    v.insert(
+        "messages".into(),
+        json!([{ "role": "user", "content": "hi" }]),
+    );
+    v.insert(
+        "thinking".into(),
+        json!({ "type": "enabled", "budget_tokens": 2048 }),
+    );
+    crate::anthropic::fit_thinking(&mut v);
+    assert_eq!(v.get("thinking"), Some(&json!({ "type": "adaptive" })));
+}
+
+#[test]
+fn a_messages_clients_own_fields_are_sent_as_written_then_fitted_to_the_model() {
+    let round_trip = |original: Value| {
+        let chat = AnthropicMessages
+            .decode_request(Bytes::from(original.to_string()))
+            .expect("read");
+        let mut v = AnthropicMessages.encode_request(&chat).expect("encode");
+        AnthropicMessages::respell(&original, &mut v);
+        AnthropicMessages::prepare_call(&mut v);
+        Value::Object(v)
+    };
+
+    // `thinking: disabled` beside `output_config.effort`: both as written.
+    let out = round_trip(json!({
+        "model": "claude-opus-4-6",
+        "max_tokens": 1024,
+        "thinking": { "type": "disabled" },
+        "output_config": { "effort": "high" },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["thinking"], json!({ "type": "disabled" }));
+    assert_eq!(out["output_config"], json!({ "effort": "high" }));
+
+    // A budget, its `max_tokens` and the sampling, as written.
+    let out = round_trip(json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 800,
+        "thinking": { "type": "enabled", "budget_tokens": 500 },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["max_tokens"], 800);
+    assert_eq!(
+        out["thinking"],
+        json!({ "type": "enabled", "budget_tokens": 500 })
+    );
+    let out = round_trip(json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 800,
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "tool_choice": { "type": "any" },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["temperature"], 0.5);
+    assert_eq!(out["top_p"], 0.9);
+    assert_eq!(out["tool_choice"], json!({ "type": "any" }));
+
+    // The model's fit still follows: a budget is adaptive from Claude 4.6.
+    let out = round_trip(json!({
+        "model": "claude-opus-4-6",
+        "max_tokens": 4096,
+        "thinking": { "type": "enabled", "budget_tokens": 32000 },
+        "messages": [{ "role": "user", "content": "hi" }],
+    }));
+    assert_eq!(out["thinking"], json!({ "type": "adaptive" }));
+}
+
+#[test]
+fn a_jpg_image_is_sent_as_the_jpeg_anthropic_takes() {
+    for url in [
+        "data:image/jpg;base64,/9j/4AAQ",
+        "data:IMAGE/JPG;base64,/9j/4AAQ",
+    ] {
+        let image = json!({ "type": "image_url", "image_url": { "url": url } });
+        let body = json!({ "model": "claude-sonnet-4-5",
+            "messages": [{ "role": "user", "content": [image] }] });
+        let chat = OpenAiChat
+            .decode_request(Bytes::from(body.to_string()))
+            .expect("read");
+        let v = Value::Object(AnthropicMessages.encode_request(&chat).expect("written"));
+        let source = &v["messages"][0]["content"][0]["source"];
+        assert_eq!(source["media_type"], "image/jpeg", "{v}");
+    }
+}
+
 /// A reply in which the gateway ran a call: text, the call (its input in
 /// two parts), its result (in two parts) and the text after it.
 fn ran_reply(is_error: bool) -> Vec<Output> {
@@ -1547,4 +1828,22 @@ fn another_servers_blocks_and_a_call_without_its_result_stay_as_they_came() {
         .filter(|c| matches!(c, Content::ToolCall { .. } | Content::ToolResult { .. }))
         .count();
     assert_eq!(calls, 0);
+}
+
+#[test]
+fn compaction_finish_falls_back_to_length_and_cache_usage_survives_without_input_tokens() {
+    let finish = finish_of("compaction");
+    assert_eq!(finish.canonical(), Some(&Finish::Length));
+    let usage = usage_of(&json!({
+        "cache_read_input_tokens": 120,
+        "cache_creation_input_tokens": 30,
+        "cache_creation": { "ephemeral_1h_input_tokens": 10 },
+        "output_tokens": 5
+    }))
+    .expect("usage");
+    assert_eq!(usage.input_tokens, 150);
+    assert_eq!(usage.cached_input_tokens, 120);
+    assert_eq!(usage.cache_write_input_tokens, 30);
+    assert_eq!(usage.cache_write_long_input_tokens, 10);
+    assert_eq!(usage.output_tokens, 5);
 }

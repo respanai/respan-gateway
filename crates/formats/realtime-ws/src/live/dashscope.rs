@@ -3,7 +3,7 @@
 
 use respan_gateway_core::{Connection, Fault, Format, Provider};
 use respan_gateway_http::bytes::Bytes;
-use respan_gateway_http::{Connect, ProviderIo, Reach, Upstream};
+use respan_gateway_http::{Connect, Encoder, ProviderIo, Reach, Upstream};
 use respan_gateway_realtime::{AudioFormat, Input, Output};
 use respan_gateway_ws::WsTransport;
 use serde_json::{Map, Value, json};
@@ -18,10 +18,14 @@ const SPEC: Spec = Spec {
     protocol: None,
     binary_text: false,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// The PCM it hears, and no other.
 const HEARD: AudioFormat = AudioFormat::pcm16(16_000);
+
+/// The service that takes no speech model by name: it answers with its own.
+const OWN_VOICED: &str = "qwen-audio-4-live";
 
 /// Where OpenAI Live's session says its voice.
 const VOICE: &[&str] = &["audio", "output", "voice"];
@@ -30,7 +34,8 @@ const VOICE: &[&str] = &["audio", "output", "voice"];
 /// its base URL, with the service at `?model=` and a bearer key. Its
 /// events are OpenAI Live's but for its session: there is no start, so the
 /// first is an update; its `model` is the speech model that talks, not the
-/// service routing chose; its voice is at its top; and it names a
+/// service routing chose, and is left out for `qwen-audio-4-live`, which
+/// has its own; its voice is at its top; and it names a
 /// `delegation`, the client's own unless the session says another. Each
 /// frame is respelled at the wire, so it reads and writes as
 /// [`OpenAiLive`](super::OpenAiLive) does, and its natives are OpenAI
@@ -38,7 +43,10 @@ const VOICE: &[&str] = &["audio", "output", "voice"];
 ///
 /// It hears PCM at 16 kHz, which the user's audio is converted to, and
 /// speaks it at 24 kHz; a session names neither format to it. Its usage,
-/// the session's seconds so far, is [`Output::Seconds`] beyond the last.
+/// the session's seconds so far, is [`Output::Duration`] beyond the last;
+/// the last of it comes with its `session.closed`, so a session whose
+/// inputs end is asked to close, and its usage is read if it answers in
+/// time.
 /// The defaults it says at connect, before the session is started, are
 /// not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,26 +108,42 @@ impl Format<ProviderIo, Output, Input> for DashScopeLive {
             )
         })?;
         let query = spec::model_query(&service);
-        let mut session = Spelling {
-            voiced: self.voiced,
-            delegation: json!({"type": "client"}),
-        };
+        let session = Spelling::new(&service, self.voiced);
         let (say, said) = spec::say();
-        let mut provider = input::Provider::new(Some(service), say).hearing(HEARD);
-        let write = Box::new(move |event: &Input, out: &mut Vec<Bytes>| {
-            let start = out.len();
-            provider.write(event, out)?;
-            for frame in out.iter_mut().skip(start) {
-                *frame = sent(frame, &mut session)?;
-            }
-            Ok(())
-        });
+        let provider = input::Provider::new(Some(service), say).hearing(HEARD);
+        let write = Box::new(Writer { provider, session });
         let mut reader = output::Provider::new();
         let read = move |raw: Bytes, out: &mut Vec<Output>| match heard(&raw)? {
             Some(frame) => reader.read(frame, out),
             None => Ok(()),
         };
         Ok(SPEC.provider(io, Some(query), write, Box::new(read), Some(said)))
+    }
+}
+
+/// The client's events as DashScope's frames, and at their end, the
+/// session's close.
+struct Writer {
+    provider: input::Provider,
+    session: Spelling,
+}
+
+impl Encoder<Input> for Writer {
+    fn encode(&mut self, event: &Input, out: &mut Vec<Bytes>) -> Result<(), Fault> {
+        let start = out.len();
+        self.provider.write(event, out)?;
+        for frame in out.iter_mut().skip(start) {
+            *frame = sent(frame, &mut self.session)?;
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Bytes>) -> Result<(), Fault> {
+        if end.is_ok() && self.session.is_open {
+            let close = json!({"type": "session.close", "event_id": "close"});
+            out.push(json::frame(&close)?);
+        }
+        end
     }
 }
 
@@ -153,27 +177,43 @@ fn heard(frame: &Bytes) -> Result<Option<Bytes>, Fault> {
 /// How a session is spelled to DashScope.
 #[derive(Debug)]
 struct Spelling {
-    /// The speech model that talks.
-    voiced: &'static str,
+    /// The speech model that talks; `None` for the service's own.
+    voiced: Option<&'static str>,
     /// The delegation the session last named, the client's own until it
     /// names one: every update says it again.
     delegation: Value,
+    /// Whether it was started, and not yet asked to close.
+    is_open: bool,
 }
 
 impl Spelling {
+    /// A session of `service`, which `voiced` talks in unless it has its own.
+    fn new(service: &str, voiced: &'static str) -> Self {
+        Self {
+            voiced: (service != OWN_VOICED).then_some(voiced),
+            delegation: json!({"type": "client"}),
+            is_open: false,
+        }
+    }
+
     /// A session's start or update, spelled as DashScope does: an update
     /// that names the speech model and a delegation, its voice at its top
     /// and no audio format.
     fn respell(&mut self, event: &mut Map<String, Value>) {
         let kind = event.get("type").and_then(Value::as_str);
+        if kind == Some("session.close") {
+            self.is_open = false;
+        }
         if !matches!(kind, Some("session.start" | "session.update")) {
             return;
         }
+        self.is_open = true;
         event.insert("type".into(), "session.update".into());
         // It refuses an update with no id.
         event.entry("event_id").or_insert_with(|| "session".into());
         let session = event.entry("session").or_insert_with(|| json!({}));
-        json::set(session, &["model"], self.voiced.into());
+        json::remove(session, &["model"]);
+        json::put(session, &["model"], self.voiced.map(Value::from));
         let voice = json::remove(session, VOICE);
         json::remove(session, &["audio"]);
         json::put(session, &["voice"], voice);
@@ -203,19 +243,38 @@ mod tests {
     use super::*;
     use respan_gateway_realtime::{Audio, Session};
 
+    fn writer() -> Writer {
+        let service = "qwen-audio-3.1-live";
+        Writer {
+            provider: input::Provider::new(Some(service.into()), spec::say().0).hearing(HEARD),
+            session: Spelling::new(service, "voiced"),
+        }
+    }
+
+    fn json_of(frames: &[Bytes]) -> Vec<Value> {
+        let json = |f: &Bytes| serde_json::from_slice(f).expect("JSON");
+        frames.iter().map(json).collect()
+    }
+
     fn written(events: &[Input]) -> Vec<Value> {
-        let mut provider =
-            input::Provider::new(Some("qwen-audio-3.1-live".into()), spec::say().0).hearing(HEARD);
+        let mut writer = writer();
         let mut frames = Vec::new();
         for event in events {
-            provider.write(event, &mut frames).expect("write");
+            writer.encode(event, &mut frames).expect("write");
         }
-        let mut session = Spelling {
-            voiced: "voiced",
-            delegation: json!({"type": "client"}),
-        };
-        let mut json = |f| serde_json::from_slice(&sent(f, &mut session).expect("respell"));
-        frames.iter().map(|f| json(f).expect("JSON")).collect()
+        json_of(&frames)
+    }
+
+    /// The types of all that is sent of the inputs, `events`, which end `end`.
+    fn sent_until(events: &[Input], end: Result<(), Fault>) -> Vec<Value> {
+        let mut writer = writer();
+        let mut frames = Vec::new();
+        for event in events {
+            writer.encode(event, &mut frames).expect("write");
+        }
+        let _ = writer.end(end, &mut frames);
+        let types = json_of(&frames);
+        types.iter().map(|f| f["type"].clone()).collect()
     }
 
     fn read(frames: &[Value]) -> Vec<Output> {
@@ -253,11 +312,23 @@ mod tests {
     }
 
     #[test]
+    fn a_session_whose_inputs_end_is_asked_to_close_once() {
+        let started = Input::Session(session());
+        let mut asked = vec![started.clone()];
+        let close = Bytes::from_static(br#"{"type": "session.close"}"#);
+        input::Client::new().read(close, &mut asked).expect("read");
+        let closed = ["session.update", "session.close"];
+        let started = [started];
+        assert_eq!(sent_until(&started, Ok(())), closed);
+        assert_eq!(sent_until(&asked, Ok(())), closed);
+        assert_eq!(sent_until(&[], Ok(())), [Value::Null; 0]);
+        let failed = sent_until(&started, Err(Fault::abandoned()));
+        assert_eq!(failed, ["session.update"]);
+    }
+
+    #[test]
     fn a_later_update_names_the_delegation_the_session_named() {
-        let mut session = Spelling {
-            voiced: "voiced",
-            delegation: json!({"type": "client"}),
-        };
+        let mut session = Spelling::new("qwen-audio-3.1-live", "voiced");
         let mut sent = |event: Value| {
             let frame = sent(&Bytes::from(event.to_string()), &mut session).expect("respell");
             serde_json::from_slice::<Value>(&frame).expect("JSON")
@@ -268,6 +339,15 @@ mod tests {
         let update = sent(json!({"type": "session.update", "session": {"instructions": "Hi."}}));
         assert_eq!(update["session"]["delegation"], responses);
         assert_eq!(update["session"]["model"], "voiced");
+    }
+
+    #[test]
+    fn a_service_with_its_own_speech_model_is_named_none() {
+        let mut session = Spelling::new("qwen-audio-4-live", "voiced");
+        let start = json!({"type": "session.start", "session": {"model": OWN_VOICED}});
+        let frame = sent(&Bytes::from(start.to_string()), &mut session).expect("respell");
+        let update: Value = serde_json::from_slice(&frame).expect("JSON");
+        assert_eq!(update["session"], json!({"delegation": {"type": "client"}}));
     }
 
     #[test]
@@ -316,10 +396,34 @@ mod tests {
         let seconds: Vec<f64> = events
             .iter()
             .filter_map(|e| match e {
-                Output::Seconds(s) => Some(*s),
+                Output::Duration(d) => Some(d.audio),
                 _ => None,
             })
             .collect();
         assert_eq!(seconds, [3.0, 5.5]);
+    }
+
+    #[test]
+    fn its_standby_seconds_are_told_apart_from_its_active_ones() {
+        let usage = |seconds, active, paused| json!({"seconds": seconds, "active_seconds": active, "paused_seconds": paused});
+        let events = read(&[
+            json!({"type": "session.usage.updated", "usage": usage(4.0, 4.0, 0.0)}),
+            json!({"type": "session.usage.updated", "usage": usage(10.0, 4.0, 6.0)}),
+            json!({"type": "session.closed", "usage": usage(12.5, 5.5, 7.0)}),
+        ]);
+        let told: Vec<(f64, f64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Output::Duration(d) => Some((d.audio, d.standby)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [(4.0, 0.0), (0.0, 6.0), (1.5, 1.0)]);
+        let unsplit = json!({"type": "session.closed",
+            "usage": {"seconds": 4.0, "paused_seconds": 1.0}});
+        let [Output::Duration(d), _] = &read(&[unsplit])[..] else {
+            panic!("a duration and its event");
+        };
+        assert_eq!((d.audio, d.standby), (4.0, 0.0));
     }
 }

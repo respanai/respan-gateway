@@ -20,7 +20,7 @@ import { queryKeys } from "@/hooks/queries";
 import { useLiveMode } from "@/hooks/use-live-requests";
 import { ApiError, api, type RequestRecord } from "@/lib/api";
 import { formatCost, formatCount, formatDateTime, formatMs, formatPercent } from "@/lib/format";
-import { timingOf, tokensPerSecond } from "@/lib/requests";
+import { outcomeOf, timingOf, tokensPerSecond } from "@/lib/requests";
 
 function useRequestRecord(id: string) {
   const queryClient = useQueryClient();
@@ -31,10 +31,12 @@ function useRequestRecord(id: string) {
     initialData: () =>
       queryClient.getQueryData<RequestRecord[]>(queryKeys.requests)?.find((r) => r.id === id),
     // Records in flight change; finished ones don't.
-    staleTime: (q) => (q.state.data?.status == null ? 0 : Infinity),
+    staleTime: (q) => (q.state.data && outcomeOf(q.state.data) !== "pending" ? Infinity : 0),
     // Without the stream nothing pushes a pending record's changes: poll it.
     refetchInterval: (q) =>
-      mode !== "live" && q.state.data && q.state.data.status == null && !q.state.error ? 2000 : false,
+      mode !== "live" && q.state.data && outcomeOf(q.state.data) === "pending" && !q.state.error
+        ? 2000
+        : false,
   });
 }
 
@@ -139,14 +141,14 @@ function Usage({ record }: { record: RequestRecord }) {
 function Detail({ record }: { record: RequestRecord }) {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-6 px-4 pb-6">
-      {record.error && (
+      {record.error != null && (
         <div role="alert" className="flex gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm">
           <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
           <div className="min-w-0">
             <p className="font-medium">
               {record.status !== null && record.status >= 400 ? `Failed with ${record.status}` : "Reported an error"}
             </p>
-            <p className="break-words text-muted-foreground">{record.error}</p>
+            {record.error && <p className="break-words text-muted-foreground">{record.error}</p>}
           </div>
         </div>
       )}

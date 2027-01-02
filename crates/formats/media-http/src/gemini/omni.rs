@@ -2,10 +2,13 @@
 //! [`video`](respan_gateway_media::video) kind, [`GeminiOmni`].
 
 use super::{is_segment, refusal};
-use crate::edge::{bind_provider, content, derived, dimensions, sends, unsupported};
+use crate::edge::{
+    bind_provider, content, derived, dimensions, job_refused, non_empty, sends, unsupported,
+};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use respan_gateway_conversation::{Media, MediaSource};
+use respan_gateway_conversation_http::fields::media_type;
 use respan_gateway_conversation_http::gemini;
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format, Native};
@@ -231,7 +234,7 @@ fn omni_body(model: &str, create: &Create) -> Result<Bytes, Fault> {
                 ));
             };
             json!([
-                {"type": "image", "data": STANDARD.encode(bytes), "mime_type": reference.mime_type},
+                {"type": "image", "data": STANDARD.encode(bytes), "mime_type": media_type(&reference.mime_type)},
                 {"type": "text", "text": create.prompt},
             ])
         }
@@ -352,7 +355,10 @@ fn job_of_interaction(raw: &[u8]) -> Result<Job, Fault> {
         .filter(|c| c["type"] == "video")
         .find_map(|c| file_of(c["uri"].as_str()?));
     // Its filters took the video, or it answered in words alone.
-    let file = file.ok_or_else(|| unreadable("holds no video"))?;
+    let Some(file) = file else {
+        job_refused(&Bytes::copy_from_slice(raw), &v, None)?;
+        return Err(unreadable("holds no video"));
+    };
     let mut job = Job::new(GeminiOmni::job_id(&file), Status::InProgress);
     job.model = v["model"].as_str().map(str::to_owned);
     if let Some(usage) = v.get("usage").filter(|usage| usage.is_object()) {
@@ -375,9 +381,10 @@ fn file_of(uri: &str) -> Option<String> {
 fn job_of_file(raw: &[u8]) -> Result<Job, Fault> {
     let unreadable = |what: &str| Fault::upstream(format!("the provider's file {what}"));
     let v = serde_json::from_slice::<Value>(raw).map_err(|_| unreadable("is not JSON"))?;
-    let name = v["name"]
-        .as_str()
-        .ok_or_else(|| unreadable("has no name"))?;
+    let Some(name) = non_empty(&v["name"]) else {
+        job_refused(&Bytes::copy_from_slice(raw), &v, None)?;
+        return Err(unreadable("has no name"));
+    };
     let mut job = Job::new(GeminiOmni::job_id(name), Status::InProgress);
     match v["state"].as_str() {
         Some("ACTIVE") => {
@@ -681,6 +688,33 @@ mod tests {
     use super::*;
     use crate::Natives;
 
+    #[test]
+    fn a_video_refusal_is_distinct_from_a_failed_file() {
+        let error =
+            json!({"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"});
+        let body = json!({"error": error}).to_string();
+        let empty_name = json!({"name": "", "error": error}).to_string();
+        for result in [
+            job_of_interaction(body.as_bytes()),
+            job_of_file(body.as_bytes()),
+            job_of_file(empty_name.as_bytes()),
+        ] {
+            let fault = result.expect_err("a refusal");
+            assert!(
+                fault.message().contains("quota exceeded"),
+                "{}",
+                fault.message()
+            );
+        }
+        let file = json!({"name": "files/a", "state": "FAILED", "error": error});
+        let job = job_of_file(file.to_string().as_bytes()).expect("a failed job");
+        assert_eq!(job.status, Status::Failed);
+        assert_eq!(
+            job.error.expect("the job's error").message,
+            "quota exceeded"
+        );
+    }
+
     /// Regression: this format's own copy of Google's names lacked 409 and
     /// 499, and read `UNIMPLEMENTED` back as 500.
     #[test]
@@ -941,6 +975,16 @@ mod tests {
             Some("https://generativelanguage.googleapis.com/v1beta/files/f1x2:download?alt=media")
         );
         assert_eq!(file("FAILED").status, Status::Failed);
+    }
+
+    #[test]
+    fn a_jpg_reference_is_sent_as_a_jpeg() {
+        let mut create = Create::new("a paper boat");
+        let jpg = Media::new("image/jpg", MediaSource::Bytes(vec![1].into()));
+        create.reference = Some(jpg);
+        let body = omni_body("gemini-omni-1.1-flash", &create).unwrap_or_default();
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(body["input"][0]["mime_type"], "image/jpeg");
     }
 
     #[test]
