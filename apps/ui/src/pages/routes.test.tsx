@@ -15,6 +15,8 @@ const provider = (name: string): Provider => ({
   requests: 0,
   errors: 0,
   avg_latency_ms: null,
+  input_tokens: 0,
+  output_tokens: 0,
 });
 
 const routes: Routes = {

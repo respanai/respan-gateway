@@ -11,7 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useProviders } from "@/hooks/queries";
 import type { Provider } from "@/lib/api";
-import { formatCount, formatMs, formatPercent } from "@/lib/format";
+import { formatCost, formatCount, formatMs, formatPercent } from "@/lib/format";
 import { describeError } from "@/lib/query-client";
 
 const exampleConfig = `[providers.openai]
@@ -89,6 +89,9 @@ function ProviderCard({ provider: p }: { provider: Provider }) {
           <Metric label="Requests" value={formatCount(p.requests)} />
           <Metric label="Errors" value={p.requests ? formatPercent(p.errors / p.requests) : "—"} />
           <Metric label="Avg latency" value={formatMs(p.avg_latency_ms)} />
+          <Metric label="Tokens in" value={formatCount(p.input_tokens)} />
+          <Metric label="Tokens out" value={formatCount(p.output_tokens)} />
+          <Metric label="Cost" value={p.cost_usd !== undefined ? formatCost(p.cost_usd) : "—"} />
         </div>
       </CardContent>
     </Card>
