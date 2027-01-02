@@ -24,6 +24,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 const NAME: &str = "openai-speech";
+const SNIFF_PREFIX: usize = 12;
 
 type Key = crate::Own<OpenAiSpeech>;
 const SPEECH: &str = "/audio/speech";
@@ -190,6 +191,7 @@ fn respond(reply: Reply, asked: &Map<String, Value>) -> EventSink<Output> {
     let named = audio_type(format.unwrap_or("mp3"));
     EventSink::new(Labelled {
         unopened: Some((reply, head, named)),
+        prefix: BytesMut::new(),
         queued: VecDeque::new(),
         sink: None,
     })
@@ -212,11 +214,19 @@ fn heard_type(named: &str, bytes: &[u8]) -> Option<&'static str> {
     heard.filter(speech).filter(|_| named != "audio/pcm")
 }
 
-/// A response of raw audio whose head waits for its first audio, to be
-/// labelled as [`heard_type`] says, else as the client `named` it. What
-/// comes before is queued; a response with none is labelled as named.
+/// Add at most the bytes needed for format sniffing to `prefix`.
+fn hear_prefix(prefix: &mut BytesMut, bytes: &[u8]) -> bool {
+    let remaining = SNIFF_PREFIX.saturating_sub(prefix.len());
+    prefix.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+    prefix.len() == SNIFF_PREFIX
+}
+
+/// A response of raw audio whose head waits for enough audio to identify it,
+/// else uses the client `named` type. What comes before is queued; a response
+/// with none is labelled as named.
 struct Labelled {
     unopened: Option<(Reply, http::response::Parts, &'static str)>,
+    prefix: BytesMut,
     queued: VecDeque<Result<Output, Fault>>,
     sink: Option<EventSink<Output>>,
 }
@@ -228,6 +238,17 @@ impl Labelled {
             let label = audio.and_then(|a| heard_type(named, a)).unwrap_or(named);
             super::content_type(&mut head, label);
             self.sink = Some(reply.write(head, Box::new(raw_audio)));
+        }
+    }
+
+    /// Keep only enough bytes to identify the formats accepted by speech.
+    fn hear(&mut self, bytes: &[u8]) {
+        if self.unopened.is_none() {
+            return;
+        }
+        if hear_prefix(&mut self.prefix, bytes) {
+            let prefix = self.prefix.clone();
+            self.open(Some(&prefix));
         }
     }
 
@@ -261,7 +282,7 @@ impl Sink<Result<Output, Fault>> for Labelled {
     fn start_send(self: Pin<&mut Self>, item: Result<Output, Fault>) -> Result<(), Fault> {
         let this = self.get_mut();
         match &item {
-            Ok(Output::Audio(bytes)) if !bytes.is_empty() => this.open(Some(bytes)),
+            Ok(Output::Audio(bytes)) if !bytes.is_empty() => this.hear(bytes),
             Ok(_) => {}
             Err(_) => this.open(None),
         }
@@ -280,7 +301,10 @@ impl Sink<Result<Output, Fault>> for Labelled {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Fault>> {
         let this = self.get_mut();
-        this.open(None);
+        if this.unopened.is_some() {
+            let prefix = this.prefix.clone();
+            this.open((!prefix.is_empty()).then_some(prefix.as_ref()));
+        }
         ready!(this.poll_send(cx))?;
         match &mut this.sink {
             Some(sink) => Pin::new(sink).poll_close(cx),
@@ -377,6 +401,16 @@ mod tests {
             .into_parts()
             .0;
         read_response(&head)
+    }
+
+    #[test]
+    fn raw_audio_sniffing_waits_for_a_split_wav_header() {
+        let wav = b"RIFF1234WAVEfmt ";
+        let mut prefix = BytesMut::new();
+        assert!(!hear_prefix(&mut prefix, &wav[..1]));
+        assert!(hear_prefix(&mut prefix, &wav[1..]));
+        assert_eq!(heard_type("audio/mpeg", &prefix), Some("audio/wav"));
+        assert_eq!(&prefix[..], &wav[..SNIFF_PREFIX]);
     }
 
     #[test]
