@@ -26,6 +26,8 @@ export interface ChatDelta {
   inputTokens?: number;
   outputTokens?: number;
   finishReason?: string;
+  /** A terminal prompt-level refusal, not a generated candidate. */
+  blockedReason?: string;
 }
 
 export interface ChatApi {
@@ -164,7 +166,8 @@ const geminiGenerate: ChatApi = {
     const chunk = parse(event);
     if (chunk.error) fail(chunk.error);
     const candidate = chunk.candidates?.[0];
-    const reason = candidate ? candidate.finishReason : chunk.promptFeedback?.blockReason;
+    const blockedReason = candidate ? undefined : chunk.promptFeedback?.blockReason;
+    const reason = candidate ? candidate.finishReason : blockedReason;
     const text = (candidate?.content?.parts ?? [])
       .map((p: Json) => p.text ?? "")
       .join("");
@@ -172,6 +175,7 @@ const geminiGenerate: ChatApi = {
       text: text || undefined,
       done: !!reason,
       finishReason: reason?.toLowerCase(),
+      blockedReason: blockedReason || undefined,
       inputTokens: chunk.usageMetadata?.promptTokenCount,
       outputTokens: chunk.usageMetadata?.candidatesTokenCount,
     };

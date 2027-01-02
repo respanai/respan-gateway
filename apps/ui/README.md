@@ -57,7 +57,9 @@ for one and sends it as `Authorization: Bearer` on every call; it is stored in
 
 The chat playground keeps partial text available for the next turn and
 shows **Response interrupted** if the stream closes without a terminal
-event. Chat Completions accepts `[DONE]` or a finish reason plus usage.
+event, retaining the timing and any usage reported before a silent cutoff.
+Chat Completions accepts `[DONE]` or a finish reason plus usage.
 Anthropic ends with `message_stop`, Responses with `response.completed`
 or `response.incomplete`, and Gemini with a finish reason or a blocked
-prompt. Provider errors and a user's Stop action are handled separately.
+prompt. The latter is labeled with the original block reason rather than
+shown as a generated reply. Provider errors and a user's Stop action are handled separately.

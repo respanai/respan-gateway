@@ -81,7 +81,7 @@ it("distinguishes a Responses output limit from a lost connection", async () => 
 
 it("reports a blocked Gemini prompt even without a candidate", async () => {
   const blocked = event({ promptFeedback: { blockReason: "SAFETY" } });
-  await expect(reply("gemini-generate", blocked)).resolves.toMatchObject({ finishReason: "safety" });
+  await expect(reply("gemini-generate", blocked)).resolves.toMatchObject({ finishReason: "safety", blockedReason: "SAFETY" });
 });
 
 it("preserves a provider error even after a finish reason", async () => {
@@ -111,4 +111,18 @@ it("distinguishes a provider cancellation from a silent cutoff", async () => {
 it("does not label an incomplete Responses event as a normal stop", async () => {
   const end = event({ type: "response.incomplete", response: {} });
   await expect(reply("openai-responses", end)).resolves.toMatchObject({ finishReason: "incomplete" });
+});
+
+
+it("retains accumulated stats when Chat ends after usage but before completion", async () => {
+  const usage = event({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 2 } });
+  await expect(reply("openai-chat", streams[0].partial + usage)).rejects.toMatchObject({
+    message: "stream ended before completion",
+    stats: { inputTokens: 7, outputTokens: 2, ttfbMs: expect.any(Number), totalMs: expect.any(Number) },
+  });
+});
+
+it("honors Anthropic's error event name when data has no type", async () => {
+  const failure = event({ error: { message: "upstream failed" } }, "error");
+  await expect(reply("anthropic-messages", streams[1].partial + failure + streams[1].trailer)).rejects.toThrow("upstream failed");
 });
