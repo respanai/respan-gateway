@@ -55,7 +55,7 @@ jobs:
         working-directory: python
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ui-dist
           path: apps/ui/dist
@@ -79,7 +79,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ui-dist
           path: apps/ui/dist
@@ -146,7 +146,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Tag matches the package version
         run: test "${GITHUB_REF_NAME}" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' python/Cargo.toml | head -n 1)"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: "{wheel-*,sdist}"
           path: dist
