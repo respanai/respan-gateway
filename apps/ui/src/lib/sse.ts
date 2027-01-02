@@ -78,7 +78,8 @@ export async function readSse(
   } catch (error) {
     // An adapter may throw on an in-stream error. Releasing the lock alone
     // leaves the fetch body open; cancel it without masking the original error.
-    await reader.cancel(error).catch(() => undefined);
+    // Cancellation is best effort: its underlying source may never settle.
+    void reader.cancel(error).catch(() => undefined);
     throw error;
   } finally {
     reader.releaseLock();

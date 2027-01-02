@@ -61,6 +61,55 @@ describe("readSse", () => {
     expect(body.locked).toBe(false);
   });
 
+  it("surfaces the callback failure while stream cancellation is still pending", async () => {
+    const failure = new Error("provider error");
+    let finishCancel!: () => void;
+    const cancel = vi.fn(() => new Promise<void>((resolve) => { finishCancel = resolve; }));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: error\n\n"));
+      },
+      cancel,
+    });
+    const result = readSse(body, () => { throw failure; }).catch((error: unknown) => error);
+
+    try {
+      // A task boundary lets the read/cancel microtasks settle, but does not
+      // resolve the underlying cancellation promise.
+      const pending = Symbol("still waiting");
+      const observed = await Promise.race([
+        result,
+        new Promise((resolve) => setTimeout(() => resolve(pending), 0)),
+      ]);
+      expect(cancel).toHaveBeenCalledWith(failure);
+      expect(observed).toBe(failure);
+      expect(body.locked).toBe(false);
+    } finally {
+      finishCancel?.();
+      await result;
+    }
+  });
+
+  it("preserves a rejected read and releases the reader", async () => {
+    const failure = new Error("network error");
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(failure);
+      },
+    });
+    const reader = body.getReader();
+    const cancel = vi.spyOn(reader, "cancel");
+    vi.spyOn(body, "getReader").mockReturnValue(reader);
+    const onEvent = vi.fn();
+
+    await expect(readSse(body, onEvent)).rejects.toBe(failure);
+    // An errored stream rejects cancel with its stored error rather than
+    // calling the underlying source. That rejection must not mask the read.
+    expect(cancel).toHaveBeenCalledWith(failure);
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(body.locked).toBe(false);
+  });
+
   it("decodes a byte stream split mid-character and flushes a final unterminated event", async () => {
     const bytes = new TextEncoder().encode("data: héllo\n\ndata: last");
     const body = new ReadableStream<Uint8Array>({
