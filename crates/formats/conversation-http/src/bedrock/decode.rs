@@ -1,23 +1,23 @@
 //! Converse, streamed or whole, as events: the decoder.
 
-use crate::schema::{count, ended, says, unsupported_fields};
-use respan_gateway_conversation::{Block, Output, Start, Usage};
+use crate::bedrock::BedrockConverse;
+use crate::schema::{Own, count, ended, unsupported_fields};
+use respan_gateway_conversation::{Block, Output, Start, Totals, Usage};
 use respan_gateway_core::{ErrorCode, Fault};
 use respan_gateway_eventstream::{Message, Parser};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::StatusCode;
 use respan_gateway_http_faults::Status;
-use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use serde_json::{Value, json};
 
-use super::{BEDROCK, finish_of};
+use super::finish_of;
 
 /// Decodes the events of a ConverseStream, and the body of a Converse, into
 /// events, as the module says.
 #[derive(Debug)]
 pub struct ConverseDecoder {
-    name: Arc<str>,
     parser: Parser,
+    totals: Totals,
     started: bool,
     finished: bool,
     /// The blocks that are open: those a delta opened lazily, as Converse
@@ -31,8 +31,8 @@ pub struct ConverseDecoder {
 impl Default for ConverseDecoder {
     fn default() -> Self {
         Self {
-            name: Arc::from(BEDROCK),
             parser: Parser::new(None),
+            totals: Totals::default(),
             started: false,
             finished: false,
             open: Vec::new(),
@@ -99,7 +99,7 @@ pub(super) fn usage_of(u: &Value) -> Result<Usage, Fault> {
 
 impl ConverseDecoder {
     fn other(&self, v: Value, out: &mut Vec<Output>) {
-        out.push(Output::native(self.name.clone(), v));
+        out.push(Output::Native(BedrockConverse::native(v)));
     }
 
     /// The fields of a response beside its content, as an event that another
@@ -133,14 +133,12 @@ impl ConverseDecoder {
         }
     }
 
-    /// Reasoning's `signature` or `redactedContent`, which its block carries
-    /// back, as the block's fields.
-    fn signed(&self, block: u32, fields: Map<String, Value>, out: &mut Vec<Output>) {
-        out.push(Output::block_fields(self.name.clone(), block, fields));
-    }
-
     /// The events of a reasoning block's `reasoningContent`, text or not.
     fn reasoning(&mut self, block: u32, r: &Value, out: &mut Vec<Output>) {
+        // Reasoning withheld opens no block: it signs none.
+        if let Some(data) = r["redactedContent"].as_str() {
+            return out.push(Output::signature(None, data));
+        }
         self.open(block, Block::Reasoning, out);
         let text = &r["reasoningText"];
         let (words, signature) = match text.is_object() {
@@ -150,14 +148,8 @@ impl ConverseDecoder {
         if let Some(words) = words.as_str().filter(|t| !t.is_empty()) {
             out.push(Output::reasoning(block, words));
         }
-        for (key, value) in [
-            ("signature", signature),
-            ("redactedContent", &r["redactedContent"]),
-        ] {
-            if says(value) {
-                let fields = Map::from_iter([(key.to_owned(), value.clone())]);
-                self.signed(block, fields, out);
-            }
+        if let Some(s) = signature.as_str().filter(|s| !s.is_empty()) {
+            out.push(Output::signature(Some(block), s));
         }
     }
 
@@ -217,6 +209,10 @@ impl ConverseDecoder {
             "contentBlockStop" if !opaque => self.close(block, out),
             "messageStop" => {
                 self.start(out);
+                let open = std::mem::take(&mut self.open);
+                for block in open {
+                    out.push(Output::block_end(block));
+                }
                 out.extend(
                     v["stopReason"]
                         .as_str()
@@ -228,7 +224,10 @@ impl ConverseDecoder {
             "metadata" => {
                 let usage = usage_of(&v["usage"])?;
                 if !usage.is_empty() {
-                    out.push(Output::Usage(usage));
+                    let step = self.totals.increment(&usage);
+                    if !step.is_empty() {
+                        out.push(Output::Usage(step));
+                    }
                 }
                 self.fields("metadata_fields", v, &["usage"], out);
             }
@@ -266,10 +265,8 @@ impl ConverseDecoder {
             } else if b["reasoningContent"].is_object() {
                 self.reasoning(block, &b["reasoningContent"], out);
             } else {
-                self.other(
-                    json!({ "type": "content_block", "index": block, "block": b }),
-                    out,
-                );
+                let v = json!({ "type": "content_block", "block": b });
+                out.push(Output::block_native(block, BedrockConverse::native(v)));
                 continue;
             }
             self.close(block, out);
@@ -295,10 +292,13 @@ impl ConverseDecoder {
 
 impl respan_gateway_http::Decoder<Output> for ConverseDecoder {
     fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
-        for message in self.parser.push(raw)? {
-            self.message(&message, out)?;
+        // The whole messages before a bad one are read before its fault.
+        let mut messages = Vec::new();
+        let parsed = self.parser.push_into(raw, &mut messages);
+        for message in &messages {
+            self.message(message, out)?;
         }
-        Ok(())
+        parsed
     }
 
     fn end(&mut self, end: Result<(), Fault>, _out: &mut Vec<Output>) -> Result<(), Fault> {

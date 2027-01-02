@@ -11,7 +11,7 @@ listen = "127.0.0.1:8080"
 log    = "text"                    # text | json | off
 ui     = true                      # web UI and admin API at /ui/
 
-# body_limit       = "32MiB"
+# body_limit       = "128MiB"
 # ws_message_limit = "16MiB"
 # shutdown_grace   = "30s"
 
@@ -142,7 +142,8 @@ pricing = { input = 1.0, output = 2.0, cached_input = 0.5 }
 
 # ─── State and history ───────────────────────────────────────────────
 
-# previous_response_id with every provider, kept in memory. On by default.
+# previous_response_id and the Conversations API with every provider, kept
+# in memory. On by default.
 [plugins.responses]
 keep = "1h"
 

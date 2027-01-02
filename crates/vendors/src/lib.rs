@@ -23,8 +23,10 @@ pub use respan_gateway_vendor_kit::{
 
 pub use respan_gateway_vendors_green::{anthropic, gemini, ollama, openai, respan, typesafe};
 pub use respan_gateway_vendors_yellow::{
-    azure, bedrock, cerebras, cloudflare, deepinfra, deepseek, empiriolabs, fireworks, groq,
-    mistral, openrouter, perplexity, together, vllm, xai,
+    azure, baseten, bedrock, bfl, cerebras, cloudflare, concentrate, deepinfra, deeprelay,
+    deepseek, elevenlabs, empiriolabs, fireworks, groq, ideogram, minimax, mistral, morph,
+    openrouter, perplexity, phonic, primeintellect, qwen, runway, stepfun, subquadratic, together,
+    vidu, vllm, xai, zai,
 };
 
 /// The green vendors: maintained, and verified end to end.
@@ -43,6 +45,7 @@ pub const ALL: &[&Vendor] = &[
     &openrouter::VENDOR,
     &xai::VENDOR,
     &mistral::VENDOR,
+    &minimax::VENDOR,
     &together::VENDOR,
     &fireworks::VENDOR,
     &ollama::VENDOR,
@@ -55,6 +58,21 @@ pub const ALL: &[&Vendor] = &[
     &empiriolabs::VENDOR,
     &deepinfra::VENDOR,
     &bedrock::VENDOR,
+    &phonic::VENDOR,
+    &qwen::VENDOR,
+    &morph::VENDOR,
+    &stepfun::VENDOR,
+    &baseten::VENDOR,
+    &concentrate::VENDOR,
+    &primeintellect::VENDOR,
+    &zai::VENDOR,
+    &deeprelay::VENDOR,
+    &bfl::VENDOR,
+    &elevenlabs::VENDOR,
+    &vidu::VENDOR,
+    &runway::VENDOR,
+    &ideogram::VENDOR,
+    &subquadratic::VENDOR,
     &respan::VENDOR,
 ];
 

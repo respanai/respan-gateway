@@ -18,6 +18,10 @@ use respan_gateway_http::http::request::Parts as RequestHead;
 use respan_gateway_http::rules::header_tokens;
 use respan_gateway_ws::Limits;
 
+mod responses_ws;
+
+pub use responses_ws::{ResponsesWebSocket, ResponsesWebSocketService};
+
 /// The most bytes of a request [`Host`] reads by default.
 const MAX_BODY_BYTES: usize = respan_gateway_http::call::MAX_BODY;
 
@@ -58,7 +62,7 @@ pub struct Host {
 }
 
 impl Host {
-    /// A host of `gateway`: bodies up to 32 MiB, [`Limits::default`] for
+    /// A host of `gateway`: bodies up to 128 MiB, [`Limits::default`] for
     /// sessions, and no stop.
     pub fn new(gateway: Gateway) -> Self {
         Self {

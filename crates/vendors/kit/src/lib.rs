@@ -13,9 +13,11 @@
 //! dialect of a spec. The kit runs nothing of a vendor's beside its
 //! formats. What vendors share is here too: every spec's format, as a
 //! provider of no vendor speaks it ([`FORMATS`]), and what vendors of Chat
-//! Completions share in their dialects ([`chat`]).
+//! Completions share in their dialects ([`chat`]), and vendors of
+//! decisions ([`decisions`]).
 
 pub mod chat;
+pub mod decisions;
 mod formats;
 pub mod models;
 mod provider;
@@ -24,7 +26,9 @@ pub use formats::{FORMATS, format};
 pub use models::{BoxFuture, Capability, ListModels, Modality, Model, Models, Price, time};
 pub use provider::{Part, VendorProvider};
 pub use respan_gateway_http::dialect::{Dialect, Dialected};
-pub use respan_gateway_http::{Body, Connect, KeyIn, Reach, Rewrite, Upstream, http};
+pub use respan_gateway_http::{
+    Body, Connect, FirstFrameAuth, KeyIn, Reach, Rewrite, Upstream, http,
+};
 pub use respan_gateway_http_faults::built_wrong;
 pub use respan_gateway_http_transport::{HttpTransport, Network, json, reqwest};
 pub use respan_gateway_sdk::{Ask, FormatFor};

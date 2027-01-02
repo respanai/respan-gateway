@@ -21,13 +21,14 @@ Register it after the plugins that choose a call's model, such as the router,
 so it reads the model sent. A `Price` is US dollars per million input and
 output tokens, and cached input at its own rate if given. Every kind's usage
 is read: chat, images, transcriptions, speech, embeddings, realtime and
-decisions; seconds of audio are not priced.
+decisions; seconds of audio, as a transcription or a live session reports
+them, are priced at its `per_second`, and not at all without one.
 
 `on_usage(edge, f)` gives `f` each usage report of a request's or a call's
 outputs, of every kind (tokens, or seconds of audio), as they pass: the
 gateway's request log counts with it too.
 
 It measures. What a host does with a charge, a budget or a wallet, is its
-own; see [the billing examples](../../../examples/README.md#billing-policies).
+own; see [the billing examples](../../../examples/recipes/README.md#billing-policies).
 The binary's catalog holds each provider's list with the config's declared
 `models` laid over it, and it adds each charge to the request's `cost_usd`.

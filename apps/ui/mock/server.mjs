@@ -30,13 +30,17 @@ const kindOf = {
   "anthropic-messages": "chat",
   "gemini-generate": "chat",
   "openai-realtime": "realtime",
+  "openai-live": "realtime",
   "gemini-live": "realtime",
-  "responses-ws": "responses",
+  "gemini-live-interactions": "realtime",
+  "mistral-realtime": "realtime",
+  "meta-realtime": "realtime",
+  "phonic-sts": "realtime",
   "openai-images": "image",
   "openai-transcriptions": "transcription",
   "openai-speech": "speech",
   "openai-videos": "video",
-  "gemini-veo": "video",
+  "gemini-omni": "video",
   "openai-embeddings": "embedding",
 };
 
@@ -56,7 +60,7 @@ const providers = [
       "openai-chat",
       "openai-responses",
       "openai-realtime",
-      "responses-ws",
+      "openai-live",
       "openai-images",
       "openai-transcriptions",
       "openai-speech",
@@ -71,8 +75,9 @@ const providers = [
       "openai-chat",
       "gemini-generate",
       "gemini-live",
+      "gemini-live-interactions",
       "openai-images",
-      "gemini-veo",
+      "gemini-omni",
       "openai-embeddings",
     ],
     "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -175,7 +180,7 @@ const routes = {
       ],
     },
     { format: "openai-realtime", kind: "realtime", endpoints: ["GET /v1/realtime"] },
-    { format: "responses-ws", kind: "responses", endpoints: ["GET /v1/responses"] },
+    { format: "openai-live", kind: "realtime", endpoints: ["GET /v1/live/sessions (WebSocket)"] },
     {
       format: "openai-images",
       kind: "image",
@@ -239,7 +244,6 @@ const routes = {
   defaults: [
     { kind: "chat", provider: "openai" },
     ...(NO_REALTIME ? [] : [{ kind: "realtime", provider: "openai" }]),
-    { kind: "responses", provider: "openai" },
     { kind: "image", provider: "openai" },
     { kind: "transcription", provider: "openai" },
     { kind: "speech", provider: "openai" },
@@ -467,6 +471,33 @@ function providerStats(name) {
       ? Math.round(mine.reduce((n, r) => n + r.duration_ms, 0) / mine.length)
       : null,
   };
+}
+
+function clientStats() {
+  const byName = {};
+  for (const r of records) {
+    if (r.status === null || !r.client) continue;
+    const s = (byName[r.client] ??= {
+      requests: 0, errors: 0, total_ms: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0,
+    });
+    s.requests += 1;
+    if (r.status >= 400) s.errors += 1;
+    s.total_ms += r.duration_ms;
+    s.input_tokens += r.usage?.input_tokens ?? 0;
+    s.output_tokens += r.usage?.output_tokens ?? 0;
+    s.cost_usd += r.cost_usd ?? 0;
+  }
+  return Object.entries(byName)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, s]) => ({
+      name,
+      requests: s.requests,
+      errors: s.errors,
+      avg_latency_ms: Math.round(s.total_ms / s.requests),
+      input_tokens: s.input_tokens,
+      output_tokens: s.output_tokens,
+      ...(s.cost_usd ? { cost_usd: s.cost_usd } : {}),
+    }));
 }
 
 // --- fake media -------------------------------------------------------------
@@ -1030,7 +1061,7 @@ async function videos(req, res, path) {
   if (req.method === "POST" && !id) {
     const body = JSON.parse((await readBody(req)).toString() || "{}");
     const job = {
-      id: `veo_${Math.random().toString(36).slice(2, 10)}`,
+      id: `omni_${Math.random().toString(36).slice(2, 10)}`,
       created: Date.now(),
       model: body.model ?? "gemini-omni-1.1-flash",
       seconds: body.seconds ?? "4",
@@ -1111,6 +1142,7 @@ const routesTable = {
     }),
   "GET /ui/api/providers": (_req, res) =>
     json(res, 200, { providers: providers.map((p) => ({ ...p, ...providerStats(p.name) })) }),
+  "GET /ui/api/clients": (_req, res) => json(res, 200, { clients: clientStats() }),
   "GET /ui/api/mcp": (_req, res) =>
     json(res, 200, {
       servers: mcpServers.map((server) => {

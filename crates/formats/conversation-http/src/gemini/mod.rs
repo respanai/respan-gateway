@@ -11,6 +11,10 @@
 //!
 //! # Requests
 //!
+//! A field is read in JSON's spelling (`systemInstruction`) and in the API's
+//! own (`system_instruction`), as Gemini does. One the kind has no form for
+//! goes back in the spelling it came in.
+//!
 //! `contents` are messages (`user`; `model` is the assistant), their parts
 //! the kind's: `text`, a `thought` part as reasoning, `inlineData` and
 //! `fileData` as an image, audio or document by their MIME type,
@@ -20,11 +24,12 @@
 //! answer finds by name, and which is never sent back to Gemini. A
 //! `functionResponse`'s `response` object is the result's text, as JSON;
 //! writing it, an object stays as it is, other text goes under `output`
-//! (`error` for a failed call). `systemInstruction` is a leading system
-//! message; `tools` are the function declarations, their `parameters` (or
-//! `parametersJsonSchema`) JSON Schema; `toolConfig` gives the tool choice;
-//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, stop
-//! sequences, structured output (`responseMimeType` with a schema) and
+//! (`error` for a failed call), and images and documents are its `parts`.
+//! `systemInstruction` is a leading system message; `tools` are the function
+//! declarations, their `parameters` (or `parametersJsonSchema`) JSON Schema;
+//! `toolConfig` gives the tool choice;
+//! `generationConfig` the output limit, `temperature`, `topP`, `topK`, `seed`,
+//! stop sequences, structured output (`responseMimeType` with a schema) and
 //! `thinkingConfig`: `thinkingLevel` is an effort, `thinkingBudget` a token
 //! budget (`0` is off), `includeThoughts` the summary. A `thinkingBudget`
 //! beside a `thinkingLevel`, or a dynamic one (`-1`), stays native.
@@ -33,15 +38,19 @@
 //! appeared, and dropped by another format: `safetySettings`,
 //! `cachedContent`, other `thinkingConfig` fields, other `generationConfig`
 //! fields, tools Google runs but an empty `googleSearch`, a `toolConfig`
-//! the kind has no choice for, video parts, and a part's `thoughtSignature`.
-//! A request for several candidates, one tool call at a time, or an end
-//! user's id is refused when written.
+//! the kind has no choice for and video parts. A part's `thoughtSignature`
+//! is the kind's `Content::Signature` after it.
+//! An end user's id and one tool call at a time are dropped when written,
+//! and a later system message is a user's; a request for several
+//! candidates is refused.
 //!
-//! A Gemini 3 model refuses a function call in the history that has no
-//! `thoughtSignature`, as a call made in another format has none: written
-//! for one, the first call of each `model` content without a signature of
-//! its own takes Google's placeholder ([`SIGNATURE_PLACEHOLDER`]), as Gemini
-//! signs only the first of a turn's parallel calls. A model before Gemini 3
+//! A Gemini 3 or later model refuses a function call in the current turn
+//! that has no `thoughtSignature`, as a call made in another format has
+//! none: written for one, the first call of each run of calls in a `model`
+//! content of the current turn, without a signature of its own, takes
+//! Google's placeholder ([`SIGNATURE_PLACEHOLDER`]). Gemini signs only the
+//! first of parallel calls, but again a call after text. Earlier turns go
+//! as they are, as the placeholder costs quality. A model before Gemini 3
 //! takes none.
 //!
 //! # Responses as events
@@ -55,7 +64,7 @@
 //!   [`Block::Reasoning`]), a `functionCall` is a [`Block::ToolCall`] whose
 //!   arguments are one delta. A part with fields beyond its content, such as
 //!   a `thoughtSignature`, is a block of its own, and the fields come before
-//!   it as its [`Output::block_fields`].
+//!   it as its [`Output::BlockFields`].
 //! - `finishReason` is the [`Output::Finish`]: `STOP` is a stop, or a
 //!   tool use when the response made calls, `MAX_TOKENS` the token limit, and
 //!   `SAFETY`, `RECITATION`, `BLOCKLIST` and the like are filtered; any other
@@ -77,37 +86,43 @@
 
 mod decode;
 mod encode;
+mod names;
 mod request;
 #[cfg(test)]
 mod tests;
 
 use crate::schema::{
-    Asked, Names, NativeFieldsExt, Schema, UsageFields, block_fields, check_usage, count,
-    merge_details, merge_fields, native_fields, set, unwritable_content, usage_extra,
+    Asked, Names, Own, Schema, UsageFields, check_usage, count, is_gateway_step, merge_details,
+    merge_fields, set, unwritable_content, usage_extra,
 };
 use respan_gateway_conversation::{Assembled, AssembledItem, Block, Finish, Input, Output, Usage};
 use respan_gateway_core::Provider;
-use respan_gateway_core::{Connection, Fault, Format, NativeValue};
+use respan_gateway_core::{Connection, Fault, Format};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::{self, StatusCode, request::Parts as RequestHead};
 use respan_gateway_http::{ClientIo, Encoder, ProviderIo};
 use respan_gateway_http::{Connect, KeyIn, Upstream};
 use serde_json::{Map, Value, json};
+use std::marker::PhantomData;
 
 use decode::GeminiDecoder;
 use encode::{EventStream, JsonArray, ResponseFields, part_of};
-pub use request::needs_signatures;
+use names::{field, field_at};
 use request::{
-    effort_thinking, read_config, read_messages, read_tools, sign_calls, split_system,
+    effort_thinking, fit_call, read_config, read_messages, read_tools, sign_calls, split_system,
     write_config, write_messages, write_tools,
 };
+pub use request::{media_part, needs_signatures};
 
 /// This format's name.
-const GEMINI: &str = "gemini-generate";
+pub(crate) const GEMINI: &str = "gemini-generate";
 
 /// What a Gemini 3 model accepts as the signature of a function call made
 /// elsewhere, as Google documents it.
 pub const SIGNATURE_PLACEHOLDER: &str = "skip_thought_signature_validator";
+
+/// The field of a part that holds its signature.
+const SIGNATURE: &str = "thoughtSignature";
 
 /// What starts the id of a tool call Gemini named none for.
 const SYNTHETIC: &str = "gemini_call_";
@@ -117,26 +132,26 @@ const ROLES: Names<respan_gateway_conversation::Role> = Names(
         ("user", respan_gateway_conversation::Role::User),
         ("model", respan_gateway_conversation::Role::Assistant),
     ],
-    GEMINI,
+    PhantomData,
 );
 
 /// The reasons the kind has; `STOP` is also a tool use, which a response
 /// that made calls says so.
-const FINISH: Names<Finish> = Names(
+const FINISH: Names<Finish, GeminiGenerate> = Names(
     &[
         ("STOP", Finish::Stop),
         ("MAX_TOKENS", Finish::Length),
         ("STOP", Finish::ToolUse),
         ("SAFETY", Finish::Filtered),
     ],
-    GEMINI,
+    PhantomData,
 );
 
 /// The finish reason of a prompt Gemini blocked, which has no candidate.
 const BLOCKED: &str = "PROMPT_BLOCKED";
 
-/// A reason as a [`Finish`]: those that filter the answer, as the kind has
-/// it, stay Gemini's own for a client of this format.
+/// A reason as a [`Finish`]: Gemini's others stay its own for a client of
+/// this format, and another writes the kind's nearest.
 fn finish_of(reason: &str) -> Finish {
     match reason {
         "RECITATION"
@@ -146,8 +161,17 @@ fn finish_of(reason: &str) -> Finish {
         | "IMAGE_SAFETY"
         | "IMAGE_PROHIBITED_CONTENT"
         | "IMAGE_RECITATION"
-        | "LANGUAGE" => Finish::native_or(GEMINI, reason, Finish::Filtered),
-        _ => FINISH.finish(reason),
+        | "IMAGE_OTHER"
+        | "NO_IMAGE"
+        | "ESCALATION"
+        | "PUP_LIMITED_DISABLED"
+        | "LANGUAGE" => Finish::native(GeminiGenerate::native(reason), Some(Finish::Filtered)),
+        "CONTINUATION" => Finish::native(GeminiGenerate::native(reason), Some(Finish::Length)),
+        "STOP" | "MAX_TOKENS" | "SAFETY" => FINISH.finish(reason),
+        // OTHER, FINISH_REASON_UNSPECIFIED, MALFORMED_FUNCTION_CALL,
+        // UNEXPECTED_TOOL_CALL, TOO_MANY_TOOL_CALLS, MALFORMED_RESPONSE,
+        // MISSING_THOUGHT_SIGNATURE, and any Google adds.
+        _ => Finish::native(GeminiGenerate::native(reason), Some(Finish::Stop)),
     }
 }
 
@@ -155,13 +179,20 @@ fn finish_of(reason: &str) -> Finish {
 /// `.../models/{model}:{method}`, `generateContent` or
 /// `streamGenerateContent`.
 pub fn call_of(uri: &http::Uri) -> Option<(String, &str)> {
-    let path = uri.path();
-    let (rest, last) = path.rsplit_once('/')?;
+    let known = |(_, method): &(String, &str)| {
+        matches!(*method, "generateContent" | "streamGenerateContent")
+    };
+    method_of(uri).filter(known)
+}
+
+/// The model, unescaped, and the method, whichever it is, a Gemini path
+/// names: `.../models/{model}:{method}`.
+pub fn method_of(uri: &http::Uri) -> Option<(String, &str)> {
+    let (rest, last) = uri.path().rsplit_once('/')?;
     let (model, method) = last.rsplit_once(':')?;
     let named = rest.rsplit('/').next() == Some("models") && !model.is_empty();
-    let known = matches!(method, "generateContent" | "streamGenerateContent");
     let unescaped = || percent_encoding::percent_decode_str(model).decode_utf8_lossy();
-    (named && known).then(|| (unescaped().into_owned(), method))
+    named.then(|| (unescaped().into_owned(), method))
 }
 
 /// Whether a streaming call at `uri` asks for server-sent events (`alt=sse`).
@@ -225,9 +256,12 @@ impl Format<ProviderIo, Output, Input> for GeminiGenerate {
 const KNOWN: &[&str] = &[
     "contents",
     "systemInstruction",
+    "system_instruction",
     "tools",
     "toolConfig",
+    "tool_config",
     "generationConfig",
+    "generation_config",
     "model",
 ];
 
@@ -240,11 +274,7 @@ fn is_segment(model: &str) -> bool {
 impl GeminiGenerate {
     /// A call's request: its body, and the model its path names.
     fn decode_call(&self, head: &RequestHead, raw: Bytes) -> Result<Input, Fault> {
-        let v = match serde_json::from_slice::<Value>(&raw) {
-            Ok(v) if v.is_object() => v,
-            _ => return Err(Fault::bad_request("request body is not a JSON object")),
-        };
-        let mut chat = self.decode_json(&v);
+        let mut chat = self.decode_request(raw)?;
         chat.model = call_of(&head.uri).map(|(model, _)| model);
         Ok(chat)
     }
@@ -288,8 +318,8 @@ impl Schema for GeminiGenerate {
 
     /// The model is in the path, not in the body.
     fn encode_request(&self, chat: &Input) -> Result<Map<String, Value>, Fault> {
-        let chat = &*crate::schema::own_shapes(chat, GEMINI);
-        let mut native = chat.native.fields_for(GEMINI);
+        let chat = &*crate::schema::own_shapes::<Self>(chat);
+        let mut native = GeminiGenerate::fields(&chat.native).clone();
         native.retain(|key, _| !Self::OWN.contains(&key.as_str()));
         let mut v = self.encode_json(chat)?;
         v.extend(native);
@@ -337,8 +367,8 @@ impl Schema for GeminiGenerate {
         Box::new(JsonArray::new(encoder))
     }
 
-    fn decode_part(_: &Value) -> Option<respan_gateway_conversation::Content> {
-        None
+    fn decode_part(_: &Value) -> Result<Option<respan_gateway_conversation::Content>, Fault> {
+        Ok(None)
     }
 
     fn encode_part(_: &respan_gateway_conversation::Content) -> Result<Value, Fault> {
@@ -349,29 +379,45 @@ impl Schema for GeminiGenerate {
         Box::new(EventStream::default())
     }
 
-    fn decode_json(&self, v: &Value) -> Input {
+    fn decode_json(&self, v: &Value) -> Result<Input, Fault> {
         let mut chat = Input::default();
-        let rest = crate::schema::unsupported_fields(v, KNOWN, &[]);
-        chat.native = native_fields(GEMINI, rest);
-        read_messages(v, &mut chat);
+        let mut rest = crate::schema::unsupported_fields(v, KNOWN, &[]);
+        names::respell(&mut rest, &["serviceTier"]);
+        chat.native = GeminiGenerate::native(rest);
+        read_messages(v, &mut chat)?;
         read_tools(v, &mut chat);
         read_config(v, &mut chat);
-        chat.native = native_fields(GEMINI, std::mem::take(chat.native.fields_mut(GEMINI)));
-        chat
+        // Gemini's tiers, by OpenAI's names, as the kind says them.
+        let tier = |t: &Value| match t.as_str()? {
+            "standard" => Some("default".to_owned()),
+            tier @ ("flex" | "priority") => Some(tier.to_owned()),
+            _ => None,
+        };
+        chat.options.service_tier =
+            crate::schema::take_native::<Self, _>(&mut chat.native, "serviceTier", tier);
+        Ok(chat)
     }
 
     fn encode_json(&self, chat: &Input) -> Result<Map<String, Value>, Fault> {
         let (system, rest) = split_system(chat)?;
-        if rest.is_empty() {
+        let contents = write_messages(rest)?;
+        if contents.is_empty() {
             return Err(Fault::bad_request(
                 "Gemini needs at least one user or model message",
             ));
         }
         let mut v = Map::new();
         set(&mut v, "systemInstruction", system);
-        v.insert("contents".into(), write_messages(rest)?.into());
+        v.insert("contents".into(), contents.into());
         write_tools(chat, &mut v)?;
         write_config(chat, &mut v)?;
+        // WARN: a tier Gemini has no name for, such as `auto` or `scale`, is dropped.
+        let tier = match chat.options.service_tier.as_deref() {
+            Some("default") => Some("standard"),
+            Some(tier @ ("flex" | "priority")) => Some(tier),
+            _ => None,
+        };
+        set(&mut v, "serviceTier", tier.map(Into::into));
         Ok(v)
     }
 
@@ -388,10 +434,14 @@ impl Schema for GeminiGenerate {
         let mut fields: Vec<(u32, Map<String, Value>)> = Vec::new();
         for item in whole.items() {
             match item {
+                // WARN: a call the gateway ran and its result are dropped.
+                AssembledItem::Block(part) if is_gateway_step(&part.kind) => {}
                 AssembledItem::Block(part) => {
+                    let signature = whole.signature(part.block);
                     let mut written = match &part.kind {
                         Block::Text | Block::Reasoning if part.text.is_empty() => {
-                            if !fields.iter().any(|(b, _)| *b == part.block) {
+                            if signature.is_none() && !fields.iter().any(|(b, _)| *b == part.block)
+                            {
                                 continue;
                             }
                             part_of(&part.kind, "")?
@@ -401,20 +451,26 @@ impl Schema for GeminiGenerate {
                     if let Some(i) = fields.iter().position(|(b, _)| *b == part.block) {
                         merge_fields(&mut written, &fields.remove(i).1);
                     }
+                    if let Some(s) = signature {
+                        written[SIGNATURE] = s.into();
+                    }
                     parts.push(written);
                 }
-                AssembledItem::Native(NativeValue { format, value: raw })
-                    if **format == *GEMINI =>
-                {
-                    match (block_fields(raw), raw["type"].as_str()) {
-                        (Some((block, f)), _) => fields.push((block, f.clone())),
-                        (None, Some("part")) => parts.push(raw["part"].clone()),
+                // WARN: Gemini has no part for reasoning withheld; it is dropped here, silently.
+                AssembledItem::Signature { .. } => {}
+                AssembledItem::BlockFields { block, native } if Self::value(native).is_some() => {
+                    fields.push((*block, Self::fields(native).clone()));
+                }
+                AssembledItem::Native(n) if Self::value(n).is_some() => {
+                    let raw = Self::value(n).unwrap_or_default();
+                    match raw["type"].as_str() {
+                        Some("part") => parts.push(raw["part"].clone()),
                         _ if body.add(raw) => {}
                         _ => return Err(unwritable_content()),
                     }
                 }
                 // Another format's: only a client of that format could read it.
-                AssembledItem::Native(_) => {}
+                _ => {}
             }
         }
         let finish = whole.finish.as_ref().unwrap_or(&Finish::Stop);
@@ -422,9 +478,83 @@ impl Schema for GeminiGenerate {
     }
 
     /// A client of another format names its reasoning by an effort: Gemini
-    /// thinks as its model does for it ([`effort_thinking`]).
+    /// thinks as its model does for it (`effort_thinking`), and is sent only
+    /// what it takes (`fit_call`).
     fn translated(input: &Input, v: &mut Map<String, Value>) {
-        effort_thinking(input.model.as_deref().unwrap_or_default(), v);
+        let model = input.model.as_deref().unwrap_or_default();
+        effort_thinking(model, v);
+        fit_call(model, v);
+    }
+
+    /// Preserve native Gemini fields that encoding normalizes: the exact
+    /// spelling of `thinkingLevel` when it matches case-insensitively,
+    /// `responseMimeType: "text/plain"`, `responseSchema`, and tool
+    /// `functionDeclarations[].parameters` when untouched by translation.
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        let config_of = |path: &[&str]| field_at(field(original, "generationConfig")?, path);
+        if let Some(original_level) =
+            config_of(&["thinkingConfig", "thinkingLevel"]).and_then(Value::as_str)
+            && let Some(thinking) = v
+                .get_mut("generationConfig")
+                .and_then(|c| c.get_mut("thinkingConfig"))
+                .and_then(Value::as_object_mut)
+            && thinking
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .is_some_and(|level| level.eq_ignore_ascii_case(original_level))
+        {
+            thinking.insert("thinkingLevel".into(), original_level.into());
+        }
+        if config_of(&["responseMimeType"]) == Some(&json!("text/plain")) {
+            let config = v.entry("generationConfig").or_insert_with(|| json!({}));
+            if let Some(config) = config.as_object_mut() {
+                config
+                    .entry("responseMimeType")
+                    .or_insert_with(|| "text/plain".into());
+            }
+        }
+        if let Some(orig_schema) = config_of(&["responseSchema"])
+            && let Some(config) = v.get_mut("generationConfig").and_then(Value::as_object_mut)
+            && config.get("responseJsonSchema") == Some(&request::json_schema(orig_schema))
+        {
+            config.shift_remove("responseJsonSchema");
+            config.insert("responseSchema".into(), orig_schema.clone());
+        }
+        if let (Some(orig_tools), Some(tools)) = (
+            original.get("tools").and_then(Value::as_array),
+            v.get_mut("tools").and_then(Value::as_array_mut),
+        ) {
+            let orig_params = |name: &str| {
+                orig_tools
+                    .iter()
+                    .filter_map(|t| field(t, "functionDeclarations").and_then(Value::as_array))
+                    .flatten()
+                    .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+                    .and_then(|d| d.get("parameters"))
+            };
+            for decl in tools
+                .iter_mut()
+                .filter_map(|t| {
+                    t.get_mut("functionDeclarations")
+                        .and_then(Value::as_array_mut)
+                })
+                .flatten()
+            {
+                let Some(decl) = decl.as_object_mut() else {
+                    continue;
+                };
+                let Some(name) = decl.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(orig) = orig_params(name) else {
+                    continue;
+                };
+                if decl.get("parametersJsonSchema") == Some(&request::json_schema(orig)) {
+                    decl.shift_remove("parametersJsonSchema");
+                    decl.insert("parameters".into(), orig.clone());
+                }
+            }
+        }
     }
 
     fn error_body(fault: &Fault) -> Value {
@@ -508,7 +638,10 @@ pub fn usage_body_grounded(
         "promptTokenCount": u
             .input_tokens
             .saturating_sub(if search_grounded { 0 } else { tool_use }),
-        "totalTokenCount": u.input_tokens.saturating_add(u.output_tokens),
+        "totalTokenCount": u
+            .input_tokens
+            .saturating_add(u.output_tokens)
+            .saturating_add(if search_grounded { tool_use } else { 0 }),
     });
     let candidates = u.output_tokens.saturating_sub(u.reasoning_tokens);
     if candidates > 0 {

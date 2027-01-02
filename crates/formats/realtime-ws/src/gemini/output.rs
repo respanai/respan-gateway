@@ -7,18 +7,20 @@
 //! would be written as several, such as a turn of two parts, reaches its
 //! client as several, each saying its part.
 
+use respan_gateway_http::native::Json;
 use std::sync::atomic::Ordering;
 
-use respan_gateway_core::{Fault, NativeFields, NativeValue};
+use respan_gateway_core::{ErrorCode, Fault, Native};
+use respan_gateway_http::Decoder;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, Purpose, Status, Usage};
-use respan_gateway_ws::CloseCode;
+use respan_gateway_ws::{CloseCode, ProviderClose};
 use serde_json::{Map, Value, json};
 
-use super::{Answering, NAME, Shared, State};
+use super::{Answering, Key, NAME, Shared, State};
 use crate::audio::Convert;
 use crate::foreign;
-use crate::json::{self, at, count, merge, own, set, string, take, text, untranslatable_output};
+use crate::json::{self, at, count, merge, set, string, take, text, untranslatable_output};
 
 /// What a turn the client cancelled says that is dropped: its content, and
 /// its end, as its response already ended.
@@ -29,6 +31,10 @@ const CANCELLED: &[&[&str]] = &[
     &["serverContent", "turnCompleteReason"],
     &["toolCall"],
 ];
+
+/// A canonical transcript already carried by a native model-turn frame.
+#[derive(Debug)]
+struct InModelTurn;
 
 /// A provider's messages as events.
 #[derive(Debug)]
@@ -51,6 +57,8 @@ pub(super) struct Provider {
     answered: bool,
     /// Whether the current response used Google Search or Maps grounding.
     search_grounded: bool,
+    /// Whether the provider announced the end of the session (`goAway`).
+    going_away: bool,
 }
 
 impl Provider {
@@ -63,16 +71,17 @@ impl Provider {
             heard: String::new(),
             answered: false,
             search_grounded: false,
+            going_away: false,
         }
     }
 
     pub(super) fn read(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
-        let mut v: Value = serde_json::from_slice(&raw)
-            .map_err(|_| Fault::upstream("a provider's message is not JSON"))?;
+        let mut v = json::provider_event(&raw)?;
         if !v.is_object() {
-            out.push(Output::native(NAME, v));
+            out.push(Output::Native(Native::json::<Key>(v)));
             return Ok(());
         }
+        self.going_away |= v.get("goAway").is_some();
         // A model that only transcribes ends its generation, never a turn.
         let generated = v["serverContent"]["generationComplete"] == true;
         self.search_grounded |= search_grounded(&v);
@@ -81,15 +90,17 @@ impl Provider {
         let shared = self.shared.clone();
         let mut said = Vec::new();
         if self.decode(&mut shared.lock(), &mut v, &mut events) {
-            said.push(Output::ResponseStart {
-                id: None,
-                native: None,
-            });
+            // Its own, as its client's writer tells a response of another's.
+            let native = Native::own::<Key>();
+            said.push(Output::ResponseStart { native });
         }
         said.extend(used.map(Output::Usage));
         let ended = events
             .iter()
-            .any(|event| matches!(event, Output::ResponseDone { .. }));
+            .any(|event| matches!(event, Output::ResponseDone { .. }))
+            || v["serverContent"]["turnComplete"] == true
+            || v["serverContent"]["interrupted"] == true
+            || generated;
         if ended {
             self.search_grounded = false;
         }
@@ -99,7 +110,9 @@ impl Provider {
             .find(|e| !matches!(e, Output::ToolCall { .. }))
         {
             Some(first) => keep(first, rest),
-            None => events.extend(rest.map(|rest| Output::native(NAME, rest.clone()))),
+            None => {
+                events.extend(rest.map(|rest| Output::Native(Native::json::<Key>(rest.clone()))))
+            }
         }
         said.extend(events);
         let purpose = shared.lock().applied.as_ref().and_then(|s| s.purpose);
@@ -154,7 +167,7 @@ impl Provider {
         (!self.heard.is_empty()).then(|| Output::InputTranscript {
             text: std::mem::take(&mut self.heard),
             complete: true,
-            native: None,
+            native: Native::default(),
         })
     }
 
@@ -183,8 +196,8 @@ impl Provider {
             json::remove(v, &["setupComplete"]);
             let mut session = state.applied.clone().unwrap_or_default();
             session.native = match complete.is_empty() {
-                true => None,
-                false => json::native(NAME, json!({"setupComplete": complete})),
+                true => Native::default(),
+                false => Native::json::<Key>(json!({"setupComplete": complete})),
             };
             events.push(Output::Updated(session));
         }
@@ -192,7 +205,7 @@ impl Provider {
         let activity = activity.map(str::to_owned);
         let activity_event = |v: &mut Value| {
             let at_ms = take(v, &["voiceActivity", "audioOffset"], millis, offset);
-            let native = json::native(NAME, json!({"voiceActivity": v["voiceActivity"]}));
+            let native = Native::json::<Key>(json!({"voiceActivity": v["voiceActivity"]}));
             json::remove(v, &["voiceActivity"]);
             (at_ms, native)
         };
@@ -217,13 +230,13 @@ impl Provider {
                 self.told = true;
                 events.push(Output::SpeechStarted {
                     at_ms: None,
-                    native: None,
+                    native: Native::default(),
                 });
             }
             if state.open {
                 events.push(Output::ResponseDone {
                     status: Status::Interrupted,
-                    native: None,
+                    native: Native::default(),
                 });
                 (state.open, self.ended) = (false, true);
             }
@@ -237,10 +250,11 @@ impl Provider {
             events.push(Output::InputTranscript {
                 text: heard,
                 complete: false,
-                native: None,
+                native: Native::default(),
             });
         }
         let path = ["serverContent", "modelTurn", "parts"];
+        let model_turn = events.len();
         let parts = at(v, &path).and_then(Value::as_array);
         if let Some(parts) = parts.and_then(|p| p.iter().map(part).collect::<Option<Vec<_>>>()) {
             self.told = false;
@@ -248,13 +262,19 @@ impl Provider {
             events.extend(parts);
             json::remove(v, &path);
         }
-        let path = ["serverContent", "outputTranscription", "text"];
-        if let Some(said) = take(v, &path, string, text) {
+        let path = ["serverContent", "outputTranscription"];
+        if let Some(said) = at(v, &path).and_then(|v| string(&v["text"])) {
             start(&mut state.open, &mut self.ended);
-            events.push(Output::Transcript {
-                text: said,
-                native: None,
-            });
+            let native = if let Some(part) = events.get_mut(model_turn) {
+                let value = json::remove(v, &path);
+                let fields = json!({"serverContent": {"outputTranscription": value}});
+                keep(part, fields.as_object());
+                Native::new(InModelTurn)
+            } else {
+                json::remove(v, &["serverContent", "outputTranscription", "text"]);
+                Native::default()
+            };
+            events.push(Output::Transcript { text: said, native });
         }
         let path = ["toolCall", "functionCalls"];
         let calls = at(v, &path).and_then(Value::as_array);
@@ -268,7 +288,7 @@ impl Provider {
             events.extend(calls);
             events.push(Output::ResponseDone {
                 status: Status::Completed,
-                native: None,
+                native: Native::default(),
             });
             json::remove(v, &path);
             (state.open, self.ended) = (false, true);
@@ -281,13 +301,35 @@ impl Provider {
             let reason = take(v, &["serverContent", "turnCompleteReason"], string, text);
             events.push(Output::ResponseDone {
                 status: reason.map_or(Status::Completed, status),
-                native: None,
+                native: Native::default(),
             });
             state.open = false;
         } else if at(v, &["serverContent", "turnComplete"]).is_some() {
             self.ended = false;
         }
         starts
+    }
+}
+
+/// The provider's messages, and its Close explained: one after its
+/// `goAway` is the end of the session it announced, not a failure.
+impl Decoder<Output> for Provider {
+    fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+        self.read(raw, out)
+    }
+
+    fn end(&mut self, end: Result<(), Fault>, _: &mut Vec<Output>) -> Result<(), Fault> {
+        match end {
+            Err(closed) if self.going_away && closed.get::<ProviderClose>().is_some() => {
+                let ended = Fault::upstream(
+                    "the provider ended the session at the time limit it announced",
+                )
+                .with(ErrorCode("session_limit".into()))
+                .with(CloseCode(1001));
+                Err(crate::session::carry(ended, &closed))
+            }
+            end => end,
+        }
     }
 }
 
@@ -310,14 +352,9 @@ fn keep(event: &mut Output, rest: Option<&Map<String, Value>>) {
         | Output::Error { native, .. } => native,
         _ => return,
     };
-    let fields = &mut native
-        .get_or_insert_with(|| NativeFields::new(NAME, Map::new()))
-        .fields;
-    let mut all = Value::Object(std::mem::take(fields));
-    merge(&mut all, Some(rest));
-    if let Value::Object(all) = all {
-        *fields = all;
-    }
+    let mut all = Value::Object(native.fields::<Key>().clone());
+    merge(&mut all, rest);
+    *native = Native::json::<Key>(all);
 }
 
 /// A part of the model's turn: its text, or its audio as PCM at the rate
@@ -330,7 +367,7 @@ fn part(p: &Value) -> Option<Output> {
     match field.as_str() {
         "text" => Some(Output::Text {
             text: value.as_str()?.to_owned(),
-            native: None,
+            native: Native::default(),
         }),
         "inlineData" if value.as_object()?.len() == 2 => {
             let rate = value["mimeType"]
@@ -341,7 +378,7 @@ fn part(p: &Value) -> Option<Output> {
                     data: json::unbase64(&value["data"])?,
                     format: AudioFormat::pcm16(rate.parse().ok()?),
                 },
-                native: None,
+                native: Native::default(),
             })
         }
         _ => None,
@@ -362,7 +399,7 @@ fn call(c: &Value) -> Option<Output> {
         id,
         name,
         arguments,
-        native: json::native(NAME, Value::Object(rest)),
+        native: Native::json::<Key>(Value::Object(rest)),
     })
 }
 
@@ -391,8 +428,7 @@ fn status(reason: String) -> Status {
     match reason.as_str() {
         "MALFORMED_FUNCTION_CALL" => Status::Failed,
         _ => Status::Native {
-            format: NAME.into(),
-            reason,
+            native: Native::json::<Key>(reason),
             fallback: Box::new(Status::Filtered),
         },
     }
@@ -402,8 +438,9 @@ fn status(reason: String) -> Status {
 fn reason(status: &Status) -> Option<&str> {
     match status {
         Status::Failed => Some("MALFORMED_FUNCTION_CALL"),
-        Status::Native { format, reason, .. } if **format == *NAME => Some(reason),
-        Status::Native { fallback, .. } => self::reason(fallback),
+        Status::Native { native, fallback } => {
+            (native.value::<Key>().and_then(Value::as_str)).or_else(|| self::reason(fallback))
+        }
         _ => None,
     }
 }
@@ -439,21 +476,20 @@ fn usage(v: &mut Value, search_grounded: bool) -> Option<Usage> {
     Some(used)
 }
 
-/// Whether Gemini's grounding metadata describes Google Search or Maps.
-fn search_grounded(v: &Value) -> bool {
-    let metadata = &v["groundingMetadata"];
+/// Whether `metadata` describes Google Search or Maps grounding.
+fn has_search_grounding(metadata: &Value) -> bool {
     metadata["webSearchQueries"]
         .as_array()
         .is_some_and(|queries| !queries.is_empty())
         || metadata["groundingChunks"]
             .as_array()
             .is_some_and(|chunks| chunks.iter().any(|chunk| chunk["maps"].is_object()))
-        || v["serverContent"]["groundingMetadata"]["webSearchQueries"]
-            .as_array()
-            .is_some_and(|queries| !queries.is_empty())
-        || v["serverContent"]["groundingMetadata"]["groundingChunks"]
-            .as_array()
-            .is_some_and(|chunks| chunks.iter().any(|chunk| chunk["maps"].is_object()))
+}
+
+/// Whether Gemini's grounding metadata describes Google Search or Maps.
+fn search_grounded(v: &Value) -> bool {
+    has_search_grounding(&v["groundingMetadata"])
+        || has_search_grounding(&v["serverContent"]["groundingMetadata"])
 }
 
 /// The count of the `AUDIO` entry of `details`, taken.
@@ -473,7 +509,7 @@ fn audio(details: Option<&mut Value>) -> u64 {
 
 /// Write `used` in `v`'s `usageMetadata`: each count above zero, over what
 /// the message kept.
-fn put_usage(v: &mut Value, used: &Usage) {
+fn put_usage(v: &mut Value, used: &Usage, search_grounded: bool) {
     let at = |key| ["usageMetadata", key];
     let tool_use = v["usageMetadata"]["toolUsePromptTokenCount"]
         .as_u64()
@@ -482,7 +518,9 @@ fn put_usage(v: &mut Value, used: &Usage) {
     let counts = [
         (
             "promptTokenCount",
-            tokens.input_tokens.saturating_sub(tool_use),
+            tokens
+                .input_tokens
+                .saturating_sub(if search_grounded { 0 } else { tool_use }),
         ),
         (
             "responseTokenCount",
@@ -534,6 +572,8 @@ pub(super) struct Client {
     heard: bool,
     /// Whether a response is being written, which its reader reads.
     answering: Answering,
+    /// Whether the current response used Google Search or Maps grounding.
+    search_grounded: bool,
     /// The model's audio as 24 kHz PCM.
     convert: Convert,
 }
@@ -548,15 +588,13 @@ impl Client {
             foreign: false,
             heard: false,
             answering,
+            search_grounded: false,
             convert: Convert::default(),
         }
     }
 
     pub(super) fn write(&mut self, event: &Output, out: &mut Vec<Bytes>) -> Result<(), Fault> {
-        if let Output::ResponseStart { native, .. } = event {
-            self.foreign = native.as_ref().is_some_and(|n| *n.format != *NAME);
-        }
-        let Some(event) = foreign::strip(NAME, event) else {
+        let Some(event) = foreign::strip::<Key>(event) else {
             return Ok(());
         };
         match &event {
@@ -569,10 +607,7 @@ impl Client {
             Output::ResponseDone { .. } => self.answering.store(false, Ordering::Relaxed),
             _ => {}
         }
-        for v in self.encode(&event)? {
-            out.push(json::frame(&v)?);
-        }
-        Ok(())
+        json::frames(self.encode(&event)?, out)
     }
 
     fn encode(&mut self, event: &Output) -> Result<Vec<Value>, Fault> {
@@ -594,7 +629,9 @@ impl Client {
                 self.interrupted = true;
                 (interrupted, native)
             }
-            Output::SpeechStarted { native: None, .. } => return Ok(Vec::new()),
+            Output::SpeechStarted { native, .. } if native.fields::<Key>().is_empty() => {
+                return Ok(Vec::new());
+            }
             Output::SpeechStarted { native, .. } => (json!({}), native),
             Output::SpeechStopped { at_ms, native } => (activity("ACTIVITY_END", at_ms), native),
             Output::InputTranscript { complete: true, .. } if std::mem::take(&mut self.heard) => {
@@ -608,8 +645,9 @@ impl Client {
                 self.heard = !complete;
                 (content("inputTranscription", json!({"text": text})), native)
             }
-            Output::ResponseStart { .. } => {
+            Output::ResponseStart { native, .. } => {
                 self.interrupted = false;
+                self.foreign = native.value::<Key>().is_none();
                 return Ok(Vec::new());
             }
             Output::Audio { audio, native } => {
@@ -628,6 +666,9 @@ impl Client {
                 content("modelTurn", json!({"parts": [{"text": text}]})),
                 native,
             ),
+            Output::Transcript { native, .. } if native.get::<InModelTurn>().is_some() => {
+                return Ok(Vec::new());
+            }
             Output::Transcript { text, native } => (
                 content("outputTranscription", json!({"text": text})),
                 native,
@@ -645,7 +686,7 @@ impl Client {
                         Fault::upstream("a tool call's arguments are not a JSON object")
                     })?;
                 let mut call = json!({"id": id, "name": name, "args": args});
-                merge(&mut call, own(native));
+                merge(&mut call, native.fields::<Key>());
                 self.calls.push(call);
                 return Ok(Vec::new());
             }
@@ -653,6 +694,8 @@ impl Client {
                 *self.usage.get_or_insert_default() += used;
                 return Ok(Vec::new());
             }
+            // The Live API bills by token: a duration has no place in it.
+            Output::Duration(_) => return Ok(Vec::new()),
             // The Live API ends a turn of calls, or one interrupted, with
             // its turn's end; a response of its own is followed by it.
             Output::ResponseDone { status, native } => {
@@ -676,13 +719,17 @@ impl Client {
                     }
                 };
                 let mut v = v;
-                merge(&mut v, own(native));
+                merge(&mut v, native.fields::<Key>());
+                self.search_grounded |= search_grounded(&v);
                 let mut messages = vec![v];
                 if then && self.foreign {
                     messages.push(content("turnComplete", true.into()));
                 }
                 if let (Some(used), Some(last)) = (self.usage.take(), messages.last_mut()) {
-                    put_usage(last, &used);
+                    put_usage(last, &used, self.search_grounded);
+                }
+                if then {
+                    self.search_grounded = false;
                 }
                 return Ok(messages);
             }
@@ -697,15 +744,23 @@ impl Client {
                     _ => Err(Fault::upstream(message.clone())),
                 };
             }
-            Output::Native(NativeValue { format, value }) if **format == *NAME => {
-                (Value::clone(value), &None)
-            }
+            Output::Native(native) => match native.value::<Key>() {
+                Some(value) => (value.clone(), native),
+                None => return Err(refuse("another format's event")),
+            },
             _ => return Err(refuse("another format's event")),
         };
         let mut v = v;
-        merge(&mut v, own(native));
+        merge(&mut v, native.fields::<Key>());
+        self.search_grounded |= search_grounded(&v);
         if let Some(used) = self.usage.take() {
-            put_usage(&mut v, &used);
+            put_usage(&mut v, &used, self.search_grounded);
+        }
+        if v["serverContent"]["turnComplete"] == true
+            || v["serverContent"]["interrupted"] == true
+            || v["serverContent"]["generationComplete"] == true
+        {
+            self.search_grounded = false;
         }
         Ok(vec![v])
     }
@@ -721,8 +776,6 @@ fn activity(kind: &str, at_ms: &Option<u64>) -> Value {
 }
 
 /// Whether `native` is this format's and holds `key`.
-fn says(native: &Option<NativeFields>, key: &str) -> bool {
-    native
-        .as_ref()
-        .is_some_and(|n| *n.format == *NAME && n.fields.contains_key(key))
+fn says(native: &Native, key: &str) -> bool {
+    native.fields::<Key>().contains_key(key)
 }

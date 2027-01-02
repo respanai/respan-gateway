@@ -1,17 +1,16 @@
 //! Gemini generateContent, streamed or whole, as events: the decoder.
 
-use crate::schema::{
-    Totals, error_event, native_fields, remainder, says, says_error, unreadable_event,
-};
-use respan_gateway_conversation::{Block, Finish, Output, Start};
-use respan_gateway_core::Fault;
+use crate::gemini::GeminiGenerate;
+use crate::schema::{Own, error_event, remainder, says, says_error, unreadable_event};
+use respan_gateway_conversation::{Block, Finish, Output, Start, Totals};
+use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_sse::event_json;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 use super::{
-    BLOCKED, GEMINI, SYNTHETIC, extra_usage, finish_of, search_grounded, usage_of_grounded,
+    BLOCKED, SIGNATURE, SYNTHETIC, extra_usage, finish_of, search_grounded, usage_of_grounded,
 };
 
 /// A block of text or reasoning that is open, and may take more.
@@ -25,7 +24,6 @@ pub(super) struct Open {
 /// module says.
 #[derive(Debug)]
 pub struct GeminiDecoder {
-    name: Arc<str>,
     totals: Totals,
     started: bool,
     done: bool,
@@ -45,7 +43,6 @@ pub struct GeminiDecoder {
 impl Default for GeminiDecoder {
     fn default() -> Self {
         Self {
-            name: Arc::from(GEMINI),
             totals: Totals::default(),
             started: false,
             done: false,
@@ -63,7 +60,7 @@ impl Default for GeminiDecoder {
 
 impl GeminiDecoder {
     fn other(&self, v: Value, out: &mut Vec<Output>) {
-        out.push(Output::native(self.name.clone(), v));
+        out.push(Output::Native(GeminiGenerate::native(v)));
     }
 
     /// Says `fields` as a `kind` event, if they changed.
@@ -90,7 +87,7 @@ impl GeminiDecoder {
         let block = self.next;
         self.next += 1;
         if !fields.is_empty() {
-            out.push(Output::block_fields(GEMINI, block, fields));
+            out.push(Output::block_fields(block, GeminiGenerate::native(fields)));
         }
         block
     }
@@ -100,16 +97,19 @@ impl GeminiDecoder {
         let payload = |k: &str| p.get(k).is_some();
         if let Some(text) = p["text"].as_str().filter(|_| payload("text")) {
             let reasoning = p["thought"] == true;
-            let fields = remainder(p, &["text", "thought"]);
+            let fields = remainder(p, &["text", "thought", SIGNATURE]);
             let fields: Map<String, Value> =
                 fields.into_iter().filter(|(_, v)| !v.is_null()).collect();
+            let signature = p[SIGNATURE].as_str();
             let kind = || match reasoning {
                 true => Block::Reasoning,
                 false => Block::Text,
             };
-            if !fields.is_empty() {
+            if !fields.is_empty() || signature.is_some() {
                 let block = self.block(fields, out);
                 out.push(Output::block_start(block, kind()));
+                // Its signature first, for an encoder to write with its text.
+                out.extend(signature.map(|s| Output::signature(Some(block), s)));
                 out.extend(self.delta(block, text, reasoning));
                 out.push(Output::block_end(block));
             } else if !text.is_empty() {
@@ -136,7 +136,7 @@ impl GeminiDecoder {
             let (Some(name), Some(args), true) = (name, args, clean) else {
                 return self.opaque(p, out);
             };
-            let fields = remainder(p, &["functionCall"]);
+            let fields = remainder(p, &["functionCall", SIGNATURE]);
             let block = self.block(fields, out);
             self.called = true;
             let id = match call.get("id").and_then(Value::as_str) {
@@ -156,6 +156,8 @@ impl GeminiDecoder {
             } else {
                 args.clone()
             };
+            let signature = p[SIGNATURE].as_str();
+            out.extend(signature.map(|s| Output::signature(Some(block), s)));
             out.push(Output::arguments(block, args.to_string()));
             out.push(Output::block_end(block));
         } else {
@@ -187,7 +189,7 @@ impl GeminiDecoder {
             self.id = v["responseId"].as_str().unwrap_or_default().to_owned();
             let model = v["modelVersion"].as_str().unwrap_or_default();
             let mut start = Start::new(self.id.clone(), model);
-            start.native = native_fields(GEMINI, top.clone());
+            start.native = GeminiGenerate::native(top.clone());
             self.response = top;
             out.push(Output::Start(start));
         } else {
@@ -210,7 +212,7 @@ impl GeminiDecoder {
             let mut last = std::mem::take(&mut self.candidate);
             self.changed("candidate_fields", fields, &mut last, out);
             self.candidate = last;
-            if let Some(reason) = c["finishReason"].as_str() {
+            if let Some(reason) = c["finishReason"].as_str().filter(|s| !s.is_empty()) {
                 self.close(out);
                 let finish = match (finish_of(reason), self.called) {
                     (Finish::Stop, true) => Finish::ToolUse,
@@ -220,8 +222,13 @@ impl GeminiDecoder {
                 self.done = true;
             }
         }
-        if candidates.is_empty() && says(&v["promptFeedback"]["blockReason"]) {
-            let filtered = Finish::native_or(GEMINI, BLOCKED, Finish::Filtered);
+        if candidates.is_empty()
+            && v["promptFeedback"]["blockReason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.close(out);
+            let filtered = Finish::native(GeminiGenerate::native(BLOCKED), Some(Finish::Filtered));
             out.push(Output::finished(filtered));
             self.done = true;
         }
@@ -241,17 +248,44 @@ impl GeminiDecoder {
     }
 }
 
+/// A provider chunk and the canonical events that must reach the client
+/// intact before it can reuse the original framing.
+#[derive(Debug)]
+pub(super) struct Chunk {
+    pub(super) response: Value,
+    pub(super) events: Vec<Output>,
+}
+
+impl Chunk {
+    pub(super) fn of(reply: &Output) -> Option<&Arc<Self>> {
+        match reply {
+            Output::Native(native) => native.get(),
+            _ => None,
+        }
+    }
+}
+
 impl GeminiDecoder {
     /// The events of one stream event, `raw`.
     pub(crate) fn event(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+        if self.done {
+            return Ok(());
+        }
         let Some(v) = event_json(&raw) else {
-            unreadable_event(&self.name, &raw, out);
+            unreadable_event::<GeminiGenerate>(&raw, out);
             return Ok(());
         };
         if says_error(&v) {
             return Err(error_event(&raw, &v));
         }
-        self.response(&v, out)
+        let from = out.len();
+        self.response(&v, out)?;
+        let chunk = Chunk {
+            response: v,
+            events: out[from..].to_vec(),
+        };
+        out.insert(from, Output::Native(Native::new(Arc::new(chunk))));
+        Ok(())
     }
 
     /// The events of a stream that ended well.
@@ -272,6 +306,10 @@ impl GeminiDecoder {
 impl respan_gateway_http::Decoder<Output> for GeminiDecoder {
     fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         self.event(raw, out)
+    }
+
+    fn done(&self) -> bool {
+        self.done
     }
 
     fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {

@@ -591,11 +591,16 @@ impl Plugin for Routing {
         }
         let head = px.extensions().get::<Attempt>().and_then(Attempt::head);
         let kind = end.as_ref().err().map(Fault::kind);
+        // A local fault says nothing about provider health. Counting it as
+        // a success would also clear a real failure streak.
+        if kind == Some(FaultKind::Gateway) {
+            return;
+        }
         // A call dropped for another, as a hedge's losers are, says little.
         if kind == Some(FaultKind::Abandoned) && head.is_none() {
             return;
         }
-        let failed = matches!(kind, Some(FaultKind::Provider | FaultKind::Gateway));
+        let failed = kind == Some(FaultKind::Provider);
         let model = chosen.model.as_deref().unwrap_or_default();
         self.routes
             .stats
@@ -950,10 +955,10 @@ mod tests {
     #[test]
     fn a_session_crosses_formats_within_its_kind() {
         const LIVE: &str = "realtime";
-        const RESPONSES: &str = "responses";
+        const STS: &str = "speech-to-speech";
         let openai = vec![
             speaks("openai-realtime", LIVE, "openai:openai-realtime"),
-            speaks("responses-ws", RESPONSES, "openai:responses-ws"),
+            speaks("x-sts", STS, "openai:x-sts"),
         ];
         let routes = Routes::new()
             .provider("openai", openai)
@@ -968,10 +973,10 @@ mod tests {
             internal(LIVE, "gemini-live", None).as_deref(),
             Some("gemini")
         );
-        // Gemini speaks no Responses, so even a model it is named for stays
+        // Gemini speaks no such kind, so even a model it is named for stays
         // with the provider that does.
-        let responses = internal(RESPONSES, "responses-ws", Some("gemini/gemini-live"));
-        assert_eq!(responses.as_deref(), Some("openai:responses-ws"));
+        let sts = internal(STS, "x-sts", Some("gemini/gemini-live"));
+        assert_eq!(sts.as_deref(), Some("openai:x-sts"));
     }
 
     #[test]

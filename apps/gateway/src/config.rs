@@ -192,7 +192,7 @@ pub struct Config {
     pub listen: Option<SocketAddr>,
     /// The most bytes of a client's request, and of a provider's answer
     /// held at once, past which the request fails 413 or the answer 502; a
-    /// number of bytes or a size such as `32MiB`; 32 MiB if unset.
+    /// number of bytes or a size such as `32MiB`; 128 MiB if unset.
     #[serde(default, deserialize_with = "size")]
     pub body_limit: Option<usize>,
     /// The largest WebSocket message of a session, from the client or the
@@ -232,7 +232,7 @@ pub struct Config {
     #[serde(default)]
     pub providers: IndexMap<String, ProviderConfig>,
     /// The formats served to clients, by name, tried in order. Unset:
-    /// `openai-chat`, `anthropic-messages`, and every format of another
+    /// every client chat format, and every client format of another
     /// kind some provider speaks, except `passthrough`. Serve
     /// `passthrough` last to relay every other request unread to the
     /// provider of format `passthrough`, whose `base_url` is then the
@@ -360,10 +360,8 @@ pub struct PluginsConfig {
     pub hedge: Option<serde::de::IgnoredAny>,
     /// Run tools of tool servers inside chat requests; off if unset.
     pub tool_loop: Option<ToolLoopConfig>,
-    /// Keep the conversation state a client or provider cannot: Responses
-    /// translated to another provider's format, so a client's
-    /// `previous_response_id` works with it, and a Chat client's reasoning
-    /// between tool calls with OpenAI's Responses. On unless
+    /// Keep the conversation of Responses translated to another provider's
+    /// format, so a client's `previous_response_id` works with it. On unless
     /// `enabled = false`.
     #[serde(default)]
     pub responses: ResponsesConfig,
@@ -398,7 +396,8 @@ impl std::fmt::Debug for RespanConfig {
 }
 
 /// The conversation state the gateway keeps
-/// (`respan_gateway_plugin_responses`), in its memory: not across a
+/// (`respan_gateway_plugin_responses`): responses' turns and the
+/// Conversations API's conversations, in its memory: not across a
 /// restart, nor shared between gateways, so a client whose requests reach
 /// several gateways needs them to reach the one that kept its conversation.
 #[derive(Debug, Clone, Deserialize)]
@@ -914,6 +913,7 @@ fn models<'de, D: Deserializer<'de>>(d: D) -> Result<IndexMap<String, Model>, D:
                 Some(p.output),
                 p.cached_input,
                 p.cache_write,
+                p.cache_write_long,
                 p.per_second,
             ];
             if rates.iter().flatten().any(|r| !r.is_finite() || *r < 0.0) {

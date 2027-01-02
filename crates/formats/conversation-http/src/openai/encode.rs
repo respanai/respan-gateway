@@ -1,40 +1,29 @@
 //! Events as OpenAI Chat, whole or streamed: the encoders.
 
 use crate::schema::{
-    Gate, NativeFieldsExt, Schema, check_usage, fits, merge_into, unix_now, unwritable_content,
+    Gate, GatewaySteps, Own, Schema, check_usage, fits, merge_into, unix_now, unwritable_content,
 };
-use respan_gateway_conversation::{Block, Delta, Finish, Output, Start, Usage, block_fields};
-use respan_gateway_core::{Fault, NativeValue};
+use respan_gateway_conversation::{Block, Delta, Finish, Output, Start, Usage};
+use respan_gateway_core::Fault;
 use respan_gateway_http::Encoder;
 use respan_gateway_http::bytes::{Bytes, BytesMut};
 use respan_gateway_sse::event;
 use serde_json::{Map, Value, json};
 
-use super::{FINISH, Fields, OPENAI, OpenAiChat, USAGE, response_of, usage_body, usage_fields};
+use super::{FINISH, Fields, OpenAiChat, USAGE, response_of, sign, usage_body, usage_fields};
 
-/// What a tool call's block fields say: the block, the entry's fields and
-/// the function's.
-pub(super) fn call_fields_of(raw: &Value) -> Option<(u32, Fields, Fields)> {
-    let (block, fields) = block_fields(raw)?;
+/// Put a tool call's block fields into the call `call`: the entry's, and
+/// its function's under `function`.
+pub(super) fn merge_call(call: &mut Value, fields: &Fields) {
     let mut entry = fields.clone();
-    let function = match entry.shift_remove("function") {
-        Some(Value::Object(function)) => function,
-        _ => Fields::new(),
-    };
-    Some((block, entry, function))
-}
-
-/// Put a tool call's block fields ([`call_fields_of`]) into the call `call`.
-pub(super) fn merge_call(
-    call: &mut Value,
-    entry: &Map<String, Value>,
-    function: &Map<String, Value>,
-) {
-    if let Some(call) = call.as_object_mut() {
-        call.extend(entry.clone());
+    if let (Some(Value::Object(more)), Some(f)) = (
+        entry.shift_remove("function"),
+        call["function"].as_object_mut(),
+    ) {
+        f.extend(more);
     }
-    if let Some(f) = call["function"].as_object_mut() {
-        f.extend(function.clone());
+    if let Some(call) = call.as_object_mut() {
+        call.extend(entry);
     }
 }
 
@@ -45,8 +34,7 @@ pub(super) fn envelope(start: Option<&Start>, object: &str, now: u64) -> Map<Str
     let (id, model) = start
         .map(|s| (s.id.as_str(), s.model.as_str()))
         .unwrap_or_default();
-    let fields = start.filter(|s| s.native.format() == Some(OPENAI));
-    let fields = fields.map(|s| s.native.fields());
+    let fields = start.map(|s| OpenAiChat::fields(&s.native));
     let created = fields.and_then(|f| f.get("created")).cloned();
     let mut v = Map::new();
     v.insert("id".into(), id.into());
@@ -162,13 +150,21 @@ pub(super) struct Chunks {
     usage: Usage,
     /// The finish, written at the end, after the content released before it.
     finish: Option<Finish>,
+    /// A message signature belongs on the delta that finishes the choice.
+    signature: Option<String>,
     gate: Gate,
     /// The vendor fields of usage, written in the usage chunk.
     usage_extra: Map<String, Value>,
-    /// The fields of tool calls that have not started, by block.
-    call_fields: Vec<(u32, Fields, Fields)>,
+    /// The fields of tool calls not yet started, by block.
+    call_fields: Vec<(u32, Fields)>,
     /// The response's fields a later chunk changed, for the next chunk.
     response: Fields,
+    /// A call's opening delta, held for its signature, which comes next if
+    /// at all.
+    opening: Option<(u32, Value)>,
+    /// The steps the gateway ran, which Chat has no place for: left out.
+    // WARN: a call the gateway ran and its result are dropped.
+    steps: GatewaySteps,
 }
 
 #[derive(Debug)]
@@ -193,10 +189,13 @@ impl Chunks {
             calls: 0,
             usage: Usage::default(),
             finish: None,
+            signature: None,
             gate: Gate::default(),
             usage_extra: Map::new(),
             call_fields: Vec::new(),
             response: Map::new(),
+            opening: None,
+            steps: GatewaySteps::default(),
         }
     }
 
@@ -245,16 +244,17 @@ impl Chunks {
             };
         }
         self.begin(out);
-        let call = match kind {
-            Block::ToolCall { id, name } => {
+        let at = self.call_fields.iter().position(|(b, ..)| *b == block);
+        let fields = at.map(|at| self.call_fields.remove(at));
+        let call = match (kind, fields) {
+            (Block::ToolCall { id, name }, fields) => {
                 let index = self.calls;
                 self.calls += 1;
                 let mut call = call_json(Some(index), Some(id), Some(name), "");
-                if let Some(at) = self.call_fields.iter().position(|(b, ..)| *b == block) {
-                    let (_, entry, function) = self.call_fields.remove(at);
-                    merge_call(&mut call, &entry, &function);
+                if let Some((_, fields)) = fields {
+                    merge_call(&mut call, &fields);
                 }
-                self.delta(out, json!({ "tool_calls": [call] }));
+                self.opening = Some((block, call));
                 Some(index)
             }
             _ => None,
@@ -307,6 +307,9 @@ impl Chunks {
 
 impl Chunks {
     pub(crate) fn encode_into(&mut self, reply: &Output, out: &mut BytesMut) -> Result<(), Fault> {
+        if self.steps.leaves_out(reply) {
+            return Ok(());
+        }
         let mut made = BytesMut::new();
         self.write(reply, &mut made)?;
         self.gate.pass(reply, &made, out);
@@ -337,6 +340,22 @@ impl Encoder<Output> for Chunks {
 
 impl Chunks {
     fn write(&mut self, reply: &Output, out: &mut BytesMut) -> Result<(), Fault> {
+        if let Some((block, mut call)) = self.opening.take() {
+            let signature = match reply {
+                Output::Signature {
+                    block: Some(b),
+                    data,
+                } if *b == block => Some(data),
+                _ => None,
+            };
+            if let Some(s) = signature {
+                sign(&mut call, s);
+            }
+            self.delta(out, json!({ "tool_calls": [call] }));
+            if signature.is_some() {
+                return Ok(());
+            }
+        }
         match reply {
             Output::Start(start) => _ = self.start.get_or_insert_with(|| start.clone()),
             Output::BlockStart { block, kind } => self.open(*block, kind, out)?,
@@ -351,26 +370,34 @@ impl Chunks {
                 self.finish = Some(finish.clone());
                 self.begin(out);
             }
-            Output::Native(NativeValue { format, value: raw }) if **format == *OPENAI => {
-                self.write_native(raw, out);
+            Output::BlockFields { block, native } if OpenAiChat::value(native).is_some() => {
+                self.call_fields
+                    .push((*block, OpenAiChat::fields(native).clone()));
+            }
+            Output::Native(n) if OpenAiChat::value(n).is_some() => {
+                self.write_native(OpenAiChat::value(n).unwrap_or_default(), out);
+            }
+            // WARN: Chat has no place for a signature over reasoning, or alone, or one that comes after its call opened; it is dropped here, silently.
+            Output::Signature { block, data } => {
+                let over = block.and_then(|b| self.blocks.iter().find(|s| s.block == b));
+                if over.is_some_and(|s| s.kind == Block::Text) {
+                    self.signature = Some(data.to_string());
+                }
             }
             // Another format's: only a client of that format could read it.
-            Output::Native(_) => {}
+            Output::BlockFields { .. } | Output::BlockNative { .. } | Output::Native(_) => {}
             _ => return Err(unwritable_content()),
         }
         Ok(())
     }
 
-    /// An event of this format's own: usage, call and response fields are
-    /// kept for their place, a chunk is written as it came.
+    /// An event of this format's own: usage and response fields are kept
+    /// for their place, a chunk is written as it came.
     fn write_native(&mut self, raw: &Value, out: &mut BytesMut) {
         if let Some(fields) = usage_fields(raw) {
             self.usage_extra.extend(fields.clone());
         } else if let Some(fields) = response_of(raw) {
             merge_into(&mut self.response, fields);
-        } else if let Some((block, entry, function)) = call_fields_of(raw) {
-            self.call_fields
-                .push((block, entry.clone(), function.clone()));
         } else {
             match raw {
                 // An event that could not be read, as it came.
@@ -387,44 +414,42 @@ impl Chunks {
     }
 
     fn write_end(&mut self, end: &Result<(), Fault>, out: &mut BytesMut) -> Result<(), Fault> {
-        if let Err(f) = end {
-            // What the provider finished before it broke off is kept.
-            if let Some(finish) = self.finish.take() {
-                self.begin(out);
-                let reason = FINISH.reason(&finish)?;
-                self.chunk(
-                    out,
-                    json!([{ "index": 0, "delta": {}, "finish_reason": reason }]),
-                    None,
-                );
+        if let Some((_, call)) = self.opening.take() {
+            self.delta(out, json!({ "tool_calls": [call] }));
+        }
+        if end.is_ok() {
+            self.begin(out);
+            let open: Vec<u32> = self
+                .blocks
+                .iter()
+                .filter(|s| !s.ended)
+                .map(|s| s.block)
+                .collect();
+            for block in open {
+                self.close(block, out)?;
             }
-            let body = match f
-                .get::<respan_gateway_http::raw::RawReply>()
-                .map(|r| r.0.body())
-            {
-                Some(raw) => String::from_utf8_lossy(raw).into_owned(),
-                None => OpenAiChat::error_body(f).to_string(),
-            };
-            out.extend_from_slice(event(None, body).as_bytes());
+        }
+        if let Some(finish) = self
+            .finish
+            .take()
+            .or_else(|| end.is_ok().then_some(Finish::Stop))
+        {
+            self.begin(out);
+            let reason = FINISH.reason(&finish)?;
+            let mut delta = json!({});
+            if let Some(signature) = self.signature.take() {
+                sign(&mut delta, &signature);
+            }
+            self.chunk(
+                out,
+                json!([{ "index": 0, "delta": delta, "finish_reason": reason }]),
+                None,
+            );
+        }
+        if let Err(fault) = end {
+            crate::schema::write_error::<OpenAiChat>(None, fault, out);
             return Ok(());
         }
-        self.begin(out);
-        let open: Vec<u32> = self
-            .blocks
-            .iter()
-            .filter(|s| !s.ended)
-            .map(|s| s.block)
-            .collect();
-        for block in open {
-            self.close(block, out)?;
-        }
-        let finish = self.finish.take().unwrap_or(Finish::Stop);
-        let reason = FINISH.reason(&finish)?;
-        self.chunk(
-            out,
-            json!([{ "index": 0, "delta": {}, "finish_reason": reason }]),
-            None,
-        );
         if self.show_usage && !self.usage.is_empty() {
             self.chunk(
                 out,
