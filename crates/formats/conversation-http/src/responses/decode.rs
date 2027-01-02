@@ -31,8 +31,8 @@ pub struct ResponsesDecoder {
 
 /// What an item that is done closes.
 enum Closing {
-    /// The first part's block, and the blocks still open.
-    Message(Option<u32>, Vec<u32>),
+    /// The first part's block, and the open parts' `(block, content_index, had_text, annotations)`.
+    Message(Option<u32>, Vec<(u32, u64, bool, usize)>),
     /// The block, whether it is open, and the arguments it lacks.
     Call(u32, bool, Option<String>),
     /// The block, whether it is open, and the summary it lacks.
@@ -479,11 +479,14 @@ impl ResponsesDecoder {
             Some(What::Opaque) => return self.native(v.clone(), out),
             Some(What::Message { parts, .. }) => {
                 let first = parts.first().map(|p| p.block);
-                let open = parts.iter_mut().filter(|p| p.open);
-                let open: Vec<u32> = open
+                let open: Vec<_> = parts
+                    .iter_mut()
+                    .filter(|p| p.open)
                     .map(|p| {
+                        let was = (p.block, p.content_index, p.text, p.annotations);
                         p.open = false;
-                        p.block
+                        p.text = true;
+                        was
                     })
                     .collect();
                 Closing::Message(first, open)
@@ -515,7 +518,24 @@ impl ResponsesDecoder {
                 if let Some(first) = first {
                     self.fields(first, item, &["type", "role", "content"], out);
                 }
-                open.iter().for_each(|b| out.push(Output::block_end(*b)));
+                for (block, content_index, had_text, seen) in open {
+                    // The part may have been announced but its text or annotations sent only with the finished item.
+                    if let Ok(i) = usize::try_from(content_index)
+                        && let Some(part) = item["content"].get(i)
+                        && part["type"] == "output_text"
+                    {
+                        if let Some(text) =
+                            part["text"].as_str().filter(|s| !s.is_empty() && !had_text)
+                        {
+                            out.push(Output::text(block, text));
+                        }
+                        let seen = self.annotations(block, part, seen, out);
+                        if let Some(p) = self.part(index, content_index) {
+                            p.annotations = seen;
+                        }
+                    }
+                    out.push(Output::block_end(block));
+                }
                 let content = item["content"].as_array();
                 if first.is_none() && content.is_some_and(|c| !c.is_empty()) {
                     self.items.retain(|i| i.index != index);
