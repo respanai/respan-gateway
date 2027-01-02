@@ -5,7 +5,8 @@
 //!
 //! A response is given an id the gateway mints (`resp_…`, random, so no
 //! provider's ids collide or are guessed) and kept as its turn (the
-//! messages its request added, and the reply) beside the response it
+//! messages its request added, and the reply, with the calls the gateway ran
+//! in it and their results) beside the response it
 //! followed; a follow-up naming it is sent the conversation, read back by
 //! following them. A request that says `store: false` is not kept, and
 //! OpenAI's own Responses keep theirs.
@@ -375,7 +376,10 @@ impl Plugin for Responses {
 }
 
 /// Asks OpenAI for its reasoning encrypted, as the conversation it is kept
-/// in sends it back to a call that may not reach it otherwise.
+/// in sends it back to a call that may not reach it otherwise. The format
+/// writes the ask only to a model that has reasoning, as a GPT before GPT-5
+/// refuses it; which model the call is sent is not known here, as a fallback
+/// of a route is sent another.
 fn include_encrypted(fields: &mut serde_json::Map<String, Value>) {
     let include = fields.entry("include").or_insert_with(|| json!([]));
     let encrypted = json!("reasoning.encrypted_content");
@@ -486,10 +490,9 @@ impl Filter<Output> for Keep {
         else {
             return Ok(());
         };
-        let mut reply = Message::new(Role::Assistant, "");
-        reply.content = self.said.replay();
+        // The calls the gateway ran, with their results, are its turn's too.
         let mut messages = request.added;
-        messages.push(reply);
+        messages.extend(self.said.messages());
         let turn = Turn {
             parent: request.parent,
             messages,
@@ -508,6 +511,7 @@ fn new_id(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use respan_gateway_conversation::Block;
     use respan_gateway_conversation_http::openai::OpenAiChat;
     use respan_gateway_core::futures::{FutureExt, StreamExt};
     use respan_gateway_core::{Gateway, Provider};
@@ -632,6 +636,48 @@ mod tests {
         let path = format!("/v1/conversations/{id}/items/msg_openai");
         let (status, item) = send(&gateway, http::Method::GET, &path, None).await;
         assert_eq!(status, http::StatusCode::OK, "{item}");
+    }
+
+    /// A GPT before GPT-5 has no reasoning and refuses to be asked for it
+    /// encrypted, so a conversation sent to it does not ask.
+    #[tokio::test]
+    async fn a_gpt_without_reasoning_is_sent_a_conversation_without_asking_for_it() {
+        let reply = serde_json::json!({
+            "id": "resp_openai", "object": "response", "created_at": 1, "model": "gpt-4o-mini", "status": "completed",
+            "output": [{"id": "msg_openai", "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "Paris", "annotations": []}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        });
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let connect = answering(reply, Arc::clone(&sent));
+        let gateway = Gateway::new()
+            .client::<Input, Output, _>(OpenAiResponses)
+            .and_then(|g| g.provider(Provider::new("openai", OpenAiResponses, connect)))
+            .and_then(|g| g.target("openai"))
+            .map(|g| g.plugin(Responses::new(Duration::from_secs(60))))
+            .expect("a gateway");
+        let made = serde_json::json!({"items": [{"role": "user", "content": "I am in Europe."}]});
+        let (_, made) = send(
+            &gateway,
+            http::Method::POST,
+            "/v1/conversations",
+            Some(made),
+        )
+        .await;
+        let id = made["id"].as_str().expect("an id");
+        let asked = serde_json::json!(
+            {"model": "gpt-4o-mini", "input": "capital of France?", "conversation": id}
+        );
+        let answer = respond(&gateway, asked).await;
+        assert_eq!(answer["id"], serde_json::json!("resp_openai"), "{answer}");
+        let call = sent.lock()[0].clone();
+        assert_eq!(call["model"], serde_json::json!("gpt-4o-mini"), "{call}");
+        assert_eq!(call.get("conversation"), None, "{call}");
+        assert_eq!(call.get("include"), None, "{call}");
+        let texts: Vec<&str> = (call["input"].as_array().expect("input").iter())
+            .filter_map(|i| i["content"].as_str())
+            .collect();
+        assert_eq!(texts, ["I am in Europe.", "capital of France?"]);
     }
 
     async fn respond(gateway: &Gateway, body: Value) -> Value {
@@ -894,6 +940,78 @@ mod tests {
         let included = format!("{items}?include[]=reasoning.encrypted_content");
         let (_, included) = send(&gateway, http::Method::GET, &included, None).await;
         assert_eq!(included["data"][0]["encrypted_content"], "sealed");
+    }
+
+    /// Answers as a tool loop does: the call it makes, and before what the
+    /// model then said, a call the gateway ran and its result.
+    struct Ran;
+
+    #[async_trait]
+    impl Plugin for Ran {
+        async fn on_client(
+            &self,
+            cx: &mut ClientContext,
+        ) -> Result<Option<respan_gateway_core::Response>> {
+            let Some(target) = cx.target().map(str::to_owned) else {
+                return Ok(None);
+            };
+            let response = cx.call(target).await?;
+            let mut events: Vec<Result<Output>> = response.outputs::<Output>().collect().await;
+            let call = Block::GatewayCall {
+                id: "call_1".into(),
+                name: "gh__search".into(),
+            };
+            let result = Block::ToolResult {
+                id: "call_1".into(),
+                is_error: false,
+            };
+            let steps = [
+                Output::block_start(100, call),
+                Output::arguments(100, "{\"q\":\"rust\"}"),
+                Output::block_end(100),
+                Output::block_start(101, result),
+                Output::result(101, "found rust"),
+                Output::block_end(101),
+            ];
+            // After the reply's start.
+            events.splice(1..1, steps.into_iter().map(Ok));
+            Ok(Some(respan_gateway_core::Response::stream(stream::iter(
+                events,
+            ))))
+        }
+    }
+
+    /// A reply's calls the gateway ran are kept with it, as the conversation
+    /// its client would send back: a follow-up's model reads them.
+    #[tokio::test]
+    async fn a_replys_calls_the_gateway_ran_are_kept_as_its_tool_turns() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let gateway = translating(Shared::default(), "Paris", Arc::clone(&sent)).plugin(Ran);
+        let answer = respond(
+            &gateway,
+            serde_json::json!({"model": "m", "input": "find rust"}),
+        )
+        .await;
+        let kinds: Vec<&Value> = (answer["output"].as_array().into_iter().flatten())
+            .map(|item| &item["type"])
+            .collect();
+        assert_eq!(kinds, ["mcp_call", "message"], "{answer}");
+        let id = answer["id"].as_str().expect("an id");
+        let asked =
+            serde_json::json!({"model": "m", "input": "thanks", "previous_response_id": id});
+        respond(&gateway, asked).await;
+        let messages = sent.lock()[1]["messages"].clone();
+        let roles: Vec<&Value> = (messages.as_array().into_iter().flatten())
+            .map(|m| &m["role"])
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "assistant", "user"],
+            "{messages}"
+        );
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(messages[2]["content"], "found rust");
+        assert_eq!(messages[3]["content"], "Paris");
     }
 
     /// Gives each request the scope its `x-scope` header names.

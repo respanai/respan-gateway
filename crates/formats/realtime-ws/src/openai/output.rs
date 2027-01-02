@@ -60,8 +60,7 @@ impl Default for Provider {
 
 impl Provider {
     pub(super) fn read(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
-        let v: Value = serde_json::from_slice(&raw)
-            .map_err(|_| Fault::upstream("a provider's frame is not a JSON event"))?;
+        let v = json::provider_event(&raw)?;
         let mut rest = v.clone();
         match take(&mut rest, &["type"], string, text) {
             Some(kind) if self.decode(&kind, rest, out).is_some() => {}
@@ -283,13 +282,12 @@ impl Client {
         let mut events = Vec::new();
         self.encode(&event, &mut events)?;
         let made_up = !owned(&event);
-        for mut v in events {
+        for v in &mut events {
             if made_up && v.get("event_id").is_none() {
                 v["event_id"] = self.ids.next("event").into();
             }
-            out.push(json::frame(&v)?);
         }
-        Ok(())
+        json::frames(events, out)
     }
 
     fn encode(&mut self, event: &Output, out: &mut Vec<Value>) -> Result<(), Fault> {
@@ -301,7 +299,7 @@ impl Client {
                     Output::Opened(_) => "session.created",
                     _ => "session.updated",
                 };
-                let mut session = session::encode(s, refuse)?;
+                let mut session = session::encode(s).map_err(refuse)?;
                 if s.native.fields::<Key>().is_empty() && session.get("type").is_none() {
                     session["type"] = "realtime".into();
                 }
@@ -425,7 +423,7 @@ impl Client {
                 return Ok(());
             }
             // OpenAI Realtime bills by token: a duration has no place in it.
-            Output::Seconds(_) => return Ok(()),
+            Output::Duration(_) => return Ok(()),
             Output::ResponseDone { status, native } => {
                 let (said, reason) = spelled(status).ok_or_else(|| refuse("this status"))?;
                 let mut v = json!({"type": "response.done", "response": {"status": said}});
@@ -467,6 +465,9 @@ impl Client {
                         _ => "server_error",
                     }
                     .into();
+                }
+                if let Some(code) = native.get::<respan_gateway_core::ErrorCode>() {
+                    v["error"]["code"] = code.0.as_ref().into();
                 }
                 if *cause == Cause::NothingToCancel && native.fields::<Key>().is_empty() {
                     v["error"]["code"] = "response_cancel_not_active".into();

@@ -1,6 +1,6 @@
 //! Google's Gemini API: Chat Completions at its OpenAI-compatible base, and
 //! its own API beside it: `generateContent`, for chats and images, Gemini
-//! Live, Veo, embeddings and decisions.
+//! Live, Omni videos, speech, transcriptions, embeddings and decisions.
 
 use respan_gateway_conversation::{Content, Input, Output, Role};
 use respan_gateway_conversation_http::Schema;
@@ -10,15 +10,18 @@ use serde_json::Value;
 
 use respan_gateway_conversation_http::gemini::{GeminiGenerate, needs_signatures};
 use respan_gateway_conversation_http::openai::OpenAiChat;
-use respan_gateway_media_http::gemini::{GeminiEmbeddings, GeminiImages, GeminiVeo};
-use respan_gateway_realtime_ws::GeminiLive;
+use respan_gateway_media_http::gemini::{
+    GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
+};
+use respan_gateway_realtime_ws::{GeminiLive, GeminiLiveInteractions};
 
 use respan_gateway_vendor_kit::{
-    Body, BoxFuture, Capability, Dialect, Dialected, Model, Models, Vendor, VendorProvider,
+    Ask, Body, BoxFuture, Capability, Dialect, Dialected, Model, Models, Vendor, VendorProvider,
     built_wrong, http, json as body_json, models,
 };
 
-/// Its own API: `generateContent`, Veo, embeddings and decisions.
+/// Its own API: `generateContent`, Omni videos, speech, transcriptions,
+/// embeddings and decisions.
 const API: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 /// Where Live is: its origin, as Live's path is whole.
@@ -39,14 +42,42 @@ pub const VENDOR: Vendor = Vendor {
         (&GeminiGenerate, Some(API)),
         (&Dialected::new(OpenAiChat, Gemini), Some(OPENAI_API)),
         (&GeminiLive, Some(LIVE)),
+        (&GeminiLiveInteractions, Some(API)),
         (&GeminiImages, Some(API)),
-        (&GeminiVeo, Some(API)),
+        (&GeminiOmni, Some(API)),
         (&GeminiDecisions, Some(API)),
         (&GeminiEmbeddings, Some(API)),
+        (&GeminiSpeech, Some(API)),
+        (&GeminiTranscriptions, Some(API)),
     ],
     models: list_models,
-    ..Vendor::DEFAULT
+    format_for: Some(format_for),
 };
+
+/// Whether `model` runs exclusively on the Live Interactions API
+/// (`gemini-live-duplex-*`).
+fn is_live_interactions_only(model: &str) -> bool {
+    model.starts_with("gemini-live-duplex-")
+}
+
+/// Whether `model` accepts Live Interactions sessions (`gemini-live-duplex-*`
+/// and `gemini-live-1`).
+fn supports_live_interactions(model: &str) -> bool {
+    is_live_interactions_only(model) || model == "gemini-live-1"
+}
+
+fn format_for(ask: &Ask, model: &Model) -> Option<&'static str> {
+    if ask.kind != "realtime" {
+        return None;
+    }
+    if is_live_interactions_only(&model.id)
+        || (ask.format == GeminiLiveInteractions::NAME && supports_live_interactions(&model.id))
+    {
+        Some(GeminiLiveInteractions::NAME)
+    } else {
+        Some(GeminiLive::NAME)
+    }
+}
 
 /// What a Gemini 3 model accepts as the signature of a function call made
 /// elsewhere, as Google documents it.
@@ -101,7 +132,7 @@ fn list_models(p: &VendorProvider) -> BoxFuture<'_, Models> {
         // Its own API's base and key, as either format of it takes them.
         let own = match p.client_of(GeminiGenerate::NAME)? {
             Some(own) => Some(own),
-            None => p.client_of(GeminiVeo::NAME)?,
+            None => p.client_of(GeminiOmni::NAME)?,
         };
         let Some(own) = own else {
             return models::openai(p).await;

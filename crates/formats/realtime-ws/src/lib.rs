@@ -4,28 +4,41 @@
 //!
 //! - [`OpenAiRealtime`]: OpenAI Realtime, `openai-realtime`.
 //! - [`GeminiLive`]: Gemini Live, `gemini-live`.
+//! - [`GeminiLiveInteractions`]: Gemini Live Interactions,
+//!   `gemini-live-interactions`.
 //! - [`MistralRealtime`]: Mistral's realtime transcription, `mistral-realtime`.
+//! - [`MetaRealtime`]: Meta's Muse Realtime Voice, `meta-realtime`.
 //! - [`OpenAiLive`]: OpenAI's Live API, `openai-live`, full duplex.
 //! - [`PhonicSts`]: Phonic's speech-to-speech, `phonic-sts`, full duplex.
+//! - [`DashScopeLive`]: DashScope's Live API, `dashscope-live`, as a
+//!   provider speaks it.
 //!
-//! [`OpenAiRealtime`], [`GeminiLive`], [`OpenAiLive`] and [`PhonicSts`]
+//! [`OpenAiRealtime`], [`GeminiLive`], [`GeminiLiveInteractions`],
+//! [`MetaRealtime`], [`OpenAiLive`] and [`PhonicSts`]
 //! decode each frame into the kind's events, keeping what the kind has no
 //! place for as their own (an event's `native`, or a native event), and
 //! write them back: a relay to the same
 //! format keeps what each event says, not its exact bytes. Each writes the
 //! others' events too. Audio is converted where a spec cannot carry it, and
 //! what one spec has and the other has not is emulated, dropped where it
-//! cannot change the answer, or refused: an input `bad_request`, closing
-//! the client 1008; an output `upstream`. A frame that is not JSON fails: the client's, `bad_request`;
-//! the provider's, `upstream`. A handshake one refuses is answered
-//! text/plain with the fault's error code, never its message.
+//! cannot change the answer, or refused: an input `bad_request` coded
+//! `unsupported`; an output the gateway's, coded `untranslatable`. A frame
+//! that is not JSON fails: the client's, `bad_request`; the provider's,
+//! `upstream`. A fault that ends a session is told to its client as the
+//! format's error event where it has one (an invalid request's for a 4xx),
+//! the session then closed clean, else as the Close's reason, its message;
+//! a provider's Close after its own error event, or its `goAway`, is that
+//! error, or the session limit it announced. A handshake one refuses is
+//! answered text/plain with the fault's message.
 
 mod audio;
 mod calls;
 mod foreign;
 mod gemini;
+mod interactions;
 mod json;
 mod live;
+mod meta;
 mod mistral;
 mod openai;
 mod phonic;
@@ -33,7 +46,9 @@ mod session;
 
 pub use calls::Calls;
 pub use gemini::GeminiLive;
-pub use live::OpenAiLive;
+pub use interactions::GeminiLiveInteractions;
+pub use live::{DashScopeLive, OpenAiLive};
+pub use meta::MetaRealtime;
 pub use mistral::MistralRealtime;
 pub use openai::{OpenAiRealtime, OpenAiRealtimeBeta};
 pub use phonic::PhonicSts;
@@ -60,6 +75,8 @@ pub trait Natives: Sized + 'static {
 }
 impl Natives for OpenAiRealtime {}
 impl Natives for GeminiLive {}
+impl Natives for GeminiLiveInteractions {}
+impl Natives for MetaRealtime {}
 impl Natives for OpenAiLive {}
 
 use respan_gateway_core::Native;

@@ -16,12 +16,16 @@
 //! was; a format that cannot ask it drops it, and refuses a request it can
 //! ask none of.
 
-use respan_gateway_conversation_http::fields::{invalid, merge_missing, rest_of, set};
+use respan_gateway_conversation_http::fields::{
+    DataUrlError, data_url, invalid, merge_missing, rest_of, set,
+};
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_conversation_http::{Schema, read_provider_error};
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format, Native};
-use respan_gateway_decision::{Answer, Ask, Input, Output, Question, Start, Usage, Verdict};
+use respan_gateway_decision::{
+    Answer, Ask, Input, Media, MediaSource, Output, Part, Question, Start, State, Usage, Verdict,
+};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
 use respan_gateway_http::http::{self, Method, response::Parts as ResponseHead};
@@ -85,23 +89,9 @@ impl Format<ClientIo, Input, Output> for Decisions {
     }
 
     fn bind(&self, io: ClientIo) -> Result<Connection<Input, Output>, Fault> {
-        Ok(io.with_error(refusal).bind(
-            |_| {
-                Box::new(|raw: Bytes, out: &mut Vec<Input>| {
-                    out.push(decode_request(&raw)?);
-                    Ok(())
-                })
-            },
-            |reply| {
-                let mut head = reply.head();
-                let json = HeaderValue::from_static("application/json");
-                head.headers.insert(CONTENT_TYPE, json);
-                let request = reply.request().body().clone();
-                let encoder =
-                    All::new(move |e: &[Output]| encode_response(e, &Asked::new(&request)));
-                Ok(reply.write(head, Box::new(encoder)))
-            },
-        ))
+        serve(io, refusal, decode_request, |events, request| {
+            encode_response(events, &Asked::new(request))
+        })
     }
 }
 
@@ -123,33 +113,122 @@ impl Format<ProviderIo, Output, Input> for Decisions {
 
     /// A call: a `POST` of the whole request to `/decisions`.
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(io.with_refusal(read_provider_error).bind(
-            move |head, input: Option<&Input>| {
-                let input = input.ok_or_else(|| {
-                    Fault::config(format!("{NAME} does not accept streaming inputs"))
-                })?;
-                head.method = Method::POST;
-                set_path(head, PATH)?;
-                let json = HeaderValue::from_static("application/json");
-                head.headers.insert(CONTENT_TYPE, json);
-                let body = to_bytes(&encode_request(input)?)?;
-                Ok(Box::new(move |_: &Input, out: &mut Vec<Bytes>| {
-                    out.push(body.clone());
-                    Ok(())
-                }) as Box<dyn Encoder<Input>>)
-            },
-            |_, _| Some(Box::new(Whole::new(decode_response)) as Box<dyn Decoder<Output>>),
-        ))
+        call(io, NAME, encode_request, |_| {
+            Box::new(Whole::new(decode_response))
+        })
     }
 }
 
-/// A refusal of media evidence, which only Gemini's format has a form for.
-fn refuse_media(input: &Input, format: &str) -> Result<(), Fault> {
-    match gemini::media_of(input) {
-        Some(media) => Err(Fault::bad_request(format!(
-            "{format} cannot take {media} evidence"
+/// A client's connection: its request read whole by `decode`, answered
+/// whole in JSON by `encode` from the events and the request's body, a
+/// fault written by `refusal`.
+fn serve(
+    io: ClientIo,
+    refusal: fn(&Fault, &http::Request<Bytes>, &mut ResponseHead) -> Bytes,
+    decode: fn(&[u8]) -> Result<Input, Fault>,
+    encode: fn(&[Output], &[u8]) -> Result<Bytes, Fault>,
+) -> Result<Connection<Input, Output>, Fault> {
+    Ok(io.with_error(refusal).bind(
+        move |_| {
+            Box::new(move |raw: Bytes, out: &mut Vec<Input>| {
+                out.push(decode(&raw)?);
+                Ok(())
+            })
+        },
+        move |reply| {
+            let mut head = reply.head();
+            let json = HeaderValue::from_static("application/json");
+            head.headers.insert(CONTENT_TYPE, json);
+            let request = reply.request().body().clone();
+            let encoder = All::new(move |e: &[Output]| encode(e, &request));
+            Ok(reply.write(head, Box::new(encoder)))
+        },
+    ))
+}
+
+/// A call of format `name`: a `POST` of the whole request `encode` writes
+/// to `/decisions`, its answer read by the decoder `decode` gives for the
+/// call as sent.
+fn call(
+    io: ProviderIo,
+    name: &'static str,
+    encode: fn(&Input) -> Result<Map<String, Value>, Fault>,
+    decode: fn(&http::Request<Bytes>) -> Box<dyn Decoder<Output>>,
+) -> Result<Connection<Output, Input>, Fault> {
+    Ok(io.with_refusal(read_provider_error).bind(
+        move |head, input: Option<&Input>| {
+            let input = input
+                .ok_or_else(|| Fault::config(format!("{name} does not accept streaming inputs")))?;
+            head.method = Method::POST;
+            set_path(head, PATH)?;
+            let json = HeaderValue::from_static("application/json");
+            head.headers.insert(CONTENT_TYPE, json);
+            let body = to_bytes(&encode(input)?)?;
+            Ok(Box::new(move |_: &Input, out: &mut Vec<Bytes>| {
+                out.push(body.clone());
+                Ok(())
+            }) as Box<dyn Encoder<Input>>)
+        },
+        move |_, sent| Some(decode(sent)),
+    ))
+}
+
+/// Parses a `data:` URL while requiring a non-empty media type. Returns
+/// `Ok(None)` for any non-`data:` URL.
+pub(crate) fn parse_data_url(url: &str, param: &str) -> Result<Option<(String, Vec<u8>)>, Fault> {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return Ok(None);
+    };
+    let Some((header, _)) = rest.split_once(',') else {
+        return Err(invalid(param, DataUrlError::NoData.reason()));
+    };
+    let mime = header.split(';').next().unwrap_or_default().trim();
+    if mime.is_empty() {
+        return Err(invalid(param, "is a `data:` URL with no mime type"));
+    }
+    data_url(url).map_err(|e| invalid(param, e.reason()))
+}
+
+/// Whether `mime` names a concrete media type rather than a wildcard or
+/// generic octet stream.
+pub(crate) fn has_concrete_mime(mime: &str) -> bool {
+    !mime.is_empty()
+        && !mime.contains('*')
+        && !mime.eq_ignore_ascii_case("application/octet-stream")
+}
+
+/// Encodes `state` as plain text or JSON, refusing media or foreign native parts.
+fn json_state(state: &State) -> Result<Value, Fault> {
+    match state {
+        State::Json(value) => Ok(value.clone()),
+        State::Parts(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    Part::Text(t) => text.push_str(t),
+                    Part::Media(media) => {
+                        return Err(Fault::bad_request(format!(
+                            "{NAME} cannot take {} evidence",
+                            media.mime_type
+                        )));
+                    }
+                    Part::Native(_) => {
+                        return Err(Fault::bad_request(format!(
+                            "{NAME} cannot take evidence of another format"
+                        )));
+                    }
+                    _ => {
+                        return Err(Fault::bad_request(format!(
+                            "{NAME} cannot take this evidence"
+                        )));
+                    }
+                }
+            }
+            Ok(Value::String(text))
+        }
+        _ => Err(Fault::bad_request(format!(
+            "{NAME} cannot take this evidence"
         ))),
-        None => Ok(()),
     }
 }
 
@@ -226,7 +305,7 @@ fn decode_question(id: String, v: Value) -> Result<Question, Fault> {
 
 /// The call of `input`.
 fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
-    refuse_media(input, NAME)?;
+    let state = json_state(&input.state)?;
     let mut questions = Map::new();
     for q in &input.questions {
         if let Ask::Native(native) = &q.ask
@@ -264,7 +343,7 @@ fn encode_request(input: &Input) -> Result<Map<String, Value>, Fault> {
     }
     let mut v = Map::new();
     set(&mut v, "model", input.model.clone());
-    v.insert("state".into(), input.state.clone());
+    v.insert("state".into(), state);
     v.insert("questions".into(), questions.into());
     merge_missing(&mut v, input.native.fields::<Key>());
     Ok(v)

@@ -105,6 +105,8 @@ impl Plugin for Recorder {
             // Named as sent; once a fallback or race returns, its winner.
             if let Some(attempt) = px.extensions().get::<Attempt>() {
                 entry.attempt(attempt.clone(), provider.clone());
+            } else {
+                entry.clear_attempts();
             }
             entry.record().provider = Some(provider);
         }
@@ -126,11 +128,11 @@ pub fn steps(log: Arc<RequestLog>) -> impl Fn(&ClientContext) -> Option<Sink> + 
 
 fn step(report: &StepReport) -> Step {
     let millis = |d: std::time::Duration| d.as_millis().try_into().unwrap_or(u64::MAX);
-    let finish = report.finish.as_ref().map(|f| match f {
-        conversation::Finish::Stop => "stop".to_owned(),
-        conversation::Finish::Length => "length".to_owned(),
-        conversation::Finish::ToolUse => "tool_use".to_owned(),
-        conversation::Finish::Filtered => "filtered".to_owned(),
+    let finish = report.finish.as_ref().map(|f| match f.canonical() {
+        Some(conversation::Finish::Stop) => "stop".to_owned(),
+        Some(conversation::Finish::Length) => "length".to_owned(),
+        Some(conversation::Finish::ToolUse) => "tool_use".to_owned(),
+        Some(conversation::Finish::Filtered) => "filtered".to_owned(),
         _ => "other".to_owned(),
     });
     Step {

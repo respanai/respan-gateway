@@ -3,7 +3,7 @@
 
 use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::{bytes::Bytes, native::Json};
-use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output};
+use respan_gateway_realtime::{Audio, AudioFormat, Cause, Output, SessionDuration};
 use serde_json::{Value, json};
 
 use super::input::DEFAULT_FORMAT;
@@ -18,20 +18,19 @@ pub(super) struct Provider {
     /// The format of the model's audio, as the session says.
     output: AudioFormat,
     /// The seconds billed so far, as its usage last said.
-    billed: f64,
+    billed: SessionDuration,
 }
 
 impl Provider {
     pub(super) fn new() -> Self {
         Self {
             output: DEFAULT_FORMAT,
-            billed: 0.0,
+            billed: SessionDuration::default(),
         }
     }
 
     pub(super) fn read(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
-        let v: Value = serde_json::from_slice(&raw)
-            .map_err(|_| Fault::upstream("a provider's frame is not a JSON event"))?;
+        let v = json::provider_event(&raw)?;
         let mut rest = v.clone();
         let kind = take(&mut rest, &["type"], string, text).unwrap_or_default();
         if let Some(event) = self.decode(&kind, rest) {
@@ -39,10 +38,20 @@ impl Provider {
             return Ok(());
         }
         // Its usage is the session's seconds so far: billed beyond the last.
-        let seconds = at(&v, &["usage", "seconds"]).and_then(Value::as_f64);
-        if let Some(seconds) = seconds.filter(|s| *s > self.billed) {
-            out.push(Output::Seconds(seconds - self.billed));
-            self.billed = seconds;
+        // DashScope's may also tell the active ones, and then those in standby.
+        let seconds = |key| at(&v, &["usage", key]).and_then(Value::as_f64);
+        let split = seconds("active_seconds")
+            .map(|active| (active, seconds("paused_seconds").unwrap_or(0.0)));
+        if let Some((active, standby)) = split.or_else(|| Some((seconds("seconds")?, 0.0))) {
+            let more = SessionDuration::new(
+                (active - self.billed.audio).max(0.0),
+                0.0,
+                (standby - self.billed.standby).max(0.0),
+            );
+            if !more.is_zero() {
+                self.billed += &more;
+                out.push(Output::Duration(more));
+            }
         }
         out.push(Output::Native(Native::json::<Key>(v)));
         Ok(())
@@ -115,10 +124,7 @@ impl Client {
         let Some(event) = foreign::strip::<Key>(event) else {
             return Ok(());
         };
-        if let Some(v) = self.encode(&event)? {
-            out.push(json::frame(&v)?);
-        }
-        Ok(())
+        json::frames(self.encode(&event)?, out)
     }
 
     fn encode(&mut self, event: &Output) -> Result<Option<Value>, Fault> {

@@ -20,7 +20,6 @@ use respan_gateway_realtime::{AudioFormat, Input, Output, Session};
 use respan_gateway_ws::WsTransport;
 
 use crate::session::{self as spec, Spec};
-use crate::{SessionModel, requested_model};
 
 const NAME: &str = SPEC.name;
 enum Key {}
@@ -31,6 +30,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: None,
     binary_text: false,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// A session's audio format, both ways, until its `config` says another.
@@ -52,10 +52,11 @@ type Clock = Box<dyn FnMut() -> Instant + Send>;
 /// `wss://api.phonic.ai/v1`, with no query.
 ///
 /// Its `config`, audio, the user's turns and transcript, the model's turns
-/// and transcript, interruptions and errors are the kind's; the rest, such
-/// as tools and its own `say`, stays native. It bills a conversation by its
+/// and transcript, its tools' calls and answers, interruptions and errors
+/// are the kind's; the rest, such as its own `say`, stays native. It bills
+/// a conversation by its
 /// minutes and says no usage, so the seconds since its conversation was
-/// created are [`Output::Seconds`] at each frame but its audio, and at its
+/// created are [`Output::Duration`] at each frame but its audio, and at its
 /// end. Its client
 /// routes by `?model=`, as a Gemini Live client does; a call names the
 /// model routing chose, else that one, else the one its `config` names.
@@ -100,9 +101,7 @@ impl Upstream for PhonicSts {
     }
 
     fn reach(&self) -> Reach {
-        Reach::Session {
-            binary_text: SPEC.binary_text,
-        }
+        SPEC.reach()
     }
 
     fn provider(&self, name: String, connect: Connect) -> Provider {
@@ -116,10 +115,8 @@ impl Format<ProviderIo, Output, Input> for PhonicSts {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        let chosen = io.extensions().get::<SessionModel>().map(|m| m.0.clone());
-        let wire = io.extensions().get::<Original>();
-        let model = chosen.or_else(|| requested_model(wire?));
-        let voiced = wire
+        let model = spec::dialled_model(&io);
+        let voiced = (io.extensions().get::<Original>())
             .and_then(Original::get)
             .is_some_and(|head| path_ends_with(head.uri(), SPEC.path));
         let applied = Applied::default();

@@ -2,8 +2,8 @@
 //! a format of the [`image`](respan_gateway_media::image) kind,
 //! [`GeminiImages`].
 
-use super::{is_segment, refusal};
-use crate::edge::{bind_provider, sends};
+use super::{field, is_segment, refusal};
+use crate::edge::{bind_provider, named_aspect, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid};
 use respan_gateway_conversation_http::gemini::{call_of, media_part, sse, usage_body, usage_of};
@@ -28,9 +28,11 @@ type Key = crate::Own<GeminiImages>;
 ///
 /// A call is one user turn: the images to edit, as `inlineData` (or
 /// `fileData`, for an image named by URL), then the prompt. Its `count` is
-/// `candidateCount`, which Gemini's image models refuse above 1; its `size`
-/// an `imageConfig` of the nearest `aspectRatio` Gemini draws (within 5%,
-/// else 400), and an `imageSize` of `2K` or `4K` for a size above 1K. As
+/// `candidateCount`, which Gemini's image models refuse above 1; its
+/// `aspect_ratio` the `imageConfig`'s `aspectRatio` and its `resolution` its
+/// `imageSize` (upper case), as given, and what they leave unsaid its `size`:
+/// the nearest `aspectRatio` Gemini draws (within 5%, else 400), and an
+/// `imageSize` of `2K` or `4K` for a size above 1K. As
 /// Gemini edits by prompt alone, a mask is dropped. Its native fields go in
 /// the body, `generationConfig` merged with what it says. An answer's images
 /// are its parts' `inlineData` (or `fileData`), not its thoughts', its usage
@@ -41,7 +43,9 @@ type Key = crate::Own<GeminiImages>;
 /// `.../models/{model}:generateContent` or `:streamGenerateContent` with
 /// one user turn of text, the prompt, and images (`inlineData` or
 /// `fileData`) to edit. Its `generationConfig`'s `candidateCount` is the
-/// count, and its `imageConfig`, of an aspect ratio Gemini draws, a size;
+/// count, and its `imageConfig`'s `aspectRatio` and `imageSize` the
+/// `aspect_ratio` and `resolution`, and, of an aspect ratio Gemini draws, a
+/// size too;
 /// `responseModalities` is dropped, as the answer is images; the rest of it,
 /// and its other fields, are this format's native fields. The answer is
 /// one candidate of the images as `inlineData` (or `fileData`, for an image
@@ -137,11 +141,22 @@ fn body_of(input: &Input) -> Result<Map<String, Value>, Fault> {
     if let Some(count) = input.count {
         config.insert("candidateCount".into(), count.into());
     }
-    if let Some((aspect, size)) = input.size.as_deref().map(aspect_of).transpose()?.flatten() {
+    let derived = match (&input.aspect_ratio, input.size.as_deref()) {
+        (None, Some(size)) => aspect_of(size)?,
+        (Some(_), Some(size)) => aspect_of(size).ok().flatten(),
+        _ => None,
+    };
+    let aspect = (input.aspect_ratio.clone()).or(derived.map(|(aspect, _)| aspect.to_owned()));
+    let tier = (input.resolution.as_ref())
+        .map(|tier| tier.to_ascii_uppercase())
+        .or(derived.and_then(|(_, tier)| tier.map(str::to_owned)));
+    if aspect.is_some() || tier.is_some() {
         let image = config.entry("imageConfig").or_insert_with(|| json!({}));
-        image["aspectRatio"] = aspect.into();
-        if let Some(size) = size {
-            image["imageSize"] = size.into();
+        if let Some(aspect) = aspect {
+            image["aspectRatio"] = aspect.into();
+        }
+        if let Some(tier) = tier {
+            image["imageSize"] = tier.into();
         }
     }
     let mut v = Map::new();
@@ -161,30 +176,10 @@ fn body_of(input: &Input) -> Result<Map<String, Value>, Fault> {
 /// Gemini's aspect ratio of a size `WxH`, and its image size if above 1K;
 /// none for `auto`.
 fn aspect_of(size: &str) -> Result<Option<(&'static str, Option<&'static str>)>, Fault> {
-    if size == "auto" {
+    let Some(((aspect, aw, ah), long)) = named_aspect(size, &ASPECTS, "Gemini")? else {
         return Ok(None);
-    }
-    let parsed = size.split_once(['x', 'X']).and_then(|(w, h)| {
-        let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
-        (w > 0 && h > 0).then_some((w, h))
-    });
-    let ratio = |w: u32, h: u32| f64::from(w) / f64::from(h);
-    let nearest = parsed.and_then(|(w, h)| {
-        let off = |&&(_, aw, ah): &&(&str, u32, u32)| (ratio(w, h) / ratio(aw, ah) - 1.0).abs();
-        let best = ASPECTS.iter().min_by(|a, b| off(a).total_cmp(&off(b)))?;
-        (off(&best) <= 0.05).then_some((best, w.max(h)))
-    });
-    let Some(((aspect, aw, ah), long)) = nearest else {
-        let aspects: Vec<&str> = ASPECTS.iter().map(|(a, ..)| *a).collect();
-        return Err(invalid(
-            "size",
-            &format!(
-                "is not of an aspect ratio Gemini draws: {}",
-                aspects.join(", ")
-            ),
-        ));
     };
-    let times = f64::from(long) / f64::from(*aw.max(ah));
+    let times = f64::from(long) / f64::from(aw.max(ah));
     let size = match times {
         t if t <= 1.5 => None,
         t if t <= 3.0 => Some("2K"),
@@ -244,14 +239,19 @@ fn read_response(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
 
 /// The image of a part, if it holds one: its bytes inline, or a file's URL.
 fn media_of(part: &Value) -> Option<Media> {
-    if let Some(data) = part.get("inlineData") {
-        let mime = data["mimeType"].as_str().unwrap_or("image/png");
+    let data = field(part, "inlineData", "inline_data");
+    if !data.is_null() {
+        let mime = field(data, "mimeType", "mime_type")
+            .as_str()
+            .unwrap_or("image/png");
         let bytes = base64_bytes(data["data"].as_str()?)?;
         return Some(Media::new(mime, MediaSource::Bytes(bytes.into())));
     }
-    let file = part.get("fileData")?;
-    let mime = file["mimeType"].as_str().unwrap_or("image/png");
-    let url = file["fileUri"].as_str()?;
+    let file = field(part, "fileData", "file_data");
+    let mime = field(file, "mimeType", "mime_type")
+        .as_str()
+        .unwrap_or("image/png");
+    let url = field(file, "fileUri", "file_uri").as_str()?;
     Some(Media::new(mime, MediaSource::Url(url.to_owned())))
 }
 
@@ -339,11 +339,16 @@ fn read_turn(contents: Option<Value>) -> Result<(String, Vec<Media>), Fault> {
             (None, Some(media)) => images.push(media),
             (None, None) => {
                 let param = format!("contents[0].parts[{i}]");
-                return Err(match part.get("inlineData") {
+                let key = if part.get("inline_data").is_some() && part["inlineData"].is_null() {
+                    "inline_data"
+                } else {
+                    "inlineData"
+                };
+                return Err(match part.get(key) {
                     Some(data) if data["data"].is_string() => {
-                        invalid(&format!("{param}.inlineData.data"), "is not valid base64")
+                        invalid(&format!("{param}.{key}.data"), "is not valid base64")
                     }
-                    Some(_) => invalid(&format!("{param}.inlineData.data"), "is required"),
+                    Some(_) => invalid(&format!("{param}.{key}.data"), "is required"),
                     None => invalid(&param, "is neither text nor an image"),
                 });
             }
@@ -357,7 +362,8 @@ fn read_turn(contents: Option<Value>) -> Result<(String, Vec<Media>), Fault> {
 }
 
 /// Reads a `generationConfig` into `input`: its `candidateCount`, and its
-/// `imageConfig` if a size can say it; the rest, if any, is given back.
+/// `imageConfig`'s aspect ratio and image size, which are also a size if one
+/// can say them; the rest, if any, is given back.
 fn read_config(
     mut config: Map<String, Value>,
     input: &mut Input,
@@ -373,18 +379,14 @@ fn read_config(
     };
     if let Some(Value::Object(image)) = config.get_mut("imageConfig") {
         let aspect = image.get("aspectRatio").and_then(Value::as_str);
-        let size = match image.get("imageSize") {
-            None => aspect.and_then(|aspect| size_of(aspect, None)),
-            Some(size) => (aspect.zip(size.as_str())).and_then(|(a, s)| size_of(a, Some(s))),
-        };
-        // A size the kind can say goes as one; another stays Gemini's own.
-        if let Some(size) = size {
-            input.size = Some(size);
-            image.remove("aspectRatio");
-            image.remove("imageSize");
-            if image.is_empty() {
-                config.remove("imageConfig");
-            }
+        let tier = image.get("imageSize").and_then(Value::as_str);
+        input.size = aspect.and_then(|aspect| size_of(aspect, tier));
+        input.aspect_ratio = aspect.map(str::to_owned);
+        input.resolution = tier.map(str::to_owned);
+        image.remove("aspectRatio");
+        image.remove("imageSize");
+        if image.is_empty() {
+            config.remove("imageConfig");
         }
     }
     Ok((!config.is_empty()).then_some(config))
@@ -477,6 +479,32 @@ mod tests {
     }
 
     #[test]
+    fn image_parts_accept_proto_field_names() {
+        let path = "/v1beta/models/m:generateContent";
+        let body = json!({"contents": [{"parts": [
+            {"text": "combine"},
+            {"inline_data": {"mime_type": "image/jpeg", "data": "YQ=="}},
+            {"file_data": {"mimeType": "image/webp", "file_uri": "gs://bucket/image"}}
+        ]}]});
+        let mut invalid = body.clone();
+        invalid["contents"][0]["parts"][1]["inline_data"]["data"] = "!".into();
+        let error = request(path, invalid).expect_err("invalid base64");
+        assert!(
+            error
+                .message()
+                .contains("contents[0].parts[1].inline_data.data")
+        );
+        let input = request(path, body).expect("a request");
+        assert_eq!(
+            input.images,
+            [
+                Media::new("image/jpeg", MediaSource::Bytes(Bytes::from_static(b"a"))),
+                Media::new("image/webp", MediaSource::Url("gs://bucket/image".into()))
+            ]
+        );
+    }
+
+    #[test]
     fn a_client_without_one_user_turn_of_text_is_refused() {
         let path = "/v1beta/models/m:generateContent";
         let text = |t: &str| json!({ "parts": [{ "text": t }] });
@@ -519,6 +547,35 @@ mod tests {
         assert_eq!(size_of("3:2", None).as_deref(), Some("1248x832"));
         assert_eq!(size_of("9:16", Some("4K")).as_deref(), Some("3072x5376"));
         assert_eq!(size_of("1:4", None), None);
+    }
+
+    #[test]
+    fn an_explicit_aspect_ratio_and_tier_are_written_as_given() {
+        let mut input = Input::new("blue");
+        input.model = Some("gemini-3.1-flash-image".into());
+        input.size = Some("1792x1024".into());
+        input.aspect_ratio = Some("1:8".into());
+        input.resolution = Some("2k".into());
+        let body = body_of(&input).expect("a body");
+        let image = &body["generationConfig"]["imageConfig"];
+        assert_eq!(image, &json!({ "aspectRatio": "1:8", "imageSize": "2K" }));
+        input.aspect_ratio = None;
+        input.resolution = None;
+        let body = body_of(&input).expect("a body");
+        let image = &body["generationConfig"]["imageConfig"];
+        assert_eq!(image, &json!({ "aspectRatio": "16:9" }));
+    }
+
+    #[test]
+    fn a_clients_image_config_is_its_aspect_ratio_tier_and_size() {
+        let config = json!({ "imageConfig": { "aspectRatio": "21:9", "imageSize": "4K" } });
+        let body =
+            json!({ "contents": [{ "parts": [{ "text": "p" }] }], "generationConfig": config });
+        let input = request("/models/m:generateContent", body).expect("a call");
+        assert_eq!(input.aspect_ratio.as_deref(), Some("21:9"));
+        assert_eq!(input.resolution.as_deref(), Some("4K"));
+        assert_eq!(input.size.as_deref(), Some("6144x2688"));
+        assert!(input.native.fields::<Key>().is_empty());
     }
 
     #[test]

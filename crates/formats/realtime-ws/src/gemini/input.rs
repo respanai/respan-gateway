@@ -151,14 +151,14 @@ fn single(v: &Value) -> Option<(&str, &Value)> {
     }
 }
 
-/// A chunk of the user's audio: PCM at the rate its type declares.
+/// A chunk of the user's audio: PCM at the rate its type declares, else at
+/// the 16 kHz the Live API takes natively.
 fn audio(blob: &Value) -> Option<Input> {
     let mut rest = blob.clone();
-    let rate = rest["mimeType"]
-        .as_str()?
-        .strip_prefix("audio/pcm;rate=")?
-        .parse()
-        .ok()?;
+    let rate = match rest["mimeType"].as_str()? {
+        "audio/pcm" => 16_000,
+        mime => mime.strip_prefix("audio/pcm;rate=")?.parse().ok()?,
+    };
     let data = json::take_audio(&mut rest, &["data"])?;
     rest.as_object_mut()?.shift_remove("mimeType");
     let native = match rest.as_object()?.is_empty() {
@@ -321,10 +321,7 @@ impl Provider {
         };
         let mut messages = Vec::new();
         self.encode(&event, &mut messages)?;
-        for message in &messages {
-            out.push(json::frame(message)?);
-        }
-        Ok(())
+        json::frames(messages, out)
     }
 
     fn encode(&mut self, event: &Input, out: &mut Vec<Value>) -> Result<(), Fault> {
@@ -333,7 +330,7 @@ impl Provider {
         let (mut v, native) = match event {
             Input::Session(s) if !self.opened => {
                 self.opened = true;
-                out.push(setup::encode(s, refuse)?);
+                out.push(setup::encode(s).map_err(refuse)?);
                 self.shared.lock().applied = Some(s.clone());
                 return Ok(());
             }

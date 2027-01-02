@@ -1,13 +1,14 @@
-//! DeepInfra: Chat Completions, images, embeddings, speech and
+//! DeepInfra: Chat Completions, Responses, images, embeddings, speech and
 //! transcriptions, as OpenAI serves them, videos in its dialect, and
 //! decisions.
 
 use respan_gateway_conversation_http::fields::media_url;
 use respan_gateway_conversation_http::openai::OpenAiChat;
+use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_core::{Fault, Filter};
 use respan_gateway_decision_http::Decisions;
 use respan_gateway_http::bytes::Bytes;
-use respan_gateway_http::http::request::Parts as RequestHead;
+use respan_gateway_http::http::Request;
 use respan_gateway_http::http::response::Parts as ResponseHead;
 use respan_gateway_media::video;
 use respan_gateway_media_http::Natives;
@@ -34,6 +35,7 @@ pub const VENDOR: Vendor = Vendor {
     key_env: &["DEEPINFRA_API_KEY"],
     formats: &[
         (&OpenAiChat, Some(BASE_URL)),
+        (&OpenAiResponses, Some(BASE_URL)),
         (&OpenAiImages, Some(BASE_URL)),
         (&OpenAiEmbeddings, Some(BASE_URL)),
         (&OpenAiSpeech, Some(BASE_URL)),
@@ -62,7 +64,7 @@ impl Dialect for DeepInfra {
         Some(Box::new(referenced))
     }
 
-    fn response(&self, _: &RequestHead, head: &mut ResponseHead) -> Option<Rewrite> {
+    fn response(&self, _: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
         crate::json_answer(head).then(|| Box::new(openai_job) as Rewrite)
     }
 }
@@ -179,7 +181,7 @@ mod tests {
 
     #[test]
     fn only_a_json_success_is_read_as_a_job() {
-        let sent = http::Request::new(()).into_parts().0;
+        let sent = http::Request::new(Bytes::new());
         let rewritten = |status, content_type| {
             let mut head = head(status, content_type);
             DeepInfra.response(&sent, &mut head).is_some()

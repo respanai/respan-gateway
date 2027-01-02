@@ -41,8 +41,7 @@ impl Client {
     }
 
     pub(super) fn read(&mut self, raw: Bytes, out: &mut Vec<Input>) -> Result<(), Fault> {
-        let v: Value = serde_json::from_slice(&raw)
-            .map_err(|_| Fault::bad_request("a client's frame is not a JSON event"))?;
+        let v = json::client_event(&raw)?;
         let event = self.decode(v)?;
         if std::mem::replace(&mut self.opened, true) {
             out.push(event);
@@ -132,10 +131,7 @@ impl Provider {
         let Some(event) = foreign::admit::<Key>(NAME, event) else {
             return Ok(());
         };
-        for v in self.frames(&event)? {
-            out.push(json::frame(&v)?);
-        }
-        Ok(())
+        json::frames(self.frames(&event)?, out)
     }
 
     fn frames(&mut self, event: &Input) -> Result<Vec<Value>, Fault> {
@@ -188,7 +184,7 @@ impl Provider {
         s.turns = None;
         s.output_transcription = None;
         s.input_transcription = s.input_transcription.filter(|on| !on);
-        let session = session::encode(&s, refuse)?;
+        let session = session::encode(&s).map_err(refuse)?;
         let mut v = json!({"type": "session.update", "session": session});
         merge(&mut v, s.native.fields::<Key>());
         if let Some(format) = s.input_audio {
