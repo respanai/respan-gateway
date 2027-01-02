@@ -32,9 +32,10 @@ Gateway faults leave the candidate's statistics and failure streak intact.
 `Routes::plan(&Ask)` says where a request goes (`Planned`: the `Chosen`
 candidates, why as `By`, and those passed over).
 
-`Cheapest` compares per-second rates when all known prices for the route
-bill only by audio duration. Otherwise it compares input price plus three
-times output price. Missing prices go last.
+`Cheapest` groups candidates by billing unit: token-priced models first
+(input price plus three times output price), then duration-only models
+(sorted by `per_second`, else `audio_video_per_second`, else
+`standby_per_second`), then missing prices last.
 
 ```rust
 use std::sync::Arc;

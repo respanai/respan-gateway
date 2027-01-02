@@ -7,7 +7,7 @@ use std::time::Duration;
 use respan_gateway_plugin_fallback::{Backoff, Until};
 
 use crate::stats::Stats;
-use respan_gateway_sdk::{Catalog, Price};
+use respan_gateway_sdk::Catalog;
 
 /// A route: requests for model `name` go to one of `to`.
 #[derive(Debug, Clone)]
@@ -132,8 +132,9 @@ pub enum Pick {
     /// As listed.
     #[default]
     First,
-    /// By price: input plus three times output, per million tokens; one
-    /// of unknown price last.
+    /// By price, grouped by unit: token-priced models first (input plus
+    /// three times output, per million tokens), then duration-only models
+    /// (per second), then models of unknown price.
     Cheapest,
     /// By the router's own record of each one's time to a response's head;
     /// one it has no recent record of first, so it gets one.
@@ -181,37 +182,36 @@ pub(crate) fn order<T>(
     match pick {
         Pick::First => {}
         Pick::Cheapest => {
-            let mut priced: Vec<_> = candidates
-                .into_iter()
-                .map(|c| {
-                    let (candidate, model) = of(&c);
-                    let price = catalog
-                        .get(&candidate.provider, model)
-                        .and_then(|m| m.price);
-                    (c, price)
-                })
-                .collect();
-            // Rates are comparable across duration-only prices. Keep the
-            // token heuristic when a known price also bills tokens.
-            let audio_only = priced.iter().filter_map(|(_, price)| *price).all(|p| {
-                p.per_second.is_some()
-                    && p.input == 0.0
-                    && p.output == 0.0
-                    && p.cached_input.unwrap_or_default() == 0.0
-                    && p.cache_write.unwrap_or_default() == 0.0
-            });
-            let cost = |price: Option<Price>| {
-                let Some(price) = price else {
-                    return f64::INFINITY;
+            // Token prices and duration rates have different units; group them
+            // separately and sort within each unit, matching the UI model list.
+            let key = |c: &T| {
+                let (candidate, model) = of(c);
+                let Some(p) = catalog
+                    .get(&candidate.provider, model)
+                    .and_then(|m| m.price)
+                else {
+                    return (2u8, f64::INFINITY);
                 };
-                if audio_only {
-                    price.per_second.unwrap_or(f64::INFINITY)
+                let has_token = p.input > 0.0
+                    || p.output > 0.0
+                    || p.cached_input.is_some_and(|v| v > 0.0)
+                    || p.cache_write.is_some_and(|v| v > 0.0)
+                    || p.cache_write_long.is_some_and(|v| v > 0.0);
+                let duration = p
+                    .per_second
+                    .or(p.audio_video_per_second)
+                    .or(p.standby_per_second);
+                if !has_token && let Some(rate) = duration {
+                    (1, rate)
                 } else {
-                    price.weight()
+                    (0, p.weight())
                 }
             };
-            priced.sort_by(|(_, a), (_, b)| cost(*a).total_cmp(&cost(*b)));
-            candidates = priced.into_iter().map(|(c, _)| c).collect();
+            candidates.sort_by(|a, b| {
+                let (ga, ca) = key(a);
+                let (gb, cb) = key(b);
+                ga.cmp(&gb).then_with(|| ca.total_cmp(&cb))
+            });
         }
         Pick::Fastest => {
             let latency = |c: &T| {
@@ -282,7 +282,7 @@ pub fn glob(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use respan_gateway_sdk::Model;
+    use respan_gateway_sdk::{Model, Price};
 
     #[test]
     fn globs_match_any_run_of_characters() {
@@ -339,35 +339,61 @@ mod tests {
     }
 
     #[test]
-    fn cheapest_compares_duration_rates_when_the_known_prices_only_bill_audio() {
+    fn cheapest_groups_token_duration_and_unknown_prices_by_unit() {
         let stats = Stats::default();
         let catalog = Catalog::default();
-        let audio = |seconds| {
+        let model_with = |price| {
             let mut model = Model::new("m");
-            let mut price = Price::new(0.0, 0.0, None);
-            price.per_second = Some(seconds);
             model.price = Some(price);
             model
         };
-        catalog.set("dear", [audio(0.0003)]);
-        catalog.set("cheap", [audio(0.0001)]);
-        let ranked = || {
-            let candidates = ["dear", "unknown", "cheap"]
-                .into_iter()
-                .map(Candidate::parse)
-                .collect();
+        let audio = |seconds| {
+            let mut price = Price::new(0.0, 0.0, None);
+            price.per_second = Some(seconds);
+            model_with(price)
+        };
+        catalog.set("dear_audio", [audio(0.0003)]);
+        catalog.set("cheap_audio", [audio(0.0001)]);
+        let ranked = |names: &[&str]| {
+            let candidates = names.iter().copied().map(Candidate::parse).collect();
             order(Pick::Cheapest, candidates, |c| (c, "m"), &stats, &catalog)
                 .into_iter()
                 .map(|c| c.provider)
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(ranked(), ["cheap", "dear", "unknown"]);
+        assert_eq!(
+            ranked(&["dear_audio", "unknown", "cheap_audio"]),
+            ["cheap_audio", "dear_audio", "unknown"]
+        );
 
-        let mut priced_by_tokens = Model::new("m");
-        priced_by_tokens.price = Some(Price::new(0.5, 1.5, None));
-        catalog.set("cheap", [priced_by_tokens]);
-        assert_eq!(ranked(), ["dear", "cheap", "unknown"]);
+        catalog.set("tokens", [model_with(Price::new(0.5, 1.5, None))]);
+        let mut long_cache = Price::new(0.0, 0.0, None);
+        long_cache.cache_write_long = Some(1.0);
+        long_cache.per_second = Some(0.0001);
+        catalog.set("hybrid_long", [model_with(long_cache)]);
+        let mut av = Price::new(0.0, 0.0, None);
+        av.audio_video_per_second = Some(0.0002);
+        catalog.set("av_audio", [model_with(av)]);
+
+        assert_eq!(
+            ranked(&[
+                "dear_audio",
+                "unknown",
+                "tokens",
+                "av_audio",
+                "cheap_audio",
+                "hybrid_long"
+            ]),
+            [
+                "hybrid_long",
+                "tokens",
+                "cheap_audio",
+                "av_audio",
+                "dear_audio",
+                "unknown"
+            ]
+        );
     }
 
     #[test]
