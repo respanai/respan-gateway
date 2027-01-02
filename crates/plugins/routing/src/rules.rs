@@ -204,7 +204,18 @@ pub(crate) fn order<T>(
                 if !has_token && let Some(rate) = duration {
                     (1, rate)
                 } else {
-                    (0, p.weight())
+                    let w = p.weight();
+                    let token_cost = if w > 0.0 {
+                        w
+                    } else {
+                        p.cached_input
+                            .into_iter()
+                            .chain(p.cache_write)
+                            .chain(p.cache_write_long)
+                            .find(|&v| v > 0.0)
+                            .unwrap_or(0.0)
+                    };
+                    (0, token_cost)
                 }
             };
             candidates.sort_by(|a, b| {
@@ -368,6 +379,7 @@ mod tests {
         );
 
         catalog.set("tokens", [model_with(Price::new(0.5, 1.5, None))]);
+        catalog.set("cheap_tokens", [model_with(Price::new(0.1, 0.1, None))]);
         let mut long_cache = Price::new(0.0, 0.0, None);
         long_cache.cache_write_long = Some(1.0);
         long_cache.per_second = Some(0.0001);
@@ -375,22 +387,32 @@ mod tests {
         let mut av = Price::new(0.0, 0.0, None);
         av.audio_video_per_second = Some(0.0002);
         catalog.set("av_audio", [model_with(av)]);
+        let mut standby = Price::new(0.0, 0.0, None);
+        standby.standby_per_second = Some(0.0004);
+        catalog.set("standby_audio", [model_with(standby)]);
+        catalog.set("free_audio", [audio(0.0)]);
 
         assert_eq!(
             ranked(&[
                 "dear_audio",
+                "standby_audio",
                 "unknown",
                 "tokens",
+                "cheap_tokens",
                 "av_audio",
                 "cheap_audio",
+                "free_audio",
                 "hybrid_long"
             ]),
             [
+                "cheap_tokens",
                 "hybrid_long",
                 "tokens",
+                "free_audio",
                 "cheap_audio",
                 "av_audio",
                 "dear_audio",
+                "standby_audio",
                 "unknown"
             ]
         );
