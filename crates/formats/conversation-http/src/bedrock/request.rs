@@ -194,17 +194,14 @@ fn media_block(kind: &str, media: &Media) -> Option<Value> {
     let MediaSource::Bytes(bytes) = &media.source else {
         return None;
     };
-    let mime = match media.mime_type.as_str() {
-        "image/jpg" => "image/jpeg",
-        mime => mime,
-    };
+    let mime = crate::fields::media_type(&media.mime_type);
     let table = match kind {
         "image" => IMAGES,
         "audio" => AUDIO,
         _ => DOCUMENTS,
     };
     let source = json!({ "bytes": STANDARD.encode(bytes) });
-    let mut block = json!({ "format": format_of(table, mime)?, "source": source });
+    let mut block = json!({ "format": format_of(table, &mime)?, "source": source });
     if kind == "document" {
         block["name"] = document_name(media.name.as_deref().unwrap_or("document")).into();
     }
