@@ -16,7 +16,7 @@
 use respan_gateway_core::Native;
 use serde_json::Value;
 
-pub use respan_gateway_conversation::Usage;
+pub use respan_gateway_conversation::{Media, MediaSource, Usage};
 
 /// The kind's input: questions about a state.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,8 +24,8 @@ pub use respan_gateway_conversation::Usage;
 pub struct Input {
     /// The model asked for, if any.
     pub model: Option<String>,
-    /// What the questions are about: a text, or JSON.
-    pub state: Value,
+    /// What the questions are about: text, JSON, or ordered multimodal parts.
+    pub state: State,
     /// The questions, in order, each answered by its id.
     pub questions: Vec<Question>,
     /// The request's fields the kind has no place for.
@@ -34,7 +34,7 @@ pub struct Input {
 
 impl Input {
     /// `questions` about `state`.
-    pub fn new(state: impl Into<Value>, questions: impl Into<Vec<Question>>) -> Self {
+    pub fn new(state: impl Into<State>, questions: impl Into<Vec<Question>>) -> Self {
         Self {
             state: state.into(),
             questions: questions.into(),
@@ -50,6 +50,76 @@ impl Input {
     /// Asks for `model`.
     pub fn set_model(&mut self, model: String) {
         self.model = Some(model);
+    }
+}
+
+/// The evidence a decision request asks questions about.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum State {
+    /// Plain text or structured JSON.
+    Json(Value),
+    /// Ordered text and media parts.
+    Parts(Vec<Part>),
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::Json(Value::Null)
+    }
+}
+
+impl From<Value> for State {
+    fn from(value: Value) -> Self {
+        Self::Json(value)
+    }
+}
+
+impl From<String> for State {
+    fn from(text: String) -> Self {
+        Self::Json(Value::String(text))
+    }
+}
+
+impl From<&str> for State {
+    fn from(text: &str) -> Self {
+        Self::Json(Value::String(text.to_owned()))
+    }
+}
+
+impl From<Vec<Part>> for State {
+    fn from(parts: Vec<Part>) -> Self {
+        Self::Parts(parts)
+    }
+}
+
+/// A part of a [`State::Parts`] evidence sequence.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Part {
+    /// A text part.
+    Text(String),
+    /// Media: its MIME type, and its bytes or URL.
+    Media(Media),
+    /// A part the kind has no form for; only its format can send it.
+    Native(Native),
+}
+
+impl From<String> for Part {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for Part {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl From<Media> for Part {
+    fn from(media: Media) -> Self {
+        Self::Media(media)
     }
 }
 

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 
 use respan_gateway_conversation as conversation;
 use respan_gateway_core::{ClientContext, Fault, Plugin, ProviderContext, async_trait};
+use respan_gateway_plugin_fallback::Attempt;
 use respan_gateway_plugin_routing::Model;
 use respan_gateway_plugin_tool_loop::{Sink, StepReport, ToolHop};
 
@@ -100,7 +101,14 @@ impl Plugin for Recorder {
         }
         if let Some(Tracked(entry)) = px.extensions().get::<Tracked>() {
             let provider = self.providers.get(px.provider()).cloned();
-            entry.record().provider = provider.or_else(|| Some(px.provider().to_owned()));
+            let provider = provider.unwrap_or_else(|| px.provider().to_owned());
+            // Named as sent; once a fallback or race returns, its winner.
+            if let Some(attempt) = px.extensions().get::<Attempt>() {
+                entry.attempt(attempt.clone(), provider.clone());
+            } else {
+                entry.clear_attempts();
+            }
+            entry.record().provider = Some(provider);
         }
         Ok(())
     }
@@ -120,11 +128,11 @@ pub fn steps(log: Arc<RequestLog>) -> impl Fn(&ClientContext) -> Option<Sink> + 
 
 fn step(report: &StepReport) -> Step {
     let millis = |d: std::time::Duration| d.as_millis().try_into().unwrap_or(u64::MAX);
-    let finish = report.finish.as_ref().map(|f| match f {
-        conversation::Finish::Stop => "stop".to_owned(),
-        conversation::Finish::Length => "length".to_owned(),
-        conversation::Finish::ToolUse => "tool_use".to_owned(),
-        conversation::Finish::Filtered => "filtered".to_owned(),
+    let finish = report.finish.as_ref().map(|f| match f.canonical() {
+        Some(conversation::Finish::Stop) => "stop".to_owned(),
+        Some(conversation::Finish::Length) => "length".to_owned(),
+        Some(conversation::Finish::ToolUse) => "tool_use".to_owned(),
+        Some(conversation::Finish::Filtered) => "filtered".to_owned(),
         _ => "other".to_owned(),
     });
     Step {

@@ -218,14 +218,16 @@ impl Models {
 
     /// One provider's models, or why it did not say.
     async fn fetch(&self, listing: &Listing) -> Result<Vec<Value>, String> {
-        let Some(listed) = self.get(listing).await else {
-            return Ok(Vec::new());
-        };
-        let models = listed.map_err(|r| format!("{}: {}", listing.provider, r.why))?;
         // The list's models, each of the kind the list says, else its name,
         // with the config's declaration laid over it; then the models it
         // declares that the list does not name.
-        let mut cards: Vec<Model> = models;
+        // A session-only provider can have declarations without an HTTP list.
+        let mut cards = self
+            .get(listing)
+            .await
+            .transpose()
+            .map_err(|r| format!("{}: {}", listing.provider, r.why))?
+            .unwrap_or_default();
         for card in &mut cards {
             card.provider.clone_from(&listing.provider);
             card.kind
@@ -270,9 +272,11 @@ impl Models {
 /// name says otherwise.
 pub(crate) fn kind_of(id: &str) -> &'static str {
     let id = id.to_ascii_lowercase();
+    let name = id.rsplit('/').next().unwrap_or_default();
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
     let has = |words: &[&str]| words.iter().any(|w| id.contains(w));
     match () {
-        _ if has(&["embed"]) => kind::EMBEDDING,
+        _ if has(&["embed"]) || name == "bge-m3" => kind::EMBEDDING,
         _ if has(&[
             "dall-e",
             "gpt-image",
@@ -289,7 +293,17 @@ pub(crate) fn kind_of(id: &str) -> &'static str {
         _ if has(&["whisper", "transcribe"]) => kind::TRANSCRIPTION,
         _ if has(&["tts"]) => kind::SPEECH,
         _ if has(&["sora", "veo", "gemini-omni"]) => kind::VIDEO,
-        _ if has(&["jev", "clef", "span-02", "decision", "systemone"]) => kind::DECISION,
+        _ if has(&[
+            "jev",
+            "clef",
+            "span-02",
+            "subq-snap",
+            "decision",
+            "systemone",
+        ]) =>
+        {
+            kind::DECISION
+        }
         _ => kind::CHAT,
     }
 }
@@ -410,6 +424,49 @@ pub async fn get_gemini(State(models): State<Arc<Models>>, Path(model): Path<Str
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_declared_realtime_model_is_listed_without_an_http_api() {
+        let config = crate::config::Config::parse(
+            r#"
+formats = ["openai-realtime"]
+
+[providers.voice]
+formats = ["openai-realtime"]
+base_url = "wss://voice.example/v1"
+
+[models."voice/production-voice"]
+kind = "realtime"
+display_name = "Realtime Voice"
+
+[plugins.routing]
+listings = false
+"#,
+        )
+        .expect("a realtime configuration");
+        let app = crate::App::new(config).expect("a realtime gateway");
+        let (models, failures) = app.models().await;
+
+        assert!(failures.is_empty());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "production-voice");
+        assert_eq!(models[0]["owned_by"], "voice");
+        assert_eq!(models[0]["kind"], "realtime");
+        assert_eq!(models[0]["display_name"], "Realtime Voice");
+    }
+
+    #[test]
+    fn bge_m3_is_an_embedding_model_with_or_without_a_namespace_and_tag() {
+        for id in [
+            "bge-m3",
+            "BAAI/bge-m3",
+            "bge-m3:latest",
+            "example/bge-m3:q8_0",
+        ] {
+            assert_eq!(kind_of(id), kind::EMBEDDING, "{id}");
+        }
+        assert_eq!(kind_of("BAAI/bge-reranker-v2-m3"), kind::CHAT);
+    }
+
     #[test]
     fn a_models_kind_is_read_from_its_name() {
         let kind = kind_of;
@@ -438,6 +495,8 @@ mod tests {
         assert_eq!(kind("gemini-embedding-001"), "embedding");
         assert_eq!(kind("jev-latest"), "decision");
         assert_eq!(kind("span-02"), "decision");
+        assert_eq!(kind("subq-snap-1.3"), "decision");
+        assert_eq!(kind("subq-savant-1.4"), "chat");
         assert_eq!(kind("gpt-6-luna-decisions"), "decision");
     }
 }

@@ -29,7 +29,9 @@ and what vendors share. The vendors themselves are
   reasoning taken back as `reasoning_content` (`write_reasoning`, a filter
   of a call's input), and `OpenAi`, the dialect of every vendor of OpenAI's
   models, whose limit is `max_completion_tokens`; and `in_responses`, which
-  chats to those models go to Responses.
+  chats to those models go to Responses. With tools, `openai/GPT-5-4`
+  goes to Responses just like `gpt-5.4`. A date in `gpt-5-2025-08-07`
+  does not count as a minor version.
 - `Dialect` and `Dialected`: a vendor's dialect of a spec, laid over the
   spec's format (`respan_gateway_http::dialect`).
 

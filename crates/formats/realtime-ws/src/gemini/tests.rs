@@ -357,6 +357,58 @@ fn every_server_message_is_written_back_as_it_came() {
 }
 
 #[test]
+fn search_grounding_does_not_count_tool_context_as_input() {
+    let applied = Shared::default();
+    let messages = [
+        json!({
+            "serverContent": {
+                "groundingMetadata": { "webSearchQueries": ["weather"] }
+            }
+        }),
+        json!({
+            "serverContent": { "turnComplete": true },
+            "usageMetadata": {
+                "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+                "responseTokenCount": 20
+            }
+        }),
+    ];
+    let events = outputs(&applied, &messages);
+    let usage = events.iter().find_map(|event| match event {
+        Output::Usage(usage) => Some(usage.tokens.input_tokens),
+        _ => None,
+    });
+    assert_eq!(usage, Some(10));
+    let written = heard(&events).expect("written");
+    assert_eq!(written[1]["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(written[1]["usageMetadata"]["toolUsePromptTokenCount"], 150);
+
+    // A following turn without search grounding counts toolUsePromptTokenCount as input again.
+    let second_turn = [
+        json!({ "serverContent": { "interrupted": true } }),
+        json!({
+            "serverContent": { "turnComplete": true },
+            "usageMetadata": {
+                "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+                "responseTokenCount": 20
+            }
+        }),
+    ];
+    let all = outputs(
+        &applied,
+        &[messages.as_slice(), second_turn.as_slice()].concat(),
+    );
+    let inputs: Vec<_> = all
+        .iter()
+        .filter_map(|event| match event {
+            Output::Usage(usage) => Some(usage.tokens.input_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, [10, 160]);
+}
+
+#[test]
 fn the_setup_written_is_the_session_its_completion_says() {
     let applied = Shared::default();
     let events = inputs(&[json!({"setup": {"model": "models/m"}})]).expect("written");
@@ -564,4 +616,14 @@ fn a_close_after_go_away_is_the_session_limit() {
         .expect_err("a failure");
     assert_eq!(fault.code(), "session_limit");
     assert_eq!(fault.get::<CloseCode>().copied(), Some(CloseCode(1001)));
+}
+
+#[test]
+fn audio_of_no_rate_is_16k_audio() {
+    let audio = json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm", "data": "AAEC"}}});
+    let events = inputs(&[serde_json::from_str(SETUP).expect("JSON"), audio]).expect("read");
+    let Input::Audio { audio, .. } = &events[1] else {
+        panic!("{:?}", events[1])
+    };
+    assert_eq!(audio.format, AudioFormat::pcm16(16_000));
 }
