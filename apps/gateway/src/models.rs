@@ -272,9 +272,11 @@ impl Models {
 /// name says otherwise.
 pub(crate) fn kind_of(id: &str) -> &'static str {
     let id = id.to_ascii_lowercase();
+    let name = id.rsplit('/').next().unwrap_or_default();
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
     let has = |words: &[&str]| words.iter().any(|w| id.contains(w));
     match () {
-        _ if has(&["embed"]) => kind::EMBEDDING,
+        _ if has(&["embed"]) || name == "bge-m3" => kind::EMBEDDING,
         _ if has(&[
             "dall-e",
             "gpt-image",
@@ -450,6 +452,19 @@ listings = false
         assert_eq!(models[0]["owned_by"], "voice");
         assert_eq!(models[0]["kind"], "realtime");
         assert_eq!(models[0]["display_name"], "Realtime Voice");
+    }
+
+    #[test]
+    fn bge_m3_is_an_embedding_model_with_or_without_a_namespace_and_tag() {
+        for id in [
+            "bge-m3",
+            "BAAI/bge-m3",
+            "bge-m3:latest",
+            "example/bge-m3:q8_0",
+        ] {
+            assert_eq!(kind_of(id), kind::EMBEDDING, "{id}");
+        }
+        assert_eq!(kind_of("BAAI/bge-reranker-v2-m3"), kind::CHAT);
     }
 
     #[test]
