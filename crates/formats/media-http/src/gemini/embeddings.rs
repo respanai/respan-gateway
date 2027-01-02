@@ -5,7 +5,7 @@
 use super::{field, is_segment, refusal};
 use crate::edge::{bind_provider, embedding_vectors, floats, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
-use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing};
+use respan_gateway_conversation_http::fields::{base64_bytes, invalid, media_type, merge_missing};
 use respan_gateway_conversation_http::gemini::{media_part, method_of};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
 use respan_gateway_http::bytes::Bytes;
@@ -197,7 +197,7 @@ fn part_json(part: &Part) -> Result<Value, Fault> {
                 Err(invalid("input", "has a file at a URL that names no type"))
             }
             MediaSource::Url(uri) => Ok(json!({
-                "fileData": { "mimeType": media.mime_type, "fileUri": uri }
+                "fileData": { "mimeType": media_type(&media.mime_type), "fileUri": uri }
             })),
             _ => Ok(media_part(media)),
         },
@@ -538,6 +538,19 @@ mod tests {
             { "fileData": { "mimeType": "image/*", "fileUri": "https://x.test/i" } },
         ]);
         assert_eq!(body["requests"][0]["content"]["parts"], sent);
+    }
+
+    #[test]
+    fn url_media_types_are_normalized_for_embeddings() {
+        let url = |mime: &str| {
+            part_json(&Part::Media(Media::new(
+                mime,
+                MediaSource::Url("https://x.test/i".into()),
+            )))
+            .expect("part")
+        };
+        assert_eq!(url("IMAGE/JPG")["fileData"]["mimeType"], "image/jpeg");
+        assert_eq!(url("IMAGE/*")["fileData"]["mimeType"], "image/*");
     }
 
     fn check_invalid_batch(answer: Value) {

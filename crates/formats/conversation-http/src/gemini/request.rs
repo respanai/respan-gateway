@@ -471,16 +471,15 @@ fn write_result(content: &[Content], is_error: bool, response: &mut Value) {
 /// `media` as an `inlineData` or `fileData` part. Gemini refuses a wildcard
 /// type, and finds a URL's type itself.
 pub fn media_part(media: &Media) -> Value {
+    let mime = crate::fields::media_type(&media.mime_type);
     match &media.source {
-        MediaSource::Url(uri) if media.mime_type == "image/*" => {
+        MediaSource::Url(uri) if mime == "image/*" => {
             json!({ "fileData": { "fileUri": uri } })
         }
         MediaSource::Url(uri) => {
-            let mime = crate::fields::media_type(&media.mime_type);
             json!({ "fileData": { "mimeType": mime, "fileUri": uri } })
         }
         MediaSource::Bytes(bytes) => {
-            let mime = crate::fields::media_type(&media.mime_type);
             json!({ "inlineData": { "mimeType": mime, "data": STANDARD.encode(bytes) } })
         }
     }

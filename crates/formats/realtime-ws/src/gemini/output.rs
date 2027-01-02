@@ -708,7 +708,10 @@ impl Client {
                     (_, Status::Interrupted) if interrupted_already && self.foreign => {
                         (turn_complete, false)
                     }
-                    (_, Status::Interrupted) if interrupted_already => return Ok(Vec::new()),
+                    (_, Status::Interrupted) if interrupted_already => {
+                        self.search_grounded = false;
+                        return Ok(Vec::new());
+                    }
                     (_, Status::Interrupted) => (interrupted, true),
                     (_, status) => {
                         let mut v = turn_complete;
@@ -728,9 +731,7 @@ impl Client {
                 if let (Some(used), Some(last)) = (self.usage.take(), messages.last_mut()) {
                     put_usage(last, &used, self.search_grounded);
                 }
-                if then {
-                    self.search_grounded = false;
-                }
+                self.search_grounded = false;
                 return Ok(messages);
             }
             Output::Error { cause, message, .. } => {
