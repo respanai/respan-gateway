@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { startMic, type Player } from "./realtime-io";
 
 function mockMic(failAt?: "worklet" | "node" | "source" | "connect") {
@@ -36,6 +36,10 @@ function mockMic(failAt?: "worklet" | "node" | "source" | "connect") {
 }
 
 describe("startMic", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
   it.each(["worklet", "node", "source", "connect"] as const)(
     "releases the microphone when %s setup fails",
     async (stage) => {
@@ -45,11 +49,26 @@ describe("startMic", () => {
 
       expect(stop).toHaveBeenCalledOnce();
       expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:worklet");
-      expect(tap.port.onmessage).toBeNull();
-      if (stage === "source" || stage === "connect") expect(tap.disconnect).toHaveBeenCalledOnce();
-      if (stage === "connect") expect(source.disconnect).toHaveBeenCalledOnce();
+      if (stage === "source" || stage === "connect") {
+        expect(tap.port.onmessage).toBeNull();
+        expect(tap.disconnect).toHaveBeenCalledOnce();
+      } else {
+        expect(tap.disconnect).not.toHaveBeenCalled();
+      }
+      expect(source.disconnect).toHaveBeenCalledTimes(stage === "connect" ? 1 : 0);
     },
   );
+
+  it("preserves the setup failure and disconnects the tap if source cleanup throws", async () => {
+    const { failure, stop, tap, source, player } = mockMic("connect");
+    source.disconnect.mockImplementation(() => { throw new Error("cleanup failed"); });
+
+    await expect(startMic(player, vi.fn(), vi.fn())).rejects.toBe(failure);
+
+    expect(stop).toHaveBeenCalledOnce();
+    expect(tap.port.onmessage).toBeNull();
+    expect(tap.disconnect).toHaveBeenCalledOnce();
+  });
 
   it("keeps recording until the returned microphone is stopped", async () => {
     const { stop, tap, source, player } = mockMic();
@@ -61,10 +80,11 @@ describe("startMic", () => {
     expect(tap.port.onmessage).toBeTypeOf("function");
 
     mic.stop();
+    mic.stop();
     expect(stop).toHaveBeenCalledOnce();
     expect(source.disconnect).toHaveBeenCalledOnce();
     expect(tap.disconnect).toHaveBeenCalledOnce();
     expect(tap.port.onmessage).toBeNull();
-    expect(onLevel).toHaveBeenCalledWith(0);
+    expect(onLevel).toHaveBeenCalledExactlyOnceWith(0);
   });
 });

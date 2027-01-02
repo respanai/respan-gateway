@@ -39,11 +39,23 @@ export async function startMic(
   });
   let tap: AudioWorkletNode | undefined;
   let source: MediaStreamAudioSourceNode | undefined;
+  let released = false;
   const release = () => {
+    if (released) return;
+    released = true;
     stream.getTracks().forEach((t) => t.stop());
     if (tap) tap.port.onmessage = null;
-    source?.disconnect();
-    tap?.disconnect();
+    // Cleanup is best-effort: a failed disconnect must not prevent the other
+    // node from being released or replace the original setup error.
+    for (const node of [source, tap]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // The audio graph may no longer be available.
+      }
+    }
+    source = undefined;
+    tap = undefined;
   };
   try {
     // What the browser applied, which may not be what was asked: without echo
@@ -81,6 +93,7 @@ export async function startMic(
     source.connect(tap);
     return {
       stop() {
+        if (released) return;
         release();
         onLevel(0);
       },
