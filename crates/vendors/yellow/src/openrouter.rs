@@ -15,7 +15,7 @@ use respan_gateway_http::http::Request;
 use respan_gateway_http::http::request::Parts as RequestHead;
 use respan_gateway_http::http::response::Parts as ResponseHead;
 use respan_gateway_http::path::set_path;
-use respan_gateway_media::{image, speech, transcription};
+use respan_gateway_media::{embedding, image, speech, transcription};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions,
 };
@@ -29,6 +29,10 @@ const BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Where its Messages API is: the format adds the `/v1`.
 const MESSAGES_URL: &str = "https://openrouter.ai/api";
+
+/// The request field that is OpenRouter's own, not the gateway's: its
+/// routing among the providers of a model.
+const OWN_FIELDS: &[&str] = &["provider"];
 
 /// Where its decisions are, in alpha: System One's contract, at
 /// `/api/alpha/decisions`.
@@ -48,7 +52,10 @@ pub const VENDOR: Vendor = Vendor {
             &Dialected::new(OpenAiImages, OpenRouterImages),
             Some(BASE_URL),
         ),
-        (&OpenAiEmbeddings, Some(BASE_URL)),
+        (
+            &Dialected::new(OpenAiEmbeddings, OpenRouterEmbeddings),
+            Some(BASE_URL),
+        ),
         (
             &Dialected::new(OpenAiTranscriptions, OpenRouterTranscriptions),
             Some(BASE_URL),
@@ -62,6 +69,19 @@ pub const VENDOR: Vendor = Vendor {
     ],
     ..Vendor::DEFAULT
 };
+
+/// OpenRouter's embeddings, which take its `provider`.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenRouterEmbeddings;
+
+impl Dialect for OpenRouterEmbeddings {
+    type Input = embedding::Input;
+    type Output = embedding::Output;
+
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+}
 
 /// OpenRouter's Chat Completions: a thinking budget, such as Anthropic's
 /// clients send, is its `reasoning.max_tokens`.
@@ -110,6 +130,10 @@ impl Dialect for OpenRouterImages {
     type Input = image::Input;
     type Output = image::Output;
 
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+
     fn inputs(&self) -> Option<Box<dyn Filter<image::Input>>> {
         Some(Box::new(referenced))
     }
@@ -126,9 +150,9 @@ impl Dialect for OpenRouterImages {
 
 /// `input` with its images in `input_references`, and no mask.
 fn referenced(input: &mut image::Input) -> Result<(), Fault> {
+    // WARN: OpenRouter takes no mask; it is dropped.
+    input.mask = None;
     input.native = OpenAiImages::with_fields(&input.native, |fields| {
-        // WARN: OpenRouter takes no mask; it is dropped.
-        fields.shift_remove("mask");
         if !input.images.is_empty() {
             let references = input
                 .images
@@ -185,6 +209,10 @@ impl Dialect for OpenRouterTranscriptions {
     type Input = transcription::Input;
     type Output = transcription::Output;
 
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+
     fn response(&self, _: &Request<Bytes>, head: &mut ResponseHead) -> Option<Rewrite> {
         crate::json_answer(head).then(|| Box::new(timed) as Rewrite)
     }
@@ -221,6 +249,10 @@ impl Dialect for OpenRouterSpeech {
     type Input = speech::Input;
     type Output = speech::Output;
 
+    fn own_fields(&self) -> &'static [&'static str] {
+        OWN_FIELDS
+    }
+
     fn inputs(&self) -> Option<Box<dyn Filter<speech::Input>>> {
         Some(Box::new(in_mp3))
     }
@@ -246,9 +278,8 @@ mod tests {
             "image/png",
             MediaSource::Url("https://a.example/cat.png".into()),
         )];
-        let mask = json!({ "mask": { "image_url": "https://a.example/mask.png" } });
-        input.native =
-            OpenAiImages::with_fields(&input.native, |f| *f = from_value(mask).expect("an object"));
+        let mask = MediaSource::Url("https://a.example/mask.png".into());
+        input.mask = Some(Media::new("image/png", mask));
         referenced(&mut input).expect("taken");
         assert!(input.images.is_empty());
         let fields = OpenAiImages::fields(&input.native);
@@ -256,7 +287,7 @@ mod tests {
             fields["input_references"],
             json!([{ "type": "image_url", "image_url": { "url": "https://a.example/cat.png" } }])
         );
-        assert!(!fields.contains_key("mask"), "a mask is dropped");
+        assert!(input.mask.is_none(), "a mask is dropped");
     }
 
     #[test]
