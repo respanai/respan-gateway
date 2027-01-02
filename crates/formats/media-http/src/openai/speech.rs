@@ -3,10 +3,10 @@
 
 use super::{
     Fields, Form, as_usage_extras, b64, event_json, invalid, json_bytes, merge_missing, missing,
-    post_to, read_usage, respond_client, sends, set, sse_event, streams, take_number, take_string,
-    unb64, unreadable, usage_extras, write_usage,
+    post_to, read_usage, respond_client, sends, sent_fields, set, sse_event, streams, take_count,
+    take_number, take_string, unb64, unreadable, usage_extras, write_usage,
 };
-use crate::edge::{bind_provider, ended_events};
+use crate::edge::{bind_provider, ended_events, require_audio};
 use futures::{Sink, ready};
 use respan_gateway_conversation::Usage;
 use respan_gateway_core::Provider;
@@ -37,7 +37,9 @@ const SPEECH: &str = "/audio/speech";
 /// `speech.audio.delta`, and the usage of its `speech.audio.done`, failing
 /// `truncated` without one. A client is answered in the framing it asked
 /// for: the audio's bytes, labelled as their first bytes say, else as its
-/// `response_format` names, or a stream of events.
+/// `response_format` names, or a stream of events. Raw audio that ends
+/// without any audio in it is not answered as an empty success: it fails
+/// `upstream`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenAiSpeech;
 
@@ -79,10 +81,11 @@ impl Format<ProviderIo, Output, Input> for OpenAiSpeech {
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
         let stream = streams(&io, &[SPEECH], asks_events);
+        let owned = io.owns("provider");
         Ok(bind_provider(
             io,
             NAME,
-            move |head, input| post(head, input, stream),
+            move |head, input| post(head, input, stream, owned),
             |head, _| Some(read_response(head)),
         ))
     }
@@ -108,6 +111,7 @@ fn decode_request(_: &RequestHead, form: &Form) -> Result<Input, Fault> {
     input.instructions = take_string(&mut map, "instructions")?;
     input.speed = take_number(&mut map, "speed")?;
     input.audio_format = take_string(&mut map, "response_format")?;
+    input.sample_rate = take_count(&mut map, "sample_rate")?;
     map.remove("stream_format");
     input.native = Native::json::<Key>(map);
     Ok(input)
@@ -120,6 +124,7 @@ fn post(
     head: &mut RequestHead,
     input: &Input,
     stream: bool,
+    owned: bool,
 ) -> Result<Box<dyn Encoder<Input>>, Fault> {
     post_to(head, SPEECH, "application/json")?;
     let mut v = Map::new();
@@ -130,7 +135,8 @@ fn post(
     let format = input.audio_format.as_deref().unwrap_or("mp3");
     v.insert("response_format".into(), format.into());
     set(&mut v, "speed", input.speed);
-    merge_missing(&mut v, input.native.fields::<Key>());
+    set(&mut v, "sample_rate", input.sample_rate);
+    merge_missing(&mut v, &sent_fields(input.native.fields::<Key>(), owned));
     if stream {
         v.insert("stream_format".into(), "sse".into());
     }
@@ -141,7 +147,10 @@ fn post(
 /// audio's bytes, a chunk per frame as it comes.
 fn read_response(head: &http::response::Parts) -> Box<dyn Decoder<Output>> {
     if content::is_stream(head) {
-        return ended_events(stream_event);
+        return ended_events(require_audio(
+            stream_event,
+            "OpenAI's speech stream holds no audio",
+        ));
     }
     Box::new(|bytes: Bytes, out: &mut Vec<Output>| {
         out.push(Output::Audio(bytes));
@@ -188,6 +197,7 @@ fn respond(reply: Reply, asked: &Map<String, Value>) -> EventSink<Output> {
         unopened: Some((reply, head, named)),
         queued: VecDeque::new(),
         sink: None,
+        heard: false,
     })
 }
 
@@ -210,11 +220,14 @@ fn heard_type(named: &str, bytes: &[u8]) -> Option<&'static str> {
 
 /// A response of raw audio whose head waits for its first audio, to be
 /// labelled as [`heard_type`] says, else as the client `named` it. What
-/// comes before is queued; a response with none is labelled as named.
+/// comes before is queued; a response that ends with no audio at all fails
+/// `upstream`, not as a success of no bytes.
 struct Labelled {
     unopened: Option<(Reply, http::response::Parts, &'static str)>,
     queued: VecDeque<Result<Output, Fault>>,
     sink: Option<EventSink<Output>>,
+    /// Whether any audio has come.
+    heard: bool,
 }
 
 impl Labelled {
@@ -257,7 +270,10 @@ impl Sink<Result<Output, Fault>> for Labelled {
     fn start_send(self: Pin<&mut Self>, item: Result<Output, Fault>) -> Result<(), Fault> {
         let this = self.get_mut();
         match &item {
-            Ok(Output::Audio(bytes)) if !bytes.is_empty() => this.open(Some(bytes)),
+            Ok(Output::Audio(bytes)) if !bytes.is_empty() => {
+                this.heard = true;
+                this.open(Some(bytes));
+            }
             Ok(_) => {}
             Err(_) => this.open(None),
         }
@@ -276,6 +292,14 @@ impl Sink<Result<Output, Fault>> for Labelled {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Fault>> {
         let this = self.get_mut();
+        // Still unopened with no audio heard: the stream ended empty. Fail it
+        // as an error that arrived before any audio would, not as a 200 of
+        // no bytes.
+        if this.unopened.is_some() && !this.heard {
+            this.open(None);
+            this.queued
+                .push_back(Err(Fault::upstream("the provider's speech holds no audio")));
+        }
         this.open(None);
         ready!(this.poll_send(cx))?;
         match &mut this.sink {
@@ -356,5 +380,182 @@ impl Encoder<Output> for StreamEncoder {
 
     fn end(&mut self, end: Result<(), Fault>, frames: &mut Vec<Bytes>) -> Result<(), Fault> {
         crate::edge::frame(frames, |out| self.end_into(&end, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Natives;
+    use serde_json::json;
+
+    fn streamed() -> Box<dyn Decoder<Output>> {
+        let head = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(())
+            .expect("response")
+            .into_parts()
+            .0;
+        read_response(&head)
+    }
+
+    #[test]
+    fn a_speech_stream_stops_at_its_done_event() {
+        let stream = concat!(
+            "data: {\"type\":\"speech.audio.delta\",\"audio\":\"aGk=\"}\n\n",
+            "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}\n\n",
+            "data: {\"error\":{\"message\":\"after completion\"}}\n\n",
+        );
+        for cut in 0..=stream.len() {
+            let mut decoder = streamed();
+            let mut events = Vec::new();
+            for part in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                decoder
+                    .decode(Bytes::copy_from_slice(part), &mut events)
+                    .unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+            }
+            assert!(decoder.done(), "cut at {cut}");
+            decoder.end(Ok(()), &mut events).expect("complete");
+            assert_eq!(
+                events,
+                [
+                    Output::Audio(Bytes::from_static(b"hi")),
+                    Output::Usage(Usage::new(2, 3)),
+                ],
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_speech_stream_without_its_done_event_still_fails() {
+        let mut decoder = streamed();
+        let mut events = Vec::new();
+        decoder
+            .decode(
+                Bytes::from_static(
+                    b"data: {\"type\":\"speech.audio.delta\",\"audio\":\"aGk=\"}\n\n",
+                ),
+                &mut events,
+            )
+            .expect("audio");
+        assert!(!decoder.done());
+        let error = decoder.end(Ok(()), &mut events).expect_err("truncated");
+        assert_eq!(error.code(), "truncated");
+
+        let mut decoder = streamed();
+        let error = decoder
+            .decode(
+                Bytes::from_static(b"data: {\"error\":{\"message\":\"before completion\"}}\n\n"),
+                &mut Vec::new(),
+            )
+            .expect_err("provider error");
+        assert_eq!(error.message(), "before completion");
+        assert!(!decoder.done());
+    }
+    #[test]
+    fn a_sample_rate_is_the_kinds_and_written_back() {
+        let body = serde_json::json!({"input": "hi", "voice": "alloy", "sample_rate": 16000});
+        let head = http::Request::post(SPEECH).body(()).unwrap_or_default();
+        let (head, raw) = (head.into_parts().0, Bytes::from(body.to_string()));
+        let form = Form {
+            headers: &head.headers,
+            raw: &raw,
+            original: None,
+        };
+        let mut input = decode_request(&head, &form).expect("a request");
+        assert_eq!(input.sample_rate, Some(16000));
+        assert!(input.native.fields::<Key>().is_empty());
+        let mut head = head;
+        let mut out = Vec::new();
+        post(&mut head, &input, false, false)
+            .expect("a call")
+            .encode(&input, &mut out)
+            .expect("a body");
+        let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+        assert_eq!(sent["sample_rate"], 16000);
+        input.sample_rate = None;
+        out.clear();
+        post(&mut head, &input, false, false)
+            .expect("a call")
+            .encode(&input, &mut out)
+            .expect("a body");
+        let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+        assert!(sent.get("sample_rate").is_none());
+    }
+
+    #[test]
+    fn a_call_does_not_carry_the_clients_provider_field_on() {
+        let mut input = Input::new("hi");
+        input.native = OpenAiSpeech::with_fields(&Native::default(), |f| {
+            f.insert(
+                "provider".into(),
+                json!({ "options": { "minimax": { "pitch": 3 } } }),
+            );
+            f.insert("user".into(), "u".into());
+        });
+        for carried in [false, true] {
+            let mut head = http::Request::new(()).into_parts().0;
+            let mut out = Vec::new();
+            let mut call = post(&mut head, &input, false, carried).expect("a call");
+            call.encode(&input, &mut out).expect("a body");
+            let sent: Value = serde_json::from_slice(&out.concat()).expect("JSON");
+            assert_eq!(sent.get("provider").is_some(), carried);
+            assert_eq!(sent["user"], "u");
+        }
+    }
+
+    #[test]
+    fn an_sse_speech_stream_that_ends_without_audio_is_refused() {
+        let mut decoder = streamed();
+        let mut out = Vec::new();
+        let done = "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":2,\"output_tokens\":0,\"total_tokens\":2}}\n\n";
+        let fault = decoder
+            .decode(Bytes::from_static(done.as_bytes()), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out))
+            .expect_err("empty sse stream");
+        assert!(fault.is(respan_gateway_core::FaultKind::Provider));
+        assert_eq!(fault.message(), "OpenAI's speech stream holds no audio");
+    }
+
+    #[tokio::test]
+    async fn a_raw_speech_response_that_ends_without_audio_is_refused() {
+        use futures::SinkExt;
+
+        let body = json!({"model": "gpt-4o-mini-tts", "input": "hi"});
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/speech")
+            .header("content-type", "application/json")
+            .body(respan_gateway_http::Body::full(Bytes::from(
+                body.to_string(),
+            )))
+            .expect("request");
+        let (io, answer) = ClientIo::accept(req, 1024);
+        let (opening, mut sink) = OpenAiSpeech.bind(io).expect("bound");
+        assert!(opening.await.is_ok());
+        let writer = tokio::spawn(async move {
+            let mut usage =
+                respan_gateway_core::EventStream::single(Output::Usage(Usage::new(1, 0)));
+            sink.prepare(&mut usage).expect("prepared");
+            sink.send(Ok(Output::Usage(Usage::new(1, 0))))
+                .await
+                .expect("usage sent");
+            sink.close().await
+        });
+        let (response, done) = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+            .await
+            .expect("answer timed out")
+            .expect("response");
+        let status = response.status();
+        let bytes = respan_gateway_http::http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        let _ = done.await;
+        let _ = writer.await.expect("writer task");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, http::StatusCode::BAD_GATEWAY, "{text}");
+        assert!(text.contains("no audio"), "{text}");
     }
 }
