@@ -3,7 +3,7 @@
 
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use respan_gateway_conversation_http::fields::base64_bytes;
+use respan_gateway_conversation_http::fields::{base64_bytes, media_type};
 use respan_gateway_conversation_http::gemini::GeminiGenerate;
 use respan_gateway_http::KeyIn;
 
@@ -308,12 +308,13 @@ fn evidence_of(state: &State) -> Result<Value, Fault> {
                 let block = match part {
                     Part::Text(text) => json!({"type": "text", "text": text}),
                     Part::Media(media) => {
-                        if !has_concrete_mime(&media.mime_type) {
+                        let mime = media_type(&media.mime_type);
+                        if !has_concrete_mime(&mime) {
                             return Err(Fault::bad_request(format!(
                                 "{GEMINI} takes media only with a concrete mime type"
                             )));
                         }
-                        let kind = block_type(&media.mime_type);
+                        let kind = block_type(&mime);
                         let mut v = Map::new();
                         v.insert("type".into(), kind.into());
                         match &media.source {
@@ -324,7 +325,7 @@ fn evidence_of(state: &State) -> Result<Value, Fault> {
                                 v.insert("uri".into(), uri.clone().into());
                             }
                         }
-                        v.insert("mime_type".into(), media.mime_type.clone().into());
+                        v.insert("mime_type".into(), mime.into());
                         merge_missing(&mut v, media.native.fields::<Key>());
                         Value::Object(v)
                     }
@@ -643,6 +644,16 @@ mod tests {
                 {"type": "audio", "data": "aGk=", "mime_type": "audio/wav"},
             ])
         );
+        for mime in ["IMAGE/JPG", "image/jpg"] {
+            let state = State::Parts(vec![Part::Media(Media::new(
+                mime,
+                MediaSource::Bytes(Bytes::from_static(b"hi")),
+            ))]);
+            assert_eq!(
+                evidence_of(&state).expect("call")[0]["mime_type"],
+                "image/jpeg"
+            );
+        }
         // Remote file_url with a concrete mime_type succeeds.
         assert_eq!(
             sent_from_openai(user(json!([file_url(

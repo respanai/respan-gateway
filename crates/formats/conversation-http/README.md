@@ -134,7 +134,10 @@ an assistant's consecutive messages, function calls and reasoning items are one
 assistant message, and consecutive function call outputs are one user message
 of results. A response's output text, function calls and reasoning (its
 summary) are the kind's blocks, and its status and `incomplete_details` the
-finish. A stream is written as the documented sequence (`response.created`,
+finish. If a stream opens a text part but sends its text only in
+`response.output_item.done`, the decoder reads it there. It does not repeat
+text already streamed for that part. A stream is written as the documented
+sequence (`response.created`,
 `response.in_progress`, each item's `output_item.added`, content part, delta and
 `done` events, then `response.completed` or `response.incomplete` with the
 response whole), one item at a time, with the ids, `output_index`,
@@ -161,7 +164,10 @@ OpenAI's choosing) and the items they make (but the gateway's own calls,
 [below](#calls-the-gateway-ran)), refusals, and annotations. A
 relay in this format sends them back. Namespaces of function tools are
 flattened to `{namespace}__{name}` for other formats and rebuilt for Responses,
-returning calls of those functions with `{name, namespace}`. A function tool's `strict` is the kind's,
+returning calls of those functions with `{name, namespace}`. If names collide,
+a top-level tool takes precedence, then the longest namespace. A Responses
+relay keeps the original tool list in that case, so neither tool is lost.
+A function tool's `strict` is the kind's,
 as Chat Completions and Anthropic say it too: a tool that does not say it
 keeps the Responses default, and a tool another format sent is written with
 `strict: false`. So is a JSON schema's `strict`, which Chat Completions says

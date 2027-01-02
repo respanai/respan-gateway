@@ -39,7 +39,7 @@ use base64::engine::general_purpose::STANDARD;
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::Schema;
 use respan_gateway_conversation_http::fields::{
-    self, base64_bytes, merge_missing, rest_of, set, unix_now,
+    self, base64_bytes, media_type, merge_missing, rest_of, set, unix_now,
 };
 use respan_gateway_conversation_http::openai::OpenAiChat;
 use respan_gateway_core::{Connection, ErrorCode, EventSink, Fault, Native};
@@ -150,7 +150,7 @@ fn parse_fields(headers: &HeaderMap, raw: &Bytes) -> Result<Fields, Fault> {
 fn mime_of(content_type: Option<&str>, filename: &str, content: &[u8]) -> String {
     let said = content_type
         .and_then(|c| c.split(';').next())
-        .map(|c| c.trim().to_ascii_lowercase())
+        .map(media_type)
         .filter(|c| !c.is_empty() && c != "application/octet-stream");
     let extension = filename
         .rsplit_once('.')
@@ -215,7 +215,8 @@ pub(crate) fn file_name(media: &Media, stem: &str) -> String {
     if let Some(name) = &media.name {
         return name.clone();
     }
-    let found = MIME.iter().find(|(_, m)| *m == media.mime_type);
+    let mime = media_type(&media.mime_type);
+    let found = MIME.iter().find(|(_, m)| *m == mime);
     format!("{stem}.{}", found.map_or("bin", |(ext, _)| ext))
 }
 
@@ -497,6 +498,15 @@ mod tests {
         assert_eq!(mime_of(None, "upload", png), "image/png");
         assert_eq!(mime_of(None, "upload", b"RIFF\0\0\0\0WAVEfmt"), "audio/wav");
         assert_eq!(mime_of(None, "x", b"?"), "application/octet-stream");
+        assert_eq!(mime_of(Some("IMAGE/JPG"), "upload", png), "image/jpeg");
+    }
+
+    #[test]
+    fn a_jpg_without_a_name_is_named_as_a_jpeg() {
+        let jpg = Media::new("image/jpg", MediaSource::Bytes(Bytes::from_static(b"\xFF")));
+        assert_eq!(file_name(&jpg, "image"), "image.jpg");
+        let upper = Media::new("IMAGE/PNG", MediaSource::Bytes(Bytes::from_static(b"\x89")));
+        assert_eq!(file_name(&upper, "image"), "image.png");
     }
 
     #[test]

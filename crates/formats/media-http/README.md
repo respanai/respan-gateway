@@ -54,10 +54,12 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   `text/plain`; a client that asked for text a provider gave as JSON gets
   the transcript's text, or SubRip or WebVTT of its segments. Generated
   WebVTT cues escape `&`, `<` and `>` so players display the transcript literally.
-- Speech defaults to `mp3` when no `response_format` is given. For raw audio,
-  `openai-speech` reads up to 12 bytes across chunks to identify WAV, MP3,
-  FLAC or AAC, falling back to the requested format. PCM is relayed from
-  the first non-empty chunk without inspecting its bytes.
+- Audio is relayed chunk by chunk as it comes, the provider read no faster
+  than the client takes it. Speech defaults to `mp3` when no
+  `response_format` is given. For raw audio, `openai-speech` reads up to 12
+  bytes across chunks to identify WAV, MP3, FLAC or AAC, falling back to the
+  requested format. PCM is relayed from the first non-empty chunk without
+  inspecting its bytes.
 - A video's content is labelled by its variant: `video/mp4`, `image/webp` for
   a thumbnail, `image/jpeg` for a spritesheet.
 - A video's `seconds` is a string in OpenAI's API, as it is written; a
@@ -77,7 +79,8 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   or more for a list relayed as written), each at its own `index`, in any
   order; a count that differs, an index twice or one past the inputs is a
   provider fault. Vectors in the same answer must have the same number of
-  components after decoding.
+  components after decoding. Empty vectors, as a JSON array or base64,
+  are refused as provider faults.
 - An embedding vector with a non-finite component, including a JSON number
   outside the range of `f32`, is refused as an unreadable provider response
   instead of being rewritten with JSON `null` components.
@@ -450,8 +453,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   item's native fields, such as `title`, go in its request; the `input_type`
   is each request's `taskType` (`query` is `RETRIEVAL_QUERY`, `document`
   `RETRIEVAL_DOCUMENT`, with `classification` and `clustering`).
-- An answer must hold one vector for each request; another count is a
-  provider fault.
+- An answer must hold one non-empty numeric vector per request. Vectors
+  must have equal lengths when the requests share an output size or all
+  use the default.
 - Usage is `usageMetadata`'s `promptTokenCount`, which Gemini reports for
   some models only (not `gemini-embedding-001`); its OpenAI-compatible
   endpoint reports none. `promptTokenDetails` are the input tokens of each
@@ -486,8 +490,8 @@ only, its key a Bedrock API key as a bearer token.
 - Titan Text (`amazon.titan-embed-text-*`) and Titan Multimodal's texts
   (`amazon.titan-embed-image-v1`) embed one text per call, so a request of
   several is refused, 400; v2 and Multimodal take `dimensions`.
-- An answer must hold one vector for each text; another count is a
-  provider fault.
+- An answer must hold one non-empty numeric vector per text. All vectors
+  in a batch must have equal lengths.
 - Usage is the input tokens Bedrock counts: Titan's `inputTextTokenCount`,
   else the `x-amzn-bedrock-input-token-count` header.
 - Token ids, parts and a `dimensions` the model takes none of are refused,

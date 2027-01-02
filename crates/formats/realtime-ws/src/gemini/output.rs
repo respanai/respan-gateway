@@ -55,6 +55,8 @@ pub(super) struct Provider {
     /// Whether the model answers the user's turn, in a transcription,
     /// whose answer is dropped.
     answered: bool,
+    /// Whether the current response used Google Search or Maps grounding.
+    search_grounded: bool,
     /// Whether the provider announced the end of the session (`goAway`).
     going_away: bool,
 }
@@ -68,6 +70,7 @@ impl Provider {
             told: false,
             heard: String::new(),
             answered: false,
+            search_grounded: false,
             going_away: false,
         }
     }
@@ -81,7 +84,8 @@ impl Provider {
         self.going_away |= v.get("goAway").is_some();
         // A model that only transcribes ends its generation, never a turn.
         let generated = v["serverContent"]["generationComplete"] == true;
-        let used = usage(&mut v);
+        self.search_grounded |= search_grounded(&v);
+        let used = usage(&mut v, self.search_grounded);
         let mut events = Vec::new();
         let shared = self.shared.clone();
         let mut said = Vec::new();
@@ -91,6 +95,15 @@ impl Provider {
             said.push(Output::ResponseStart { native });
         }
         said.extend(used.map(Output::Usage));
+        let ended = events
+            .iter()
+            .any(|event| matches!(event, Output::ResponseDone { .. }))
+            || v["serverContent"]["turnComplete"] == true
+            || v["serverContent"]["interrupted"] == true
+            || generated;
+        if ended {
+            self.search_grounded = false;
+        }
         let rest = v.as_object().filter(|rest| !rest.is_empty());
         match events
             .iter_mut()
@@ -434,7 +447,7 @@ fn reason(status: &Status) -> Option<&str> {
 
 /// The usage `v` reports, its counts above zero taken; the rest of its
 /// `usageMetadata` stays, if empty, as the message's.
-fn usage(v: &mut Value) -> Option<Usage> {
+fn usage(v: &mut Value, search_grounded: bool) -> Option<Usage> {
     let metadata = v.get_mut("usageMetadata")?.as_object_mut()?;
     let mut taken = |key: &str| match metadata.get(key).and_then(count) {
         Some(n) => {
@@ -450,12 +463,33 @@ fn usage(v: &mut Value) -> Option<Usage> {
     let tool_use = metadata
         .get("toolUsePromptTokenCount")
         .and_then(Value::as_u64);
-    used.tokens.input_tokens = prompt + tool_use.unwrap_or(0);
+    used.tokens.input_tokens = prompt
+        + if search_grounded {
+            0
+        } else {
+            tool_use.unwrap_or(0)
+        };
     used.tokens.output_tokens = response + thoughts;
     used.tokens.reasoning_tokens = thoughts;
     used.input_audio_tokens = audio(metadata.get_mut("promptTokensDetails"));
     used.output_audio_tokens = audio(metadata.get_mut("responseTokensDetails"));
     Some(used)
+}
+
+/// Whether `metadata` describes Google Search or Maps grounding.
+fn has_search_grounding(metadata: &Value) -> bool {
+    metadata["webSearchQueries"]
+        .as_array()
+        .is_some_and(|queries| !queries.is_empty())
+        || metadata["groundingChunks"]
+            .as_array()
+            .is_some_and(|chunks| chunks.iter().any(|chunk| chunk["maps"].is_object()))
+}
+
+/// Whether Gemini's grounding metadata describes Google Search or Maps.
+fn search_grounded(v: &Value) -> bool {
+    has_search_grounding(&v["groundingMetadata"])
+        || has_search_grounding(&v["serverContent"]["groundingMetadata"])
 }
 
 /// The count of the `AUDIO` entry of `details`, taken.
@@ -475,7 +509,7 @@ fn audio(details: Option<&mut Value>) -> u64 {
 
 /// Write `used` in `v`'s `usageMetadata`: each count above zero, over what
 /// the message kept.
-fn put_usage(v: &mut Value, used: &Usage) {
+fn put_usage(v: &mut Value, used: &Usage, search_grounded: bool) {
     let at = |key| ["usageMetadata", key];
     let tool_use = v["usageMetadata"]["toolUsePromptTokenCount"]
         .as_u64()
@@ -484,7 +518,9 @@ fn put_usage(v: &mut Value, used: &Usage) {
     let counts = [
         (
             "promptTokenCount",
-            tokens.input_tokens.saturating_sub(tool_use),
+            tokens
+                .input_tokens
+                .saturating_sub(if search_grounded { 0 } else { tool_use }),
         ),
         (
             "responseTokenCount",
@@ -536,6 +572,8 @@ pub(super) struct Client {
     heard: bool,
     /// Whether a response is being written, which its reader reads.
     answering: Answering,
+    /// Whether the current response used Google Search or Maps grounding.
+    search_grounded: bool,
     /// The model's audio as 24 kHz PCM.
     convert: Convert,
 }
@@ -550,6 +588,7 @@ impl Client {
             foreign: false,
             heard: false,
             answering,
+            search_grounded: false,
             convert: Convert::default(),
         }
     }
@@ -681,12 +720,16 @@ impl Client {
                 };
                 let mut v = v;
                 merge(&mut v, native.fields::<Key>());
+                self.search_grounded |= search_grounded(&v);
                 let mut messages = vec![v];
                 if then && self.foreign {
                     messages.push(content("turnComplete", true.into()));
                 }
                 if let (Some(used), Some(last)) = (self.usage.take(), messages.last_mut()) {
-                    put_usage(last, &used);
+                    put_usage(last, &used, self.search_grounded);
+                }
+                if then {
+                    self.search_grounded = false;
                 }
                 return Ok(messages);
             }
@@ -709,8 +752,15 @@ impl Client {
         };
         let mut v = v;
         merge(&mut v, native.fields::<Key>());
+        self.search_grounded |= search_grounded(&v);
         if let Some(used) = self.usage.take() {
-            put_usage(&mut v, &used);
+            put_usage(&mut v, &used, self.search_grounded);
+        }
+        if v["serverContent"]["turnComplete"] == true
+            || v["serverContent"]["interrupted"] == true
+            || v["serverContent"]["generationComplete"] == true
+        {
+            self.search_grounded = false;
         }
         Ok(vec![v])
     }

@@ -6,7 +6,7 @@ use super::{
     post_to, read_usage, respond_client, sends, sent_fields, set, sse_event, streams, take_count,
     take_number, take_string, unb64, unreadable, usage_extras, write_usage,
 };
-use crate::edge::{bind_provider, ended_events};
+use crate::edge::{bind_provider, ended_events, require_audio};
 use futures::{Sink, ready};
 use respan_gateway_conversation::Usage;
 use respan_gateway_core::Provider;
@@ -38,7 +38,9 @@ const SPEECH: &str = "/audio/speech";
 /// `speech.audio.delta`, and the usage of its `speech.audio.done`, failing
 /// `truncated` without one. A client is answered in the framing it asked
 /// for: the audio's bytes, labelled as their first bytes say, else as its
-/// `response_format` names, or a stream of events.
+/// `response_format` names, or a stream of events. Raw audio that ends
+/// without any audio in it is not answered as an empty success: it fails
+/// `upstream`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenAiSpeech;
 
@@ -146,7 +148,10 @@ fn post(
 /// audio's bytes, a chunk per frame as it comes.
 fn read_response(head: &http::response::Parts) -> Box<dyn Decoder<Output>> {
     if content::is_stream(head) {
-        return ended_events(stream_event);
+        return ended_events(require_audio(
+            stream_event,
+            "OpenAI's speech stream holds no audio",
+        ));
     }
     Box::new(|bytes: Bytes, out: &mut Vec<Output>| {
         out.push(Output::Audio(bytes));
@@ -194,6 +199,7 @@ fn respond(reply: Reply, asked: &Map<String, Value>) -> EventSink<Output> {
         prefix: BytesMut::new(),
         queued: VecDeque::new(),
         sink: None,
+        heard: false,
     })
 }
 
@@ -223,12 +229,15 @@ fn hear_prefix(prefix: &mut BytesMut, bytes: &[u8]) -> bool {
 
 /// A response of raw audio whose head waits for enough audio to identify it,
 /// else uses the client `named` type. What comes before is queued; a response
-/// with none is labelled as named.
+/// that ends with no audio at all fails `upstream`, not as a success of no
+/// bytes.
 struct Labelled {
     unopened: Option<(Reply, http::response::Parts, &'static str)>,
     prefix: BytesMut,
     queued: VecDeque<Result<Output, Fault>>,
     sink: Option<EventSink<Output>>,
+    /// Whether any audio has come.
+    heard: bool,
 }
 
 impl Labelled {
@@ -249,7 +258,7 @@ impl Labelled {
         if *named == "audio/pcm" {
             self.open(None);
         } else if hear_prefix(&mut self.prefix, bytes) {
-            let prefix = self.prefix.clone();
+            let prefix = std::mem::take(&mut self.prefix);
             self.open(Some(&prefix));
         }
     }
@@ -284,9 +293,15 @@ impl Sink<Result<Output, Fault>> for Labelled {
     fn start_send(self: Pin<&mut Self>, item: Result<Output, Fault>) -> Result<(), Fault> {
         let this = self.get_mut();
         match &item {
-            Ok(Output::Audio(bytes)) if !bytes.is_empty() => this.hear(bytes),
+            Ok(Output::Audio(bytes)) if !bytes.is_empty() => {
+                this.heard = true;
+                this.hear(bytes);
+            }
             Ok(_) => {}
-            Err(_) => this.open(None),
+            Err(_) => {
+                let prefix = std::mem::take(&mut this.prefix);
+                this.open((!prefix.is_empty()).then_some(prefix.as_ref()));
+            }
         }
         this.queued.push_back(item);
         Ok(())
@@ -303,8 +318,16 @@ impl Sink<Result<Output, Fault>> for Labelled {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Fault>> {
         let this = self.get_mut();
+        // Still unopened with no audio heard: the stream ended empty. Fail it
+        // as an error that arrived before any audio would, not as a 200 of
+        // no bytes.
+        if this.unopened.is_some() && !this.heard {
+            this.open(None);
+            this.queued
+                .push_back(Err(Fault::upstream("the provider's speech holds no audio")));
+        }
         if this.unopened.is_some() {
-            let prefix = this.prefix.clone();
+            let prefix = std::mem::take(&mut this.prefix);
             this.open((!prefix.is_empty()).then_some(prefix.as_ref()));
         }
         ready!(this.poll_send(cx))?;
@@ -456,6 +479,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn raw_speech_sniffs_a_short_stream_on_close() {
+        use futures::{SinkExt, StreamExt};
+        use respan_gateway_core::EventStream;
+        use respan_gateway_http::Body;
+
+        let request = http::Request::post("/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::full(
+                json!({"input":"hi","response_format":"mp3"}).to_string(),
+            ))
+            .expect("request");
+        let (io, answer) = ClientIo::accept(request, 1024);
+        let (incoming, mut sink) = OpenAiSpeech.bind(io).expect("bind");
+        incoming.await.expect("input");
+        let writer = tokio::spawn(async move {
+            sink.prepare(&mut EventStream::empty()).expect("prepare");
+            sink.send(Ok(Output::Audio(Bytes::from_static(b"fLaC"))))
+                .await
+                .expect("send");
+            sink.close().await.expect("close");
+        });
+        let (mut response, _completion) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), answer)
+                .await
+                .expect("response timeout")
+                .expect("response");
+        assert_eq!(response.headers()["content-type"], "audio/flac");
+        let chunk = response
+            .body_mut()
+            .next()
+            .await
+            .expect("chunk")
+            .expect("audio");
+        assert_eq!(chunk, "fLaC");
+        writer.await.expect("writer");
+    }
+
     #[test]
     fn a_speech_stream_stops_at_its_done_event() {
         let stream = concat!(
@@ -560,5 +621,59 @@ mod tests {
             assert_eq!(sent.get("provider").is_some(), carried);
             assert_eq!(sent["user"], "u");
         }
+    }
+
+    #[test]
+    fn an_sse_speech_stream_that_ends_without_audio_is_refused() {
+        let mut decoder = streamed();
+        let mut out = Vec::new();
+        let done = "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":2,\"output_tokens\":0,\"total_tokens\":2}}\n\n";
+        let fault = decoder
+            .decode(Bytes::from_static(done.as_bytes()), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out))
+            .expect_err("empty sse stream");
+        assert!(fault.is(respan_gateway_core::FaultKind::Provider));
+        assert_eq!(fault.message(), "OpenAI's speech stream holds no audio");
+    }
+
+    #[tokio::test]
+    async fn a_raw_speech_response_that_ends_without_audio_is_refused() {
+        use futures::SinkExt;
+
+        let body = json!({"model": "gpt-4o-mini-tts", "input": "hi"});
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/speech")
+            .header("content-type", "application/json")
+            .body(respan_gateway_http::Body::full(Bytes::from(
+                body.to_string(),
+            )))
+            .expect("request");
+        let (io, answer) = ClientIo::accept(req, 1024);
+        let (opening, mut sink) = OpenAiSpeech.bind(io).expect("bound");
+        assert!(opening.await.is_ok());
+        let writer = tokio::spawn(async move {
+            let mut usage =
+                respan_gateway_core::EventStream::single(Output::Usage(Usage::new(1, 0)));
+            sink.prepare(&mut usage).expect("prepared");
+            sink.send(Ok(Output::Usage(Usage::new(1, 0))))
+                .await
+                .expect("usage sent");
+            sink.close().await
+        });
+        let (response, done) = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+            .await
+            .expect("answer timed out")
+            .expect("response");
+        let status = response.status();
+        let bytes = respan_gateway_http::http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        let _ = done.await;
+        let _ = writer.await.expect("writer task");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, http::StatusCode::BAD_GATEWAY, "{text}");
+        assert!(text.contains("no audio"), "{text}");
     }
 }

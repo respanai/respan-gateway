@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use super::decode::Chunk;
 use super::request::is_synthetic;
-use super::{BLOCKED, FINISH, GeminiGenerate, SIGNATURE, USAGE, usage_body};
+use super::{
+    BLOCKED, FINISH, GeminiGenerate, SIGNATURE, USAGE, search_grounded, usage_body_grounded,
+};
 
 /// Writes the SSE frames of `inner` as the elements of one JSON array, which
 /// is how Gemini streams without `alt=sse`.
@@ -124,6 +126,16 @@ impl ResponseFields {
         true
     }
 
+    fn grounded(&self, start: Option<&Start>) -> bool {
+        let obj = |m: &Map<String, Value>| search_grounded(&Value::Object(m.clone()));
+        obj(&self.candidate)
+            || self.more.iter().any(search_grounded)
+            || obj(&self.top)
+            || start
+                .and_then(|s| GeminiGenerate::value(&s.native))
+                .is_some_and(search_grounded)
+    }
+
     /// The response of `parts` and the rest.
     pub(super) fn finish(
         self,
@@ -133,6 +145,7 @@ impl ResponseFields {
         usage: &Usage,
     ) -> Result<Value, Fault> {
         let reason = reason_of(finish)?;
+        let grounded = self.grounded(start);
         let mut body = Map::new();
         body.extend(own_fields::<GeminiGenerate>(start));
         let blocked = reason == BLOCKED;
@@ -149,7 +162,7 @@ impl ResponseFields {
             candidates.extend(self.more);
             body.insert("candidates".into(), candidates.into());
         }
-        if let Some(usage) = usage_body(usage, &self.usage) {
+        if let Some(usage) = usage_body_grounded(usage, &self.usage, grounded) {
             body.insert("usageMetadata".into(), usage);
         }
         let (id, model) = start
@@ -232,6 +245,7 @@ impl EventStream {
         let mut candidate = Map::new();
         candidate.insert("content".into(), json!({ "role": "model", "parts": parts }));
         candidate.insert("index".into(), 0.into());
+        let grounded = last.is_some() && self.fields.grounded(self.start.as_ref());
         let mut blocked = false;
         if let Some(finish) = last {
             let reason = reason_of(finish)?;
@@ -247,7 +261,7 @@ impl EventStream {
             v.insert("candidates".into(), candidates.into());
         }
         if last.is_some() {
-            if let Some(usage) = usage_body(&self.usage, &self.fields.usage) {
+            if let Some(usage) = usage_body_grounded(&self.usage, &self.fields.usage, grounded) {
                 v.insert("usageMetadata".into(), usage);
             }
             v.extend(std::mem::take(&mut self.fields.top));
