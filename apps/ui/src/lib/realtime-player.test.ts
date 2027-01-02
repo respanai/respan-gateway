@@ -75,6 +75,16 @@ describe("realtime playback", () => {
     expect(player.stop()).toEqual([{ ...first, heardMs: 130 }]);
   });
 
+  it("keeps the queued part offset when another delta arrives after generation ends", () => {
+    const { player, clock, nodes } = setup();
+    player.play(chunk, first);
+    player.finishResponse();
+    player.play(chunk, first);
+    clock.currentTime = 0.19;
+    nodes[0].onended?.();
+    expect(player.stop()).toEqual([{ ...first, heardMs: 140 }]);
+  });
+
   it("cuts at zero before playback starts and ignores late ended callbacks after a stop", () => {
     const { player, nodes, changed } = setup();
     player.play(chunk, first);

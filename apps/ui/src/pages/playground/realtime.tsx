@@ -35,6 +35,8 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
   const socket = useRef<RealtimeSocket | null>(null);
   const mic = useRef<MicHandle | null>(null);
   const player = useRef<Player | null>(null);
+  // Audible playback and server-side generation can end at different times.
+  const generating = useRef<boolean | null>(null);
   const [buffered, setBuffered] = useState(false);
 
   const cutOff = useCallback(() => {
@@ -48,6 +50,7 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
     mic.current = null;
     player.current?.close();
     player.current = null;
+    generating.current = null;
     setBuffered(false);
     setLevel(0);
   }, []);
@@ -106,12 +109,19 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
       onEvent: (event: ServerEvent) => {
         if (socket.current !== ws) return;
         dispatch({ type: "event", event });
-        if (event.type === "response.done") speaker.finishResponse();
+        if (event.type === "response.created") generating.current = true;
+        if (event.type === "response.done") {
+          generating.current = false;
+          speaker.finishResponse();
+        }
         if (event.type === "input_audio_buffer.speech_started") cutOff();
         if (
           (event.type === "response.output_audio.delta" || event.type === "response.audio.delta") &&
           typeof event.delta === "string"
         ) {
+          // Allow the first audio delta without a creation event, but do not
+          // revive a completed response when a queued part receives more audio.
+          generating.current ??= true;
           speaker.play(event.delta, {
             id: String(event.item_id ?? ""),
             index: Number(event.content_index ?? 0),
@@ -134,8 +144,8 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
   const interrupt = useCallback(() => {
     cutOff();
     // A completed response can still have seconds of local playback left.
-    if (api.cancel && state.speaker === "assistant") socket.current?.send(api.cancel);
-  }, [api, cutOff, state.speaker]);
+    if (api.cancel && generating.current) socket.current?.send(api.cancel);
+  }, [api, cutOff]);
 
   const playback = buffered && state.speaker === null ? { ...state, speaker: "assistant" as const } : state;
   return { state: playback, level, start, stop, interrupt };

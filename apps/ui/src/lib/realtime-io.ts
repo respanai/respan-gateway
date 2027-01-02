@@ -88,6 +88,8 @@ interface AudioPart {
   index: number;
 }
 
+const partKey = (part: AudioPart) => JSON.stringify([part.id, part.index]);
+
 interface Scheduled {
   part: AudioPart;
   start: number;
@@ -102,6 +104,7 @@ export class Player {
   private sources = new Map<AudioBufferSourceNode, Scheduled>();
   private next = 0;
   private samples = new Map<string, number>();
+  private finished = new Set<string>();
   private changed: (playing: boolean) => void;
 
   constructor(changed: (playing: boolean) => void) {
@@ -121,19 +124,28 @@ export class Player {
     const start = this.sources.size > 0 && this.next > now ? this.next : now + 0.05;
     source.start(start);
     this.next = start + buffer.duration;
-    const key = JSON.stringify([part.id, part.index]);
+    const key = partKey(part);
     const offset = this.samples.get(key) ?? 0;
     this.sources.set(source, { part, start, end: this.next, offset });
     this.samples.set(key, offset + pcm.length);
     if (this.sources.size === 1) this.changed(true);
     source.onended = () => {
-      if (this.sources.delete(source) && !this.sources.size) this.changed(false);
+      if (!this.sources.delete(source)) return;
+      if (this.finished.has(key) && !Array.from(this.sources.values()).some((s) => partKey(s.part) === key)) {
+        this.samples.delete(key);
+        this.finished.delete(key);
+      }
+      if (!this.sources.size) this.changed(false);
     };
   }
 
-  /** No more deltas for this response. Queued sources retain their offsets. */
+  /** Keep offsets until the finished response's queued parts drain. */
   finishResponse(): void {
-    this.samples.clear();
+    const queued = new Set(Array.from(this.sources.values(), (s) => partKey(s.part)));
+    for (const key of this.samples.keys()) {
+      if (queued.has(key)) this.finished.add(key);
+      else this.samples.delete(key);
+    }
   }
 
   /** Stop all audio and report the first unheard position in each queued part. */
@@ -155,6 +167,7 @@ export class Player {
     if (this.sources.size) this.changed(false);
     this.sources.clear();
     this.samples.clear();
+    this.finished.clear();
     return cuts;
   }
 

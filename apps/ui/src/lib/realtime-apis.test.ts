@@ -309,6 +309,13 @@ describe("Meta Realtime", () => {
     });
   });
 
+  it("forwards response creation so buffered playback can cancel active generation", () => {
+    const read = metaRealtime.reader();
+    expect(read({ type: "response.created", message: { type: "response.created" } })).toEqual([
+      { type: "response.created" },
+    ]);
+  });
+
   it("unwraps enveloped events into the conversation reducer", () => {
     const read = metaRealtime.reader();
     const live: RealtimeState = { ...initialRealtime, phase: "live" };

@@ -293,3 +293,48 @@ it("still cancels generation when interrupting an active reply", async () => {
     { type: "response.cancel" },
   ]);
 });
+
+it.each(["audio done", "next response created"])(
+  "still cancels an unfinished response while playback remains buffered: %s",
+  async (transition) => {
+    serve({ "GET /v1/models": modelsWithRealtime, "GET /ui/api/routes": routes(true) });
+    renderApp(<RealtimeTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+    const ws = FakeSocket.last;
+    await act(async () => ws.open());
+    act(() => {
+      ws.emit({ type: "response.created", response: { id: "r1", status: "in_progress" } });
+      ws.emit({ type: "response.output_audio.delta", item_id: "a1", delta: "AAAA" });
+      ws.emit({ type: "response.output_audio.done" });
+      if (transition === "next response created") {
+        ws.emit({ type: "response.done", response: { id: "r1", status: "completed" } });
+        ws.emit({ type: "response.created", response: { id: "r2", status: "in_progress" } });
+      }
+    });
+    const interrupt = screen.getByRole("button", { name: "Interrupt" });
+    expect(interrupt).toBeEnabled();
+    await userEvent.click(interrupt);
+    expect(ws.sent.slice(1)).toEqual([
+      { type: "conversation.item.truncate", item_id: "a1", content_index: 0, audio_end_ms: 120 },
+      { type: "response.cancel" },
+    ]);
+  },
+);
+
+it("does not cancel a finished response if another delta arrives for the queued part", async () => {
+  serve({ "GET /v1/models": modelsWithRealtime, "GET /ui/api/routes": routes(true) });
+  renderApp(<RealtimeTab />);
+  await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+  const ws = FakeSocket.last;
+  await act(async () => ws.open());
+  act(() => {
+    ws.emit({ type: "response.created", response: { id: "r1", status: "in_progress" } });
+    ws.emit({ type: "response.output_audio.delta", item_id: "a1", delta: "AAAA" });
+    ws.emit({ type: "response.done", response: { id: "r1", status: "completed" } });
+    ws.emit({ type: "response.output_audio.delta", item_id: "a1", delta: "AAAA" });
+  });
+  await userEvent.click(screen.getByRole("button", { name: "Interrupt" }));
+  expect(ws.sent.slice(1)).toEqual([
+    { type: "conversation.item.truncate", item_id: "a1", content_index: 0, audio_end_ms: 120 },
+  ]);
+});

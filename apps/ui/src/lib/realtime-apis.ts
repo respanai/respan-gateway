@@ -579,6 +579,8 @@ export const metaRealtime: RealtimeApi = {
               transcript: String(m.transcript ?? ""),
             },
           ];
+        case "response.created":
+          return [{ type: "response.created" }];
         case "response.output_item.added": {
           const id = typeof m.item?.id === "string" && m.item.id ? m.item.id : `model-${turn}`;
           return [{ type: "conversation.item.created", item: { id, role: "assistant" } }];
