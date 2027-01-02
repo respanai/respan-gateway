@@ -150,22 +150,31 @@ describe("TranscribeTab", () => {
 });
 
 describe("SpeechTab", () => {
-  it("sends the text and offers the audio it gets back", async () => {
+  it.each([
+    ["mp3", "audio/mpeg", "mp3"],
+    ["mp3", "audio/wav", "wav"],
+    ["wav", "application/octet-stream", "wav"],
+  ])("requests %s, receives %s, and labels/downloads speech as %s", async (requestedFormat, contentType, expectedFormat) => {
     const calls = serve({
       "GET /v1/models": models,
       "POST /v1/audio/speech": () =>
-        new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "audio/mpeg" } }),
+        new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": contentType } }),
     });
     renderApp(<SpeechTab />);
+    if (requestedFormat !== "mp3") {
+      fireEvent.click(await screen.findByRole("combobox", { name: "Format" }));
+      fireEvent.click(await screen.findByRole("option", { name: requestedFormat }));
+    }
     await userEvent.type(screen.getByLabelText("Text"), "Hello from the gateway.");
     await userEvent.click(screen.getByRole("button", { name: "Speak" }));
-    expect(await screen.findByText("gpt-4o-mini-tts · mp3")).toBeInTheDocument();
+    expect(await screen.findByText(`gpt-4o-mini-tts · ${expectedFormat}`)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Download" })).toHaveAttribute("download", `speech.${expectedFormat}`);
     await waitFor(() => expect(screen.getByLabelText("Generated speech")).toBeInTheDocument());
     expect(sentJson(calls, "POST /v1/audio/speech")).toEqual({
       model: "gpt-4o-mini-tts",
       input: "Hello from the gateway.",
       voice: "alloy",
-      response_format: "mp3",
+      response_format: requestedFormat,
     });
   });
 });
