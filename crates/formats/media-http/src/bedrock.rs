@@ -340,6 +340,19 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_cohere_vector_is_a_provider_fault() {
+        let mut decoder = read_response(Some("cohere.embed-v4:0".into()), None, Some(1));
+        let mut out = Vec::new();
+        let answer = json!({"embeddings":{"float":[[]]},"texts":["a"]});
+        let fault = decoder
+            .decode(answer.to_string().into(), &mut out)
+            .and_then(|()| decoder.end(Ok(()), &mut out))
+            .expect_err("empty vector");
+        assert!(fault.is(FaultKind::Provider));
+        assert!(fault.message().contains("non-empty array"));
+    }
+
+    #[test]
     fn inconsistent_dimensions() {
         let mut decoder = read_response(Some("cohere.embed-v4:0".into()), None, Some(2));
         let mut out = Vec::new();
