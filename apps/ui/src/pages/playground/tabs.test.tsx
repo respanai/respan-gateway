@@ -83,46 +83,50 @@ describe("ImageTab", () => {
     const close = vi.fn();
     const drawImage = vi.fn();
     const convertToBlob = vi.fn(async () => png);
-    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 2, height: 2, close })));
-    vi.stubGlobal("OffscreenCanvas", class {
-      getContext() { return { drawImage }; }
-      convertToBlob = convertToBlob;
-    });
+    try {
+      vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 2, height: 2, close })));
+      vi.stubGlobal("OffscreenCanvas", class {
+        getContext() { return { drawImage }; }
+        convertToBlob = convertToBlob;
+      });
 
-    class Item {
-      constructor(readonly data: Record<string, Blob | Promise<Blob>>) {}
+      class Item {
+        constructor(readonly data: Record<string, Blob | Promise<Blob>>) {}
+      }
+      vi.stubGlobal("ClipboardItem", Item);
+      const write = vi.fn<(items: Item[]) => Promise<void>>().mockResolvedValue(undefined);
+      vi.stubGlobal("navigator", { clipboard: { write } });
+
+      serve({
+        "GET /v1/models": models,
+        "GET /ui/api/routes": () => json({
+          serve: [
+            { format: "openai-images", kind: "image", endpoints: [] },
+            { format: "gemini-images", kind: "image", endpoints: [] },
+          ],
+          routes: [],
+          defaults: [],
+        }),
+        "POST /v1beta/models/gpt-image-1:generateContent": () =>
+          json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/jpeg", data: "Yg==" } }] } }] }),
+        [`GET ${source}`]: () => new Response("decoded from JPEG", { headers: { "content-type": "image/jpeg" } }),
+      });
+      renderApp(<ImageTab />);
+      fireEvent.click(await screen.findByRole("combobox", { name: "API" }));
+      fireEvent.click(await screen.findByRole("option", { name: "Gemini Images" }));
+      fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "A lighthouse" } });
+      fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Copy image 1" }));
+
+      await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+      const [item] = write.mock.calls[0][0];
+      expect(item.data["image/png"]).toBeInstanceOf(Promise);
+      expect(await item.data["image/png"]).toBe(png);
+      expect(drawImage).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
     }
-    vi.stubGlobal("ClipboardItem", Item);
-    const write = vi.fn<(items: Item[]) => Promise<void>>().mockResolvedValue(undefined);
-    vi.stubGlobal("navigator", { clipboard: { write } });
-
-    serve({
-      "GET /v1/models": models,
-      "GET /ui/api/routes": () => json({
-        serve: [
-          { format: "openai-images", kind: "image", endpoints: [] },
-          { format: "gemini-images", kind: "image", endpoints: [] },
-        ],
-        routes: [],
-        defaults: [],
-      }),
-      "POST /v1beta/models/gpt-image-1:generateContent": () =>
-        json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/jpeg", data: "Yg==" } }] } }] }),
-      [`GET ${source}`]: () => new Response("decoded from JPEG", { headers: { "content-type": "image/jpeg" } }),
-    });
-    renderApp(<ImageTab />);
-    fireEvent.click(await screen.findByRole("combobox", { name: "API" }));
-    fireEvent.click(await screen.findByRole("option", { name: "Gemini Images" }));
-    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "A lighthouse" } });
-    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Copy image 1" }));
-
-    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
-    const [item] = write.mock.calls[0][0];
-    expect(item.data["image/png"]).toBeInstanceOf(Promise);
-    expect(await item.data["image/png"]).toBe(png);
-    expect(drawImage).toHaveBeenCalledTimes(1);
-    expect(close).toHaveBeenCalledTimes(1);
   });
 });
 
