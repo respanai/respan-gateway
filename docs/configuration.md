@@ -185,6 +185,10 @@ Tokens written to a cache cost `cache_write`, or `input` if unset, and those
 written for the longer of a provider's two lifetimes, such as Anthropic's
 hour, cost `cache_write_long`, or `cache_write` if unset.
 
+The gateway also lists declared models at `GET /v1/models`, including models
+from WebSocket-only providers that have no HTTP model endpoint. Set
+`kind = "realtime"` when the model name does not indicate its kind.
+
 A request's cost is the sum over its calls, retries and tool-loop steps
 included. The request log and the UI show it.
 
