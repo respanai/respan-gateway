@@ -478,11 +478,11 @@ mod tests {
                     Candidate::parse("backup/model"),
                 ],
             ));
-        let models = Models::new(&[], Arc::new(routes));
+        let models = models_for_routes(Arc::new(routes));
         let set = |provider, input_modalities| {
             let mut model = Model::new("model");
             model.input_modalities = input_modalities;
-            models.routes.catalog().set(provider, [model].into_iter());
+            models.routes.catalog().set(provider, [model]);
         };
 
         set("primary", vec![Image, Audio]);
@@ -490,14 +490,14 @@ mod tests {
             models
                 .routes()
                 .next()
-                .unwrap()
+                .expect("route card")
                 .get("input_modalities")
                 .is_none()
         );
 
         set("backup", vec![Image]);
         assert_eq!(
-            models.routes().next().unwrap()["input_modalities"],
+            models.routes().next().expect("route card")["input_modalities"],
             json!(["image"])
         );
 
@@ -506,10 +506,20 @@ mod tests {
             models
                 .routes()
                 .next()
-                .unwrap()
+                .expect("route card")
                 .get("input_modalities")
                 .is_none()
         );
+    }
+
+    fn models_for_routes(routes: Arc<Routes>) -> Models {
+        Models {
+            listings: Vec::new(),
+            routes,
+            gemini_embeddings: false,
+            cached: Mutex::default(),
+            listed: tokio::sync::watch::channel(false).0,
+        }
     }
 
     fn chat_format(provider: &str) -> respan_gateway_plugin_routing::Speaks {
@@ -532,9 +542,9 @@ mod tests {
         );
         let mut model = Model::new(id);
         model.reads(Image);
-        routes.catalog().set("chat", [model].into_iter());
-        let models = Models::new(&[], routes);
-        let card = models.routes().next().unwrap();
+        routes.catalog().set("chat", [model]);
+        let models = models_for_routes(routes);
+        let card = models.routes().next().expect("route card");
         assert_eq!(card["kind"], "image");
         assert_eq!(card["input_modalities"], json!(["image"]));
     }
@@ -559,23 +569,23 @@ mod tests {
         );
         let mut model = Model::new(id);
         model.reads(Image);
-        routes.catalog().set("native", [model].into_iter());
+        routes.catalog().set("native", [model]);
         assert_eq!(
             routes
                 .route(kind::IMAGE, "openai-images", Some(id))
-                .unwrap()
+                .expect("image route")
                 .provider,
             "native",
         );
         assert_eq!(
             routes
                 .route(kind::CHAT, "openai-chat", Some(id))
-                .unwrap()
+                .expect("chat route")
                 .provider,
             "text",
         );
-        let models = Models::new(&[], routes);
-        let card = models.routes().next().unwrap();
+        let models = models_for_routes(routes);
+        let card = models.routes().next().expect("route card");
         assert_eq!(card["kind"], "image");
         assert!(card.get("input_modalities").is_none());
     }
@@ -598,7 +608,7 @@ mod tests {
             );
             let mut model = Model::new("model");
             model.reads(Image);
-            routes.catalog().set("image", [model].into_iter());
+            routes.catalog().set("image", [model]);
             let ask = Ask {
                 kind: "chat",
                 format: "openai-chat",
@@ -606,13 +616,16 @@ mod tests {
                 client: Some("another"),
                 tools: true,
             };
-            assert_eq!(routes.plan(&ask).unwrap().to[0].provider, "text");
-            let models = Models::new(&[], routes);
+            assert_eq!(
+                routes.plan(&ask).expect("planned route").to[0].provider,
+                "text"
+            );
+            let models = models_for_routes(routes);
             assert!(
                 models
                     .routes()
                     .next()
-                    .unwrap()
+                    .expect("route card")
                     .get("input_modalities")
                     .is_none()
             );
