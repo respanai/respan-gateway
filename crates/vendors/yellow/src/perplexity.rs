@@ -20,5 +20,6 @@ pub const VENDOR: Vendor = Vendor {
         (&OpenAiResponses, Some(BASE_URL)),
         (&Decisions, Some(BASE_URL)),
     ],
+    default_headers: &[("x-pplx-integration", "respan-gateway")],
     ..Vendor::DEFAULT
 };
