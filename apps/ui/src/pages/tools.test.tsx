@@ -146,6 +146,8 @@ describe("ToolsPage", () => {
       expect(client.isMutating()).toBe(1);
       expect(calls.filter((c) => c.key === "GET /ui/api/mcp/github/tools")).toHaveLength(1);
       expect(screen.getByRole("switch", { name: "Turn all tools on" })).toBeDisabled();
+      expect(screen.getByRole("switch", { name: "Offer search_issues" })).toBeDisabled();
+      expect(screen.getByRole("switch", { name: "Offer delete_repo" })).toBeDisabled();
     } finally {
       deleteEnabled = false;
       finishDelete(new Response(null, { status: 204 }));
@@ -157,6 +159,44 @@ describe("ToolsPage", () => {
       expect(client.isMutating()).toBe(0);
     });
     expect(calls.filter((c) => c.key === "GET /ui/api/mcp/github/tools")).toHaveLength(2);
+  });
+
+  it("prevents overlapping tool edits on the same server", async () => {
+    let finish!: () => void;
+    let enabled = true;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const calls = serve({
+      "GET /ui/api/mcp": () => json(overview),
+      "GET /ui/api/mcp/github/tools": () => json({
+        ...tools,
+        tools: tools.tools.map((t) => t.name === "search_issues" ? { ...t, enabled } : t),
+      }),
+      "PUT /ui/api/mcp/github/tools/search_issues": async ({ init }) => {
+        const next = JSON.parse(String(init.body)).enabled;
+        if (!next) await pending;
+        enabled = next;
+        return new Response(null, { status: 204 });
+      },
+    });
+    renderApp(<ToolsPage />);
+    await userEvent.click((await screen.findAllByRole("button", { name: /Tools/ }))[0]);
+    const toggle = await screen.findByRole("switch", { name: "Offer search_issues" });
+    await userEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    try {
+      // A second click must not submit an update while the first is pending.
+      await userEvent.click(toggle);
+      expect(calls.filter((c) => c.key.startsWith("PUT "))).toHaveLength(1);
+      expect(toggle).toBeDisabled();
+      expect(screen.getByRole("switch", { name: "Turn all tools on" })).toBeDisabled();
+    } finally {
+      await act(async () => { finish(); await pending; });
+    }
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(toggle).not.toBeChecked();
+    expect(enabled).toBe(false);
+    await userEvent.click(toggle);
+    await waitFor(() => expect(enabled).toBe(true));
   });
 
   it("says why a server would not list, and how to log in again", async () => {

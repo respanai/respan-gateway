@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Blocks,
   ChevronDown,
@@ -74,6 +74,7 @@ function useSwitch(server: string, tool?: string) {
     return { ...data, tools: data.tools.map((t) => (t.name === tool ? { ...t, enabled } : t)) };
   };
   return useMutation({
+    mutationKey: tool === undefined ? ["mcp-server-change", server] : ["mcp-tool-change", server],
     mutationFn: (enabled: boolean) =>
       tool === undefined ? api.setServerEnabled(server, enabled) : api.setToolEnabled(server, tool, enabled),
     onMutate: (enabled) => client.setQueryData(key, set(enabled)),
@@ -89,7 +90,7 @@ function useSwitch(server: string, tool?: string) {
 const sameName = (title: string, name: string) =>
   title.toLowerCase().replace(/[^a-z0-9]/g, "") === name.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-function ToolRow({ server, tool }: { server: McpServer; tool: McpTool }) {
+function ToolRow({ server, tool, busy }: { server: McpServer; tool: McpTool; busy: boolean }) {
   const toggle = useSwitch(server.name, tool.name);
   const [open, setOpen] = useState(false);
   const title = tool.title && !sameName(tool.title, tool.name) ? tool.title : null;
@@ -114,7 +115,7 @@ function ToolRow({ server, tool }: { server: McpServer; tool: McpTool }) {
           <span className={`text-xs text-muted-foreground ${open ? "whitespace-pre-line" : "truncate"}`}>{tool.description}</span>
         )}
       </button>
-      <Switch size="sm" className="mt-1" checked={tool.enabled} disabled={!server.enabled}
+      <Switch size="sm" className="mt-1" checked={tool.enabled} disabled={!server.enabled || busy}
         onCheckedChange={(next) => toggle.mutate(next)}
         aria-label={`Offer ${tool.name}`} title={server.enabled ? undefined : `${server.name} is off`} />
     </li>
@@ -126,6 +127,7 @@ function useBulkSwitch(server: string) {
   const client = useQueryClient();
   const key = ["mcp-tools", server];
   return useMutation({
+    mutationKey: ["mcp-tool-change", server],
     mutationFn: async ({ names, enabled }: { names: string[]; enabled: boolean }) => {
       // A failed request must not refresh the list while others are still updating it.
       const results = await Promise.allSettled(names.map((name) => api.setToolEnabled(server, name, enabled)));
@@ -155,6 +157,8 @@ function ToolList({ server, tools }: { server: McpServer; tools: McpTool[] }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
   const bulk = useBulkSwitch(server.name);
+  // An overlapping write could finish out of order and overwrite the last choice.
+  const busy = useIsMutating({ mutationKey: ["mcp-tool-change", server.name] }) > 0;
   const q = query.trim().toLowerCase();
   const isKind = kinds.find((k) => k.value === kind)?.is ?? (() => true);
   const shown = tools.filter((t) =>
@@ -177,13 +181,13 @@ function ToolList({ server, tools }: { server: McpServer; tools: McpTool[] }) {
         <FilterPills label={`Kinds of tool of ${server.name}`} options={kinds} value={kind} counts={counts} onChange={setKind} />
         <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
           Turn {what} {allOn ? "off" : "on"}
-          <Switch checked={allOn} disabled={!server.enabled || bulk.isPending || !shown.length}
+          <Switch checked={allOn} disabled={!server.enabled || busy || !shown.length}
             onCheckedChange={(next) => set(next)} aria-label={`Turn ${what} tools ${allOn ? "off" : "on"}`} />
         </label>
       </div>
       {shown.length ? (
         <ul className="max-h-[28rem] divide-y overflow-y-auto border-t" aria-label={`Tools of ${server.name}`}>
-          {shown.map((t) => <ToolRow key={t.name} server={server} tool={t} />)}
+          {shown.map((t) => <ToolRow key={t.name} server={server} tool={t} busy={busy} />)}
         </ul>
       ) : <p className="border-t px-5 py-3 text-sm text-muted-foreground">No tool matches.</p>}
     </div>
