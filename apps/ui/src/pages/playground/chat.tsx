@@ -15,7 +15,7 @@ import { useModelChoice } from "@/hooks/use-model-choice";
 import { useApiChoice } from "@/hooks/use-playground";
 import type { Provider, RequestRecord } from "@/lib/api";
 import { chatApi, chatApis } from "@/lib/chat-apis";
-import { streamChat, type ChatMessage, type ChatStats } from "@/lib/chat";
+import { InterruptedChatError, streamChat, type ChatMessage, type ChatStats } from "@/lib/chat";
 import { formatCount, formatMs } from "@/lib/format";
 import { locateCall, servedBy } from "@/lib/served";
 import { ConfigCard, PlaygroundLayout } from "./layout";
@@ -89,7 +89,7 @@ function Stats({ stats }: { stats: ChatStats }) {
       `${formatCount(stats.inputTokens)} → ${formatCount(stats.outputTokens ?? 0)} tokens`,
     stats.ttfbMs != null && `first token ${formatMs(stats.ttfbMs)}`,
     `${formatMs(stats.totalMs)} total`,
-    stats.finishReason && stats.finishReason !== "stop" && `finish: ${stats.finishReason}`,
+    !stats.blockedReason && stats.finishReason && stats.finishReason !== "stop" && `finish: ${stats.finishReason}`,
   ].filter(Boolean);
   return <p className="text-xs text-muted-foreground tabular">{parts.join(" · ")}</p>;
 }
@@ -134,10 +134,15 @@ function Message({
             <RequestError error={turn.error} what="chat" />
           </div>
         )}
+        {turn.stats?.blockedReason && (
+          <p role="status" className="mt-2 text-sm text-muted-foreground">Prompt blocked: {turn.stats.blockedReason}</p>
+        )}
         {turn.stats && (
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <Stats stats={turn.stats} />
-            <CopyButton value={turn.content} label="Copy reply" className="size-6" />
+            {turn.error === undefined && !turn.stats.blockedReason && (
+              <CopyButton value={turn.content} label="Copy reply" className="size-6" />
+            )}
           </div>
         )}
         {turn.record && <Served record={turn.record} providers={providers} />}
@@ -193,7 +198,9 @@ export function ChatTab() {
       });
       updateLast((t) => ({ ...t, stats }));
     } catch (error) {
-      updateLast((t) => (ctrl.signal.aborted ? { ...t, stopped: true } : { ...t, error }));
+      updateLast((t) => (ctrl.signal.aborted ? { ...t, stopped: true } : {
+        ...t, error, ...(error instanceof InterruptedChatError && { stats: error.stats }),
+      }));
     } finally {
       setController(null);
       void locateCall({ api: selected.id, model: choice.model, since })

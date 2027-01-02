@@ -6,17 +6,31 @@ import { json, renderApp, serve } from "@/test/render";
 import { RealtimeTab } from "./realtime";
 
 const mic = vi.hoisted(() => ({ stop: vi.fn(), onChunk: null as null | ((b64: string) => void) }));
-const player = vi.hoisted(() => ({ play: vi.fn(), stop: vi.fn(() => 120), close: vi.fn() }));
+const player = vi.hoisted(() => ({ play: vi.fn(), stop: vi.fn(), finishResponse: vi.fn(), close: vi.fn() }));
 vi.mock("@/lib/realtime-io", () => ({
   startMic: vi.fn(async (_player: unknown, onChunk: (b64: string) => void) => {
     mic.onChunk = onChunk;
     return { stop: mic.stop };
   }),
   Player: class {
-    // Mid-reply, so a barge-in cuts it.
-    playing = true;
-    play = player.play;
-    stop = player.stop;
+    private part?: { id: string; index: number };
+    private changed: (playing: boolean) => void;
+    constructor(changed: (playing: boolean) => void) {
+      this.changed = changed;
+    }
+    play(audio: string, part: { id: string; index: number }) {
+      player.play(audio);
+      this.part = part;
+      this.changed(true);
+    }
+    stop() {
+      player.stop();
+      const cuts = this.part ? [{ ...this.part, heardMs: 120 }] : [];
+      this.part = undefined;
+      this.changed(false);
+      return cuts;
+    }
+    finishResponse = player.finishResponse;
     close = player.close;
   },
 }));
@@ -63,6 +77,7 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", FakeSocket);
   player.play.mockClear();
   player.stop.mockClear();
+  player.finishResponse.mockClear();
   mic.stop.mockClear();
 });
 afterEach(() => setGatewayKey(null));
@@ -242,4 +257,86 @@ describe("RealtimeTab", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/refused the session/);
     expect(screen.getByRole("button", { name: /start a new session/i })).toBeInTheDocument();
   });
+});
+
+it("can interrupt buffered speech after generation ends without cancelling a finished response", async () => {
+  serve({ "GET /v1/models": modelsWithRealtime, "GET /ui/api/routes": routes(true) });
+  renderApp(<RealtimeTab />);
+  await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+  const ws = FakeSocket.last;
+  await act(async () => ws.open());
+  act(() => {
+    ws.emit({ type: "response.output_audio.delta", item_id: "a1", content_index: 2, delta: "AAAA" });
+    ws.emit({ type: "response.output_audio.done" });
+    ws.emit({ type: "response.done", response: { status: "completed" } });
+  });
+  expect(player.finishResponse).toHaveBeenCalledOnce();
+  const interrupt = screen.getByRole("button", { name: "Interrupt" });
+  expect(interrupt).toBeEnabled();
+  expect(screen.getByRole("status")).toHaveTextContent("Model is speaking");
+  await userEvent.click(interrupt);
+  expect(ws.sent.slice(1)).toEqual([
+    { type: "conversation.item.truncate", item_id: "a1", content_index: 2, audio_end_ms: 120 },
+  ]);
+  expect(interrupt).toBeDisabled();
+  expect(screen.getByRole("status")).toHaveTextContent("Listening");
+});
+
+it("still cancels generation when interrupting an active reply", async () => {
+  serve({ "GET /v1/models": modelsWithRealtime, "GET /ui/api/routes": routes(true) });
+  renderApp(<RealtimeTab />);
+  await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+  const ws = FakeSocket.last;
+  await act(async () => ws.open());
+  act(() => ws.emit({ type: "response.audio.delta", item_id: "a2", delta: "AAAA" }));
+  await userEvent.click(screen.getByRole("button", { name: "Interrupt" }));
+  expect(ws.sent.slice(1)).toEqual([
+    { type: "conversation.item.truncate", item_id: "a2", content_index: 0, audio_end_ms: 120 },
+    { type: "response.cancel" },
+  ]);
+});
+
+it.each(["audio done", "next response created"])(
+  "still cancels an unfinished response while playback remains buffered: %s",
+  async (transition) => {
+    serve({ "GET /v1/models": modelsWithRealtime, "GET /ui/api/routes": routes(true) });
+    renderApp(<RealtimeTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+    const ws = FakeSocket.last;
+    await act(async () => ws.open());
+    act(() => {
+      ws.emit({ type: "response.created", response: { id: "r1", status: "in_progress" } });
+      ws.emit({ type: "response.output_audio.delta", item_id: "a1", delta: "AAAA" });
+      ws.emit({ type: "response.output_audio.done" });
+      if (transition === "next response created") {
+        ws.emit({ type: "response.done", response: { id: "r1", status: "completed" } });
+        ws.emit({ type: "response.created", response: { id: "r2", status: "in_progress" } });
+      }
+    });
+    const interrupt = screen.getByRole("button", { name: "Interrupt" });
+    expect(interrupt).toBeEnabled();
+    await userEvent.click(interrupt);
+    expect(ws.sent.slice(1)).toEqual([
+      { type: "conversation.item.truncate", item_id: "a1", content_index: 0, audio_end_ms: 120 },
+      { type: "response.cancel" },
+    ]);
+  },
+);
+
+it("does not cancel a finished response if another delta arrives for the queued part", async () => {
+  serve({ "GET /v1/models": modelsWithRealtime, "GET /ui/api/routes": routes(true) });
+  renderApp(<RealtimeTab />);
+  await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+  const ws = FakeSocket.last;
+  await act(async () => ws.open());
+  act(() => {
+    ws.emit({ type: "response.created", response: { id: "r1", status: "in_progress" } });
+    ws.emit({ type: "response.output_audio.delta", item_id: "a1", delta: "AAAA" });
+    ws.emit({ type: "response.done", response: { id: "r1", status: "completed" } });
+    ws.emit({ type: "response.output_audio.delta", item_id: "a1", delta: "AAAA" });
+  });
+  await userEvent.click(screen.getByRole("button", { name: "Interrupt" }));
+  expect(ws.sent.slice(1)).toEqual([
+    { type: "conversation.item.truncate", item_id: "a1", content_index: 0, audio_end_ms: 120 },
+  ]);
 });

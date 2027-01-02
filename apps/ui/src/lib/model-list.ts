@@ -27,7 +27,7 @@ export type Sort = "name" | "price" | "context" | "retires";
 
 export const sorts: { value: Sort; label: string }[] = [
   { value: "name", label: "Name" },
-  { value: "price", label: "Cheapest" },
+  { value: "price", label: "Price by unit" },
   { value: "context", label: "Largest context" },
   { value: "retires", label: "Retiring soonest" },
 ];
@@ -51,8 +51,18 @@ export function hasTrait(m: Model, trait: Trait): boolean {
   );
 }
 
-/** What a sort by price ranks: input and output as a typical call weighs them. */
-export const cost = (m: Model) => (m.pricing ? m.pricing.input + 3 * m.pricing.output : undefined);
+/** A model priced only by its duration, rather than its tokens. */
+const durationPrice = (m: Model) => {
+  const p = m.pricing;
+  return p && p.input === 0 && p.output === 0 ? p.per_second : undefined;
+};
+
+/** Token prices and duration rates have different units; sort them separately. */
+const priceGroup = (m: Model) => !m.pricing ? 2 : durationPrice(m) != null ? 1 : 0;
+
+/** What a sort by price ranks within one unit: the typical token call, or a second of audio. */
+export const cost = (m: Model) =>
+  durationPrice(m) ?? (m.pricing ? m.pricing.input + 3 * m.pricing.output : undefined);
 
 /** Whether `m` retires: `past`, `soon` (within `SOON_DAYS`), `later`, or not at all. */
 export function retirement(m: Model, now = Date.now()): "past" | "soon" | "later" | null {
@@ -83,7 +93,10 @@ export function filterModels(models: Model[], filter: ModelFilter): Model[] {
   };
   return models
     .filter(matches)
-    .sort((a, b) => key[filter.sort](a) - key[filter.sort](b) || a.id.localeCompare(b.id));
+    .sort((a, b) =>
+      (filter.sort === "price" ? priceGroup(a) - priceGroup(b) : 0) ||
+      key[filter.sort](a) - key[filter.sort](b) ||
+      a.id.localeCompare(b.id));
 }
 
 /** How many of each there are, for the page's summary. */

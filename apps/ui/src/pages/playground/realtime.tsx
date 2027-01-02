@@ -35,17 +35,14 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
   const socket = useRef<RealtimeSocket | null>(null);
   const mic = useRef<MicHandle | null>(null);
   const player = useRef<Player | null>(null);
-  /** The item whose audio is playing, so a barge-in can say how much was heard. */
-  const playing = useRef<{ id: string; index: number } | null>(null);
+  // Audible playback and server-side generation can end at different times.
+  const generating = useRef<boolean | null>(null);
+  const [buffered, setBuffered] = useState(false);
 
   const cutOff = useCallback(() => {
-    // A reply that already played out is not cut.
-    const wasPlaying = player.current?.playing ?? false;
-    const heardMs = player.current?.stop() ?? 0;
-    if (wasPlaying && playing.current && api.truncate) {
-      socket.current?.send(api.truncate({ ...playing.current, heardMs }));
+    for (const cut of player.current?.stop() ?? []) {
+      if (cut.id && api.truncate) socket.current?.send(api.truncate(cut));
     }
-    playing.current = null;
   }, [api]);
 
   const teardown = useCallback(() => {
@@ -53,7 +50,8 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
     mic.current = null;
     player.current?.close();
     player.current = null;
-    playing.current = null;
+    generating.current = null;
+    setBuffered(false);
     setLevel(0);
   }, []);
 
@@ -78,7 +76,7 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
   const start = useCallback(() => {
     stop();
     dispatch({ type: "connecting" });
-    const speaker = new Player();
+    const speaker = new Player(setBuffered);
     player.current = speaker;
     const ws = openRealtime({
       api,
@@ -109,17 +107,25 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
         );
       },
       onEvent: (event: ServerEvent) => {
+        if (socket.current !== ws) return;
         dispatch({ type: "event", event });
+        if (event.type === "response.created") generating.current = true;
+        if (event.type === "response.done") {
+          generating.current = false;
+          speaker.finishResponse();
+        }
         if (event.type === "input_audio_buffer.speech_started") cutOff();
         if (
           (event.type === "response.output_audio.delta" || event.type === "response.audio.delta") &&
           typeof event.delta === "string"
         ) {
-          speaker.play(event.delta);
-          playing.current = {
+          // Allow the first audio delta without a creation event, but do not
+          // revive a completed response when a queued part receives more audio.
+          generating.current ??= true;
+          speaker.play(event.delta, {
             id: String(event.item_id ?? ""),
             index: Number(event.content_index ?? 0),
-          };
+          });
         }
       },
       onClose: ({ opened, code, reason }) => {
@@ -137,10 +143,12 @@ function useRealtimeSession(api: RealtimeApi, model: string, mode: RealtimeMode)
 
   const interrupt = useCallback(() => {
     cutOff();
-    if (api.cancel) socket.current?.send(api.cancel);
+    // A completed response can still have seconds of local playback left.
+    if (api.cancel && generating.current) socket.current?.send(api.cancel);
   }, [api, cutOff]);
 
-  return { state, level, start, stop, interrupt };
+  const playback = buffered && state.speaker === null ? { ...state, speaker: "assistant" as const } : state;
+  return { state: playback, level, start, stop, interrupt };
 }
 
 function status(state: RealtimeState): { label: string; hint: string } {
