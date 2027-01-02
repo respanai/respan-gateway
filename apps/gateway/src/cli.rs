@@ -8,7 +8,8 @@ use crate::config::ClientKey;
 use crate::init::Chosen;
 use crate::logging::{Color, Level, LogFormat};
 use crate::{App, Config, ProxyVendor, Source, VERSION};
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Map, json};
 
 /// An LLM gateway: one endpoint for OpenAI, Anthropic, Gemini and more,
@@ -208,13 +209,19 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
-        Ok(cli) => cli,
+    let parsed = Cli::command()
+        .try_get_matches_from(args)
+        .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
+    let (cli, matches) = match parsed {
+        Ok(parsed) => parsed,
         Err(e) => {
             let _ = e.print();
             return u8::try_from(e.exit_code()).unwrap_or(FAILURE);
         }
     };
+    // A `RESPAN_CONFIG` in the environment, as a .env for `serve` may set, is
+    // no `--config` given to `proxy`.
+    let config_given = matches.value_source("config") == Some(ValueSource::CommandLine);
     cli.color.apply();
     let command = cli.command.unwrap_or(Command::Serve);
     let models = matches!(command, Command::Models);
@@ -232,7 +239,7 @@ where
             check,
             ..
         } => {
-            if cli.config.is_some() {
+            if config_given {
                 return fail(
                     "proxy cannot be used with --config; proxy builds its own configuration",
                 );
@@ -277,13 +284,18 @@ where
     let config_beats_port = overrides.listen.is_none()
         && config.as_ref().is_ok_and(|c| c.listen.is_some())
         && std::env::var("PORT").is_ok_and(|p| !p.is_empty());
-    let config = match config
+    let mut config = match config
         .map_err(|e| e.to_string())
         .and_then(|c| overrides.apply(c))
     {
         Ok(config) => config,
         Err(e) => return fail(&e),
     };
+    // Neither reads the providers' lists in the background: `check` calls no
+    // provider but with `--online`, and `models` lists them once itself.
+    if check {
+        config.plugins.routing.listings = Some(false);
+    }
     let log = config.log;
     let source = config.source().to_string();
     let reload_source = config.source().clone();
@@ -552,4 +564,44 @@ fn fail(message: &str) -> u8 {
         crate::logging::paint("error:", "1;31", true)
     );
     FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mockllm::FakeOpenAi;
+
+    /// `--config` given to `proxy` is refused wherever it is written; one in
+    /// the environment (`RESPAN_CONFIG`) is not (covered by `tests/cli_proxy_env.rs`).
+    #[tokio::test]
+    async fn proxy_refuses_a_config_given_on_the_command_line() {
+        let proxy = ["respan-gateway", "proxy", "--anthropic", "--check"];
+        let after = proxy.into_iter().chain(["--config", "gateway.toml"]);
+        assert_eq!(run(after).await, FAILURE);
+        let before = ["respan-gateway", "-c", "gateway.toml"]
+            .into_iter()
+            .chain(proxy.into_iter().skip(1));
+        assert_eq!(run(before).await, FAILURE);
+    }
+
+    /// `check` calls no provider; only `check --online` does. On threads of
+    /// their own, as the binary's, where a listing starts at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_calls_no_provider() {
+        let fake = FakeOpenAi::start().await;
+        let config = format!(
+            "[providers.a]\nvendor = \"openai\"\nkey = \"sk-test\"\nbase_url = \"{}\"\n",
+            fake.base_url()
+        );
+        let path = std::env::temp_dir().join(format!("respan-check-{}.toml", std::process::id()));
+        std::fs::write(&path, config).unwrap_or_else(|e| panic!("{e}"));
+        let path = path.to_string_lossy().into_owned();
+        let checked = run(["respan-gateway", "--config", &path, "check"]).await;
+        // What a background listing would have sent by now.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(checked, SUCCESS);
+        let called: Vec<_> = fake.requests().into_iter().map(|r| r.path).collect();
+        assert!(called.is_empty(), "check called {called:?}");
+    }
 }

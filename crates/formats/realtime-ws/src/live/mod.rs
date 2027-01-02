@@ -1,5 +1,6 @@
 //! OpenAI's Live API over WebSocket.
 
+mod dashscope;
 mod input;
 mod output;
 mod session;
@@ -14,6 +15,8 @@ use respan_gateway_http::{Connect, Reach, Upstream};
 use respan_gateway_realtime::{Input, Output};
 use respan_gateway_ws::WsTransport;
 
+pub use dashscope::DashScopeLive;
+
 use crate::session::{self as spec, Spec};
 
 const NAME: &str = SPEC.name;
@@ -25,6 +28,7 @@ pub(crate) const SPEC: Spec = Spec {
     protocol: None,
     binary_text: false,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// OpenAI's Live API, which its full-duplex Live models (`gpt-live-1`)
@@ -32,7 +36,7 @@ pub(crate) const SPEC: Spec = Spec {
 /// to it after `wss://api.openai.com/v1`, with no query.
 ///
 /// Its session's start and updates, audio, transcripts and errors are the
-/// kind's; its usage, the session's seconds so far, is [`Output::Seconds`]
+/// kind's; its usage, the session's seconds so far, is [`Output::Duration`]
 /// beyond the last, beside the event; the rest stays native. Its client
 /// routes by `?model=`, as a Gemini Live client does; a call names the
 /// model routing chose, else that one, else the one its start names.

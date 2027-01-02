@@ -12,6 +12,7 @@ use respan_gateway_http::http::{
 };
 use respan_gateway_http::path::set_path;
 use respan_gateway_http::{Decoder, Encoder, ProviderIo, Sse, Whole};
+use respan_gateway_media::embedding::Embedding;
 use respan_gateway_media::video;
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -119,6 +120,11 @@ const POLL: Duration = Duration::from_secs(2);
 pub(crate) enum Step<O> {
     /// A job not ended, by its id as its video format gives it.
     Wait(String),
+    /// A job not ended, by its id, and what its making already said, such
+    /// as its usage, given after its outputs.
+    Made(String, Vec<O>),
+    /// The job last named, not ended.
+    Pending,
     /// Its outputs.
     Done(Vec<O>),
 }
@@ -143,7 +149,8 @@ pub(crate) fn job_in(
 /// The provider edge of `format`, whose provider may run a call as a job,
 /// run to its end within the call: `call` is its call and `read` reads
 /// each answer, the call's and a poll's alike. A job not ended is polled
-/// with `poll`, its video format's call, after a rest, until one is; a
+/// with `poll`, its video format's call, after a rest, until one is, and
+/// what its making said beside it ([`Step::Made`]) follows its outputs; a
 /// client that leaves ends the polling. Nothing times the wait but each
 /// call's own transport.
 pub(crate) fn bind_waited<I, O>(
@@ -157,26 +164,52 @@ where
     I: Clone + Send + Sync + 'static,
     O: Clone + Send + Sync + 'static,
 {
+    bind_waited_with(io, format, read_provider_error, call, poll, read)
+}
+
+/// [`bind_waited`], each call's failure read by `refusal`.
+pub(crate) fn bind_waited_with<I, O>(
+    io: ProviderIo,
+    format: &'static str,
+    refusal: fn(http::Response<Bytes>) -> Fault,
+    call: impl FnOnce(&mut RequestHead, &I) -> Result<Box<dyn Encoder<I>>, Fault> + Send + 'static,
+    poll: JobCall,
+    read: fn(Bytes) -> Result<Step<O>, Fault>,
+) -> Connection<O, I>
+where
+    I: Clone + Send + Sync + 'static,
+    O: Clone + Send + Sync + 'static,
+{
     let more = io.another();
-    let (opening, sink) = bind_provider(io, format, call, move |_, _| steps(read));
+    let (opening, sink) = bind_provider_with(io, format, refusal, call, move |_, _| steps(read));
     let opening = async move {
         let mut answer = opening.await?;
+        let (mut job, mut said) = (None, Vec::new());
         loop {
             if let Some(fault) = answer.refusal() {
                 return Ok(EventStream::refused(fault.clone()));
             }
             let step = answer.next().await;
             let step = step.ok_or_else(|| Fault::upstream("the provider answered nothing"))??;
-            let id = match step {
+            match step {
                 Step::Done(outputs) => {
-                    let outputs = futures::stream::iter(outputs.into_iter().map(Ok));
-                    return Ok(EventStream::stream(outputs));
+                    let outputs = outputs.into_iter().chain(said).map(Ok);
+                    return Ok(EventStream::stream(futures::stream::iter(outputs)));
                 }
-                Step::Wait(id) => id,
-            };
+                Step::Wait(id) => job = Some(id),
+                Step::Made(id, more) => {
+                    job = Some(id);
+                    said.extend(more);
+                }
+                Step::Pending => {}
+            }
+            let named = || Fault::upstream("the provider's answer names no job");
+            let id = job.clone().ok_or_else(named)?;
             tokio::time::sleep(POLL).await;
             let (polled, mut sink) =
-                bind_provider(more.another(), format, poll, move |_, _| steps(read));
+                bind_provider_with(more.another(), format, refusal, poll, move |_, _| {
+                    steps(read)
+                });
             let mut retrieve = EventStream::single(video::Input::Retrieve { id });
             sink.prepare(&mut retrieve)?;
             let (polled, sent) = futures::join!(polled, sink.close());
@@ -233,6 +266,24 @@ pub(crate) fn ended_as(error: Option<video::JobError>, state: &str) -> Option<vi
 /// A video a job names, at `url`.
 pub(crate) fn video_at(url: &str) -> Media {
     Media::new("video/mp4", MediaSource::Url(url.to_owned()))
+}
+
+/// What a `size` says of a shape that `f` reads from it, for the parts of
+/// the shape a request does not say itself: all said (`said`), none of it
+/// is read; some, a size `f` refuses is ignored; none, it is refused.
+pub(crate) fn derived<T>(
+    size: Option<&str>,
+    said: (bool, bool),
+    f: impl FnOnce(&str) -> Result<T, Fault>,
+) -> Result<Option<T>, Fault> {
+    let Some(size) = size else {
+        return Ok(None);
+    };
+    match said {
+        (true, true) => Ok(None),
+        (false, false) => f(size).map(Some),
+        _ => Ok(f(size).ok()),
+    }
 }
 
 /// The width and height of a size `WxH`, neither of them zero.
@@ -318,6 +369,42 @@ pub(crate) fn floats(vector: &[f32]) -> serde_json::Value {
     vector.iter().map(number).collect::<Vec<_>>().into()
 }
 
+/// A vector's finite `f32` components, decoded from a JSON array of numbers.
+pub(crate) fn float_vector(v: &Value) -> Result<Vec<f32>, Fault> {
+    let vector: Vec<f32> = v
+        .as_array()
+        .filter(|values| !values.is_empty())
+        .ok_or_else(|| Fault::upstream("an embedding vector must be a non-empty array"))?
+        .iter()
+        .map(|n| n.as_f64().map(|n| n as f32))
+        .collect::<Option<_>>()
+        .ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
+    if vector.iter().any(|number| !number.is_finite()) {
+        return Err(Fault::upstream("a vector holds non-finite numbers"));
+    }
+    Ok(vector)
+}
+
+/// Decodes and validates a batch of embedding vectors before any event is
+/// emitted. When `uniform` is set, every vector must share the same length.
+pub(crate) fn embedding_vectors<'a>(
+    vectors: impl IntoIterator<Item = &'a Value>,
+    uniform: bool,
+    mismatch: &str,
+) -> Result<Vec<Embedding>, Fault> {
+    let mut dimensions = None;
+    let mut staged = Vec::new();
+    for (at, value) in vectors.into_iter().enumerate() {
+        let vector = float_vector(value)?;
+        if uniform && vector.len() != *dimensions.get_or_insert(vector.len()) {
+            return Err(Fault::upstream(mismatch));
+        }
+        let at = u32::try_from(at).map_err(|_| Fault::upstream("too many vectors"))?;
+        staged.push(Embedding::new(at, vector));
+    }
+    Ok(staged)
+}
+
 /// The content of a video, chunk by chunk as it comes.
 pub(crate) fn content() -> Box<dyn Decoder<video::Output>> {
     Box::new(|bytes: Bytes, out: &mut Vec<video::Output>| {
@@ -358,6 +445,10 @@ where
             false => Err(Fault::truncated()),
         }
     }
+
+    fn done(&self) -> bool {
+        self.done
+    }
 }
 
 /// What `write` writes into one buffer, as one frame if it wrote anything:
@@ -372,4 +463,129 @@ pub(crate) fn frame(
         frames.push(out.freeze());
     }
     Ok(())
+}
+
+/// `v` as JSON bytes.
+pub(crate) fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
+    serde_json::to_vec(v)
+        .map(Bytes::from)
+        .map_err(|e| Fault::internal("a body could not be written").with_source(e))
+}
+
+/// The JSON of a provider's stream event `raw` of `format`: `None` for one
+/// with no data or `[DONE]`; data that is no JSON as a string; an error
+/// event as its fault.
+pub(crate) fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
+    let Some(data) = respan_gateway_sse::event_data(raw) else {
+        return Ok(None);
+    };
+    if data.trim() == "[DONE]" {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&data) else {
+        return Ok(Some(Value::String(data)));
+    };
+    match says_error(&v) {
+        true => Err(said_error(Bytes::from(data))),
+        false => Ok(Some(v)),
+    }
+}
+
+/// Whether a provider's JSON says an error: an `error` type, or an `error`
+/// that says something.
+fn says_error(v: &Value) -> bool {
+    v["type"] == "error"
+        || match &v["error"] {
+            Value::Object(o) => !o.is_empty(),
+            Value::String(s) => !s.is_empty(),
+            _ => false,
+        }
+}
+
+/// The fault of an error a provider said in a success: read
+/// as its error answers are, a 502 unless it says another status.
+fn said_error(raw: Bytes) -> Fault {
+    let mut answer = http::Response::new(raw);
+    let json = HeaderValue::from_static("application/json");
+    answer.headers_mut().insert(CONTENT_TYPE, json);
+    read_provider_error(answer)
+}
+
+/// A provider's whole JSON body `raw` of `format`, if `is_response` says it
+/// is one; else the error it says, or an `upstream` fault.
+pub(crate) fn whole_json(
+    format: &str,
+    raw: Bytes,
+    is_response: fn(&Value) -> bool,
+) -> Result<Value, Fault> {
+    let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
+    if is_response(&v) {
+        return Ok(v);
+    }
+    Err(match says_error(&v) {
+        true => said_error(raw),
+        false => Fault::upstream(format!(
+            "the provider's success is not a response of {format}"
+        )),
+    })
+}
+
+/// The error a provider's job answer `v`, of bytes `raw`, says in place of
+/// a job: one that names no job of its own (`id`) and says an error.
+pub(crate) fn job_refused(raw: &Bytes, v: &Value, id: Option<&str>) -> Result<(), Fault> {
+    match id.is_none() && says_error(v) {
+        true => Err(said_error(raw.clone())),
+        false => Ok(()),
+    }
+}
+
+/// The string at `v`, if it is non-empty.
+pub(crate) fn non_empty(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| !s.is_empty())
+}
+
+/// Set a response's content type.
+pub(crate) fn content_type(head: &mut ResponseHead, value: &'static str) {
+    head.headers
+        .insert(CONTENT_TYPE, HeaderValue::from_static(value));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use respan_gateway_core::FaultKind;
+    use serde_json::json;
+
+    #[test]
+    fn float_vector_rejects_empty_non_array_non_numeric_and_non_finite_values() {
+        for bad in [
+            json!([]),
+            json!(null),
+            json!("invalid"),
+            json!([1.0, "x"]),
+            json!([1e39]),
+        ] {
+            assert!(
+                float_vector(&bad).is_err_and(|f| f.is(FaultKind::Provider)),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            float_vector(&json!([0.5, -1.0])).expect("valid"),
+            [0.5, -1.0]
+        );
+    }
+
+    #[test]
+    fn embedding_vectors_enforce_uniform_dimensions_only_when_requested() {
+        let mixed = [json!([1.0, 2.0]), json!([3.0])];
+        assert!(
+            embedding_vectors(mixed.iter(), true, "mismatch")
+                .is_err_and(|f| f.is(FaultKind::Provider) && f.message().contains("mismatch"))
+        );
+        let decoded = embedding_vectors(mixed.iter(), false, "mismatch").expect("mixed allowed");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].index, 0);
+        assert_eq!(decoded[1].index, 1);
+    }
 }

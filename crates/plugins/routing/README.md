@@ -28,6 +28,7 @@ kept. The `Catalog` is the SDK's, shared with the host
 (`Routes::with_catalog`, `Routes::catalog`). A
 candidate that failed its last 3 calls within 30 s goes last. The router
 records `Stats` itself, from each call's `Attempt::head` and outcome.
+Gateway faults leave the candidate's statistics and failure streak intact.
 `Routes::plan(&Ask)` says where a request goes (`Planned`: the `Chosen`
 candidates, why as `By`, and those passed over).
 

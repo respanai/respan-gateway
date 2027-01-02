@@ -105,6 +105,7 @@ fn pricing(p: &Value) -> Option<Price> {
         let per_million = |key| number(&p[key]).map(|n| n * 1e6);
         let mut price = Price::new(input * 1e6, output * 1e6, per_million("input_cache_read"));
         price.cache_write = per_million("input_cache_write");
+        price.cache_write_long = per_million("input_cache_write_1h");
         return Some(price);
     }
     let (input, output) = (number(&p["input"])?, number(&p["output"])?);
@@ -133,7 +134,7 @@ mod tests {
               "architecture": { "input_modalities": ["text", "image"] },
               "top_provider": { "max_completion_tokens": 64000 },
               "pricing": { "prompt": "0.000003", "completion": "0.000015", "input_cache_read": "0.0000003",
-                           "input_cache_write": "0.00000375" },
+                           "input_cache_write": "0.00000375", "input_cache_write_1h": "0.000006" },
               "supported_parameters": ["tools", "reasoning", "temperature"] },
             // Together's: per-million prices, a display name.
             { "id": "meta-llama/Llama-3", "display_name": "Llama 3", "context_length": 8192,
@@ -160,6 +161,7 @@ mod tests {
         assert!((price.input - 3.0).abs() < 1e-9 && (price.output - 15.0).abs() < 1e-9);
         assert!((price.cached_input.unwrap_or_default() - 0.3).abs() < 1e-9);
         assert!((price.cache_write.unwrap_or_default() - 3.75).abs() < 1e-9);
+        assert!((price.cache_write_long.unwrap_or_default() - 6.0).abs() < 1e-9);
         assert_eq!(models[1].price, Some(Price::new(0.88, 0.88, None)));
         assert_eq!(models[2].context_window, Some(32000));
         assert_eq!(models[2].input_modalities, [Modality::Image]);
