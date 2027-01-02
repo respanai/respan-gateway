@@ -26,6 +26,7 @@ pub mod phonic;
 pub mod primeintellect;
 pub mod qwen;
 pub mod runway;
+pub mod sidehop;
 pub mod stepfun;
 pub mod subquadratic;
 pub mod together;
@@ -76,6 +77,7 @@ pub const ALL: &[&Vendor] = &[
     &runway::VENDOR,
     &ideogram::VENDOR,
     &subquadratic::VENDOR,
+    &sidehop::VENDOR,
 ];
 
 /// No models, for a vendor that lists none: Bedrock's are its account's,

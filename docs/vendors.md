@@ -66,6 +66,7 @@ Each vendor is in one of two tiers:
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/cerebras-dark.svg"><img src="assets/vendors/cerebras.svg" width="20" height="20" alt=""></picture> | Cerebras | `cerebras` | `CEREBRAS_API_KEY` | `openai-chat` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/vendors/concentrate-dark.svg"><img src="assets/vendors/concentrate.svg" width="20" height="20" alt=""></picture> | Concentrate | `concentrate` | `CONCENTRATE_API_KEY` | `openai-chat`, `openai-responses`, `decisions` (at `/systemone`), `openai-decisions` |
 | | Subquadratic | `subquadratic` | `SUBQUADRATIC_API_KEY` | `openai-chat`, `openai-responses`, `decisions` (at `/systemone`) |
+| <img src="assets/vendors/sidehop.svg" width="20" height="20" alt=""> | Sidehop | `sidehop` | `SIDEHOP_API_KEY` | `openai-chat`, `anthropic-messages` |
 
 These tables are kept by hand: a vendor added to `ALL` in
 [`crates/vendors`](../crates/vendors/README.md), or a format added to a
