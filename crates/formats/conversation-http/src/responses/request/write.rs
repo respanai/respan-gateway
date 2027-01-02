@@ -5,6 +5,7 @@ use super::{ITEM_ROLE, MESSAGE, ROLES};
 use crate::Schema;
 use crate::fields::media_url;
 use crate::responses::OpenAiResponses;
+use crate::schema::openai_detail_name;
 use crate::schema::{FAILED_RESULT_PREFIX, Own, merge_missing, sealed};
 use respan_gateway_conversation::{Content, Input, Media, MediaSource, Message, Role};
 use respan_gateway_core::Fault;
@@ -172,6 +173,9 @@ pub(super) fn write_media(c: &Content, media: &Media) -> Value {
     if let Some(name) = media.name.as_ref().filter(|_| !image) {
         v["filename"] = name.as_str().into();
     }
+    if let Some(detail) = media.detail.and_then(openai_detail_name).filter(|_| image) {
+        v["detail"] = detail.into();
+    }
     merge_missing(&mut v, native);
     if image && v.get("detail").is_none() {
         v["detail"] = "auto".into();
@@ -249,9 +253,14 @@ fn write_assistant(m: &Message, items: &mut Vec<Value>) -> Result<(), Fault> {
                 let mut v = Map::new();
                 v.insert("type".into(), "function_call".into());
                 v.insert("call_id".into(), id.as_str().into());
-                v.insert("name".into(), name.as_str().into());
+                let fields = OpenAiResponses::fields(native);
+                let own = fields
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .and_then(|namespace| name.strip_prefix(namespace)?.strip_prefix("__"));
+                v.insert("name".into(), own.unwrap_or(name).into());
                 v.insert("arguments".into(), arguments.into());
-                v.extend(OpenAiResponses::fields(native).clone());
+                v.extend(fields.clone());
                 items.push(v.into());
             }
             // Reasoning is Responses' by its item's id or its encrypted content.
