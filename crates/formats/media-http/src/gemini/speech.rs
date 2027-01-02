@@ -2,6 +2,8 @@
 //! [`speech`](respan_gateway_media::speech) kind, [`GeminiSpeech`].
 
 use crate::edge::{bind_provider, sends};
+use crate::openai::OpenAiSpeech;
+use crate::options::pass;
 use respan_gateway_conversation::Usage;
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing};
 use respan_gateway_core::{Connection, Fault, Format, Native, Provider};
@@ -31,6 +33,8 @@ type Key = crate::Own<GeminiSpeech>;
 /// An answer's audio is its `model_output` steps' `audio` contents, base64,
 /// its usage `usage`'s input and output tokens (thoughts included), the rest
 /// of it, its tokens by modality, an [`Output::Native`] `{"usage": {..}}`.
+///
+/// It lets no `provider.options.gemini` setting through: any is refused, 400.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeminiSpeech;
 
@@ -60,14 +64,21 @@ impl Format<ProviderIo, Output, Input> for GeminiSpeech {
     }
 
     fn bind(&self, io: ProviderIo) -> Result<Connection<Output, Input>, Fault> {
-        Ok(bind_provider(io, NAME, post, |_, _| {
+        let vendor = io.vendor().map(str::to_owned);
+        let call =
+            move |head: &mut RequestHead, input: &Input| post(head, input, vendor.as_deref());
+        Ok(bind_provider(io, NAME, call, |_, _| {
             Some(Box::new(Whole::new(read_response)))
         }))
     }
 }
 
 /// The call of `input`.
-fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>, Fault> {
+fn post(
+    head: &mut RequestHead,
+    input: &Input,
+    vendor: Option<&str>,
+) -> Result<Box<dyn Encoder<Input>>, Fault> {
     if input.speed.is_some() {
         return Err(invalid("speed", "is not taken by Gemini speech"));
     }
@@ -111,6 +122,7 @@ fn post(head: &mut RequestHead, input: &Input) -> Result<Box<dyn Encoder<Input>>
             json!({ "speech_config": [{ "voice": voice }] }),
         );
     }
+    pass::<OpenAiSpeech>(&input.native, vendor, "Gemini speech", &[], &mut body)?;
     merge_missing(&mut body, input.native.fields::<Key>());
     let body = serde_json::to_vec(&body)
         .map_err(|e| Fault::internal("a body could not be written").with_source(e))?;
@@ -128,6 +140,9 @@ fn read_response(raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         let data = audio["data"].as_str().and_then(base64_bytes);
         let data =
             data.ok_or_else(|| Fault::upstream("Gemini's speech holds audio not in base64"))?;
+        if data.is_empty() {
+            continue;
+        }
         out.push(Output::Audio(Bytes::from(data)));
         heard = true;
     }
@@ -165,7 +180,7 @@ mod tests {
 
     fn call(input: &Input) -> Result<(RequestHead, Value), Fault> {
         let (mut head, ()) = Request::new(()).into_parts();
-        let mut encoder = post(&mut head, input)?;
+        let mut encoder = post(&mut head, input, None)?;
         let mut out = Vec::new();
         encoder.encode(input, &mut out)?;
         let body = serde_json::from_slice(&out.concat()).expect("a JSON body");
@@ -204,6 +219,24 @@ mod tests {
         assert_eq!(out[0], Output::Audio(Bytes::from_static(b"ID3")));
         assert_eq!(out[1], Output::Usage(Usage::new(9, 66)));
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn empty_audio_parts_do_not_count_as_speech() {
+        let answer = |data: &str| {
+            let v = json!({"steps": [{"content": [
+                {"type": "audio", "data": " "},
+                {"type": "audio", "data": data}
+            ]}], "usage": {"total_input_tokens": 3}});
+            Bytes::from(v.to_string())
+        };
+        let mut out = Vec::new();
+        let fault = read_response(answer(""), &mut out).expect_err("no bytes");
+        assert_eq!(fault.message(), "Gemini's speech answer holds no audio");
+        assert!(out.is_empty());
+        read_response(answer("SUQz"), &mut out).expect("audio");
+        assert_eq!(out[0], Output::Audio(Bytes::from_static(b"ID3")));
+        assert_eq!(out[1], Output::Usage(Usage::new(3, 0)));
     }
 
     #[test]

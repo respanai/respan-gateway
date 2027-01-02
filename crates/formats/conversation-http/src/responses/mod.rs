@@ -18,10 +18,15 @@
 //! and a `summary` of `auto`) are the kind's.
 //!
 //! A call whose client speaks another format, which can name no response,
-//! asks to store nothing (`store: false`) and for its reasoning encrypted
-//! (`include: ["reasoning.encrypted_content"]`), as that reasoning's
-//! signature, which its client sends back, is the only way it reaches a
-//! later call.
+//! asks to store nothing (`store: false`) and, unless its model is a GPT
+//! before GPT-5, which has no reasoning and refuses the ask, for its
+//! reasoning encrypted (`include: ["reasoning.encrypted_content"]`), as that
+//! reasoning's signature, which its client sends back, is the only way it
+//! reaches a later call. A call in this format to such a GPT is written
+//! that ask only if the request it came as made it: one a plugin added to
+//! the call, before the model it is sent was chosen, is not. (Responses over
+//! WebSocket adds the ask to a `store: false` turn before it is a request,
+//! so there it reads as the client's own.)
 //!
 //! What the kind has no form for stays native to this format and is dropped
 //! in translation: `previous_response_id` and `conversation` (another
@@ -30,6 +35,9 @@
 //! the rest of `reasoning` (`generate_summary`, a summary but `auto`), `metadata`, built-in tools (web search,
 //! file search, computer use, code interpreter, MCP) and the items they
 //! make, and the rest of what the request says beyond the spec's defaults.
+//! Namespaces of function tools are flattened to `{namespace}__{name}` for
+//! other formats and rebuilt for Responses, with matching calls mapped back
+//! to `{name, namespace}`.
 //! A request with stop sequences cannot be written, as Responses has none.
 //!
 //! # Responses as events
@@ -95,7 +103,9 @@ use crate::schema::{
     unsupported_fields, unwritable_content, usage_extra,
 };
 
-use respan_gateway_conversation::{Assembled, Content, Finish, Input, Output, Start, Usage};
+use respan_gateway_conversation::{
+    Assembled, CacheMark, Content, Finish, Input, Output, Start, Usage,
+};
 use respan_gateway_core::Provider;
 use respan_gateway_core::{Connection, Fault, Format};
 use respan_gateway_http::{ClientIo, Encoder, ProviderIo};
@@ -131,6 +141,13 @@ impl OpenAiResponses {
         serde_json::from_slice::<Instructions>(body)
             .is_ok_and(|b| crate::schema::says(&b.instructions))
     }
+}
+
+/// Whether the model of the call `v` may be asked for its reasoning
+/// encrypted; one that names none may.
+fn takes_encrypted_reasoning(v: &Map<String, Value>) -> bool {
+    let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+    crate::openai::takes_encrypted_reasoning(model)
 }
 
 impl Format<ClientIo, Input, Output> for OpenAiResponses {
@@ -194,20 +211,65 @@ impl Schema for OpenAiResponses {
     const CARRIED: &'static [&'static str] =
         &["openai-beta", "openai-organization", "openai-project"];
     /// The structured output requirement is in `text`; whether the request
-    /// had `instructions` is said by `request::write_input`.
-    const OWN: &'static [&'static str] = &["text", "reasoning", request::INSTRUCTIONS];
+    /// had `instructions` is said by `request::write_input`, and namespace
+    /// descriptions are kept once under `NAMESPACE_DESCRIPTIONS`.
+    const OWN: &'static [&'static str] = &[
+        "text",
+        "reasoning",
+        request::INSTRUCTIONS,
+        request::NAMESPACE_DESCRIPTIONS,
+    ];
     type Decoding = ResponsesDecoder;
 
+    fn cache_field(mark: CacheMark) -> Option<(&'static str, Value)> {
+        crate::schema::openai_cache_field(mark, true)
+    }
+
+    fn cache_mark(fields: &Map<String, Value>) -> Option<(&'static str, CacheMark)> {
+        crate::schema::openai_cache_mark(fields, true)
+    }
+
     /// A client of another format can name no response: none is stored,
-    /// and its reasoning comes signed, for its client to send back.
+    /// and its reasoning comes signed, for its client to send back, where its
+    /// model has any (`takes_encrypted_reasoning`). It is sent only the
+    /// effort and sampling its model takes (`fit_gpt`).
     fn translated(_: &Input, v: &mut Map<String, Value>) {
+        crate::openai::fit_gpt(v, true);
         v.entry("store").or_insert(false.into());
-        let include = v.entry("include").or_insert_with(|| json!([]));
-        if let Some(include) = include.as_array_mut() {
-            let encrypted = json!("reasoning.encrypted_content");
-            if !include.contains(&encrypted) {
-                include.push(encrypted);
+        // WARN: a GPT that refuses the ask for its reasoning encrypted is
+        // not asked.
+        if takes_encrypted_reasoning(v) {
+            let include = v.entry("include").or_insert_with(|| json!([]));
+            if let Some(include) = include.as_array_mut() {
+                let encrypted = json!(conversations::ENCRYPTED);
+                if !include.contains(&encrypted) {
+                    include.push(encrypted);
+                }
             }
+        }
+    }
+
+    /// A model with no reasoning (`takes_encrypted_reasoning`) is asked for
+    /// it encrypted only if the client's `original` request asked: what a
+    /// plugin added to the call, before the model it is sent was chosen, is
+    /// not written, as the model refuses the ask.
+    fn respell(original: &Value, v: &mut Map<String, Value>) {
+        let encrypted = json!(conversations::ENCRYPTED);
+        let original = original.get("include");
+        let asked = original
+            .and_then(Value::as_array)
+            .is_some_and(|include| include.contains(&encrypted));
+        if asked || takes_encrypted_reasoning(v) {
+            return;
+        }
+        let Some(include) = v.get_mut("include").and_then(Value::as_array_mut) else {
+            return;
+        };
+        // WARN: an ask for encrypted reasoning this GPT refuses is dropped,
+        // and with it an `include` it leaves empty.
+        include.retain(|i| *i != encrypted);
+        if include.is_empty() {
+            v.remove("include");
         }
     }
 
@@ -224,11 +286,8 @@ impl Schema for OpenAiResponses {
         chat.options.max_output_tokens = v["max_output_tokens"].as_u64();
         chat.options.temperature = v["temperature"].as_f64();
         chat.options.top_p = v["top_p"].as_f64();
-        chat.user = v["user"].as_str().map(Into::into);
         chat.native = OpenAiResponses::native(unsupported_fields(v, KNOWN, DEFAULTS));
-        if chat.user.is_some() {
-            edit_native::<Self, _>(&mut chat.native, |f| f.shift_remove("user"));
-        }
+        crate::schema::read_openai_options::<Self>(&mut chat);
         // Its leading system message goes back as `instructions` alone.
         if crate::schema::says(&v["instructions"]) {
             let instructions = request::INSTRUCTIONS.into();
@@ -238,8 +297,8 @@ impl Schema for OpenAiResponses {
         request::read_tools(v, &mut chat);
         edit_native::<Self, _>(&mut chat.native, |_| {});
         request::read_format(v, &mut chat);
-        chat.options.service_tier = crate::schema::take_text::<Self>(&mut chat, "service_tier");
         request::read_reasoning(&mut chat);
+        crate::schema::lift_marks::<Self>(&mut chat);
         Ok(chat)
     }
 
@@ -248,11 +307,7 @@ impl Schema for OpenAiResponses {
         let mut v = Map::new();
         request::write_input(chat, &mut v)?;
         request::write_tools(chat, &mut v)?;
-        crate::schema::set(
-            &mut v,
-            "service_tier",
-            chat.options.service_tier.clone().map(Into::into),
-        );
+        crate::schema::write_openai_options(chat, &mut v);
         crate::schema::set(
             &mut v,
             "max_output_tokens",
@@ -264,7 +319,6 @@ impl Schema for OpenAiResponses {
             chat.options.temperature.map(Into::into),
         );
         crate::schema::set(&mut v, "top_p", chat.options.top_p.map(Into::into));
-        crate::schema::set(&mut v, "user", chat.user.clone().map(Into::into));
         request::write_format(chat, &mut v);
         request::write_reasoning(chat, &mut v)?;
         Ok(v)
@@ -290,6 +344,15 @@ impl Schema for OpenAiResponses {
         Box::new(encode::Events::default())
     }
 
+    fn response_encoder(
+        &self,
+        head: &mut respan_gateway_http::http::response::Parts,
+        request: &respan_gateway_http::http::Request<respan_gateway_http::bytes::Bytes>,
+    ) -> Box<dyn Encoder<Output>> {
+        let encoder = crate::schema::response_encoder(*self, head, request);
+        encode::Namespaced::wrap(encoder, request.body())
+    }
+
     fn error_body(fault: &Fault) -> Value {
         let code = fault.code();
         let error = json!({ "message": fault.message(), "type": error_type(fault), "param": null, "code": code });
@@ -303,6 +366,8 @@ pub(crate) fn usage_of(u: &Value) -> Result<Usage, Fault> {
     let mut usage = Usage::new(n("/input_tokens")?, n("/output_tokens")?);
     usage.cached_input_tokens = n("/input_tokens_details/cached_tokens")?;
     usage.cache_write_input_tokens = n("/input_tokens_details/cache_write_tokens")?;
+    let long = n("/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens")?;
+    usage.cache_write_long_input_tokens = long.min(usage.cache_write_input_tokens);
     usage.reasoning_tokens = n("/output_tokens_details/reasoning_tokens")?;
     Ok(usage)
 }
@@ -324,10 +389,20 @@ pub(crate) fn extra_usage(u: &Value) -> Map<String, Value> {
 fn usage_body(u: &Usage, more: &Map<String, Value>) -> Value {
     // Both are required, 0 included: a client that validates replies refuses
     // a usage without either.
-    let input = json!({
+    let long = u
+        .cache_write_long_input_tokens
+        .min(u.cache_write_input_tokens);
+    let mut input = json!({
         "cached_tokens": u.cached_input_tokens,
         "cache_write_tokens": u.cache_write_input_tokens,
     });
+    // A usage read in this format says its own lifetimes, in `more`.
+    if long > 0 {
+        input["cache_write_tokens_details"] = json!({
+            "ttl_30m_tokens": u.cache_write_input_tokens - long,
+            "ttl_12h_tokens": long,
+        });
+    }
     let mut body = json!({
         "input_tokens": u.input_tokens,
         "input_tokens_details": input,

@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { McpOverview, McpServer, McpTools } from "@/lib/api";
@@ -114,6 +114,49 @@ describe("ToolsPage", () => {
     await userEvent.click(master);
     const puts = calls.filter((c) => c.key.startsWith("PUT "));
     expect(puts.map((c) => c.key).sort()).toEqual(["issue_0", "issue_1", "issue_2"].map((n) => `PUT /ui/api/mcp/github/tools/${n}`));
+  });
+
+  it("refreshes tool switches only after every bulk update has settled", async () => {
+    let finishSearch!: (response: Response) => void;
+    let finishDelete!: (response: Response) => void;
+    const search = new Promise<Response>((resolve) => { finishSearch = resolve; });
+    const remove = new Promise<Response>((resolve) => { finishDelete = resolve; });
+    let deleteEnabled = true;
+    const calls = serve({
+      "GET /ui/api/mcp": () => json(overview),
+      "GET /ui/api/mcp/github/tools": () => json({
+        ...tools,
+        tools: tools.tools.map((t) => t.name === "delete_repo" ? { ...t, enabled: deleteEnabled } : t),
+      }),
+      "PUT /ui/api/mcp/github/tools/search_issues": () => search,
+      "PUT /ui/api/mcp/github/tools/delete_repo": () => remove,
+    });
+    const { client } = renderApp(<ToolsPage />);
+    await userEvent.click((await screen.findAllByRole("button", { name: /Tools/ }))[0]);
+    await userEvent.click(await screen.findByRole("switch", { name: "Turn all tools off" }));
+    await waitFor(() => expect(calls.filter((c) => c.key.startsWith("PUT "))).toHaveLength(2));
+    await act(async () => {
+      finishSearch(json({ error: { message: "could not update tool" } }, 500));
+      await search;
+    });
+
+    try {
+      // One update has failed, but the other has not reached the server yet.
+      // Refetching now would cache a list that predates the successful update.
+      expect(client.isMutating()).toBe(1);
+      expect(calls.filter((c) => c.key === "GET /ui/api/mcp/github/tools")).toHaveLength(1);
+      expect(screen.getByRole("switch", { name: "Turn all tools on" })).toBeDisabled();
+    } finally {
+      deleteEnabled = false;
+      finishDelete(new Response(null, { status: 204 }));
+    }
+
+    await waitFor(() => {
+      expect(screen.getByRole("switch", { name: "Offer search_issues" })).toBeChecked();
+      expect(screen.getByRole("switch", { name: "Offer delete_repo" })).not.toBeChecked();
+      expect(client.isMutating()).toBe(0);
+    });
+    expect(calls.filter((c) => c.key === "GET /ui/api/mcp/github/tools")).toHaveLength(2);
   });
 
   it("says why a server would not list, and how to log in again", async () => {

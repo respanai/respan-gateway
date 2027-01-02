@@ -31,15 +31,17 @@ pub use speech::OpenAiSpeech;
 pub use transcriptions::OpenAiTranscriptions;
 pub use videos::OpenAiVideos;
 
-use crate::edge::{bind_provider, boolean, sends, whole_number};
+use crate::edge::{
+    bind_provider, boolean, content_type, event_json, json_bytes, sends, whole_json, whole_number,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use respan_gateway_conversation::{Media, MediaSource, Usage};
+use respan_gateway_conversation_http::Schema;
 use respan_gateway_conversation_http::fields::{
-    self, base64_bytes, merge_missing, rest_of, set, unix_now,
+    self, base64_bytes, media_type, merge_missing, rest_of, set, unix_now,
 };
 use respan_gateway_conversation_http::openai::OpenAiChat;
-use respan_gateway_conversation_http::{Schema, read_provider_error};
 use respan_gateway_core::{Connection, ErrorCode, EventSink, Fault, Native};
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_http::http::header::CONTENT_TYPE;
@@ -82,6 +84,23 @@ impl Form<'_> {
             Some(parsed) => parsed.clone(),
             None => parse_fields(self.headers, self.raw),
         }
+    }
+}
+
+/// A client's native fields as a call carries them: a `provider` is the
+/// gateway's own field (`provider.options`) and goes no further, but to a
+/// vendor whose own it is (`owned`, `ProviderIo::owns`).
+pub(crate) fn sent_fields(
+    fields: &Map<String, Value>,
+    owned: bool,
+) -> std::borrow::Cow<'_, Map<String, Value>> {
+    match fields.contains_key("provider") && !owned {
+        true => {
+            let mut sent = fields.clone();
+            sent.remove("provider");
+            std::borrow::Cow::Owned(sent)
+        }
+        false => std::borrow::Cow::Borrowed(fields),
     }
 }
 
@@ -131,7 +150,7 @@ fn parse_fields(headers: &HeaderMap, raw: &Bytes) -> Result<Fields, Fault> {
 fn mime_of(content_type: Option<&str>, filename: &str, content: &[u8]) -> String {
     let said = content_type
         .and_then(|c| c.split(';').next())
-        .map(|c| c.trim().to_ascii_lowercase())
+        .map(media_type)
         .filter(|c| !c.is_empty() && c != "application/octet-stream");
     let extension = filename
         .rsplit_once('.')
@@ -192,11 +211,12 @@ pub(crate) fn sniff(content: &[u8]) -> Option<&'static str> {
 }
 
 /// A file name for media of type `mime` that has none, such as `image.png`.
-fn file_name(media: &Media, stem: &str) -> String {
+pub(crate) fn file_name(media: &Media, stem: &str) -> String {
     if let Some(name) = &media.name {
         return name.clone();
     }
-    let found = MIME.iter().find(|(_, m)| *m == media.mime_type);
+    let mime = media_type(&media.mime_type);
+    let found = MIME.iter().find(|(_, m)| *m == mime);
     format!("{stem}.{}", found.map_or("bin", |(ext, _)| ext))
 }
 
@@ -252,6 +272,30 @@ fn take_count(map: &mut Map<String, Value>, key: &str) -> Result<Option<u32>, Fa
         .and_then(|n| u32::try_from(n).ok())
         .map(Some)
         .ok_or_else(|| invalid(key, "must be a whole number"))
+}
+
+/// The integer field `key`, taken from `map`, such as a seed.
+fn take_integer(map: &mut Map<String, Value>, key: &str) -> Result<Option<i64>, Fault> {
+    let number = match map.remove(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(_) => None,
+    };
+    number
+        .map(Some)
+        .ok_or_else(|| invalid(key, "must be a whole number"))
+}
+
+/// The boolean field `key`, taken from `map`: JSON's, or a form's text of
+/// one.
+fn take_flag(map: &mut Map<String, Value>, key: &str) -> Result<Option<bool>, Fault> {
+    match map.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => boolean(&v)
+            .map(Some)
+            .ok_or_else(|| invalid(key, "must be true or false")),
+    }
 }
 
 /// Whether a field says true: JSON's `true`, or a form's `true`.
@@ -315,71 +359,10 @@ fn unb64(text: &str) -> Option<Bytes> {
     base64_bytes(text).map(Bytes::from)
 }
 
-/// `v` as JSON bytes.
-fn json_bytes(v: &Map<String, Value>) -> Result<Bytes, Fault> {
-    serde_json::to_vec(v)
-        .map(Bytes::from)
-        .map_err(|e| Fault::internal("a body could not be written").with_source(e))
-}
-
 /// One server-sent event of `v`, without a name, as OpenAI's SDKs read it
 /// by its `type`.
 fn sse_event(v: &Value) -> String {
     respan_gateway_sse::event(None, v)
-}
-
-/// The JSON of a provider's stream event `raw` of `format`: `None` for one
-/// with no data or `[DONE]`; data that is no JSON as a string; an error
-/// event as its fault.
-fn event_json(_format: &str, raw: &[u8]) -> Result<Option<Value>, Fault> {
-    let Some(data) = respan_gateway_sse::event_data(raw) else {
-        return Ok(None);
-    };
-    if data.trim() == "[DONE]" {
-        return Ok(None);
-    }
-    let Ok(v) = serde_json::from_str::<Value>(&data) else {
-        return Ok(Some(Value::String(data)));
-    };
-    match says_error(&v) {
-        true => Err(said_error(Bytes::from(data))),
-        false => Ok(Some(v)),
-    }
-}
-
-/// Whether a provider's JSON says an error: an `error` type, or an `error`
-/// that says something.
-fn says_error(v: &Value) -> bool {
-    v["type"] == "error"
-        || match &v["error"] {
-            Value::Object(o) => !o.is_empty(),
-            Value::String(s) => !s.is_empty(),
-            _ => false,
-        }
-}
-
-/// The fault of an error a provider said in a success: read
-/// as its error answers are, a 502 unless it says another status.
-fn said_error(raw: Bytes) -> Fault {
-    let mut answer = http::Response::new(raw);
-    let json = HeaderValue::from_static("application/json");
-    answer.headers_mut().insert(CONTENT_TYPE, json);
-    read_provider_error(answer)
-}
-
-/// A provider's whole JSON body `raw` of `format`, if `is_response` says it
-/// is one; else the error it says, or an `upstream` fault.
-fn whole_json(format: &str, raw: Bytes, is_response: fn(&Value) -> bool) -> Result<Value, Fault> {
-    let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    if is_response(&v) {
-        return Ok(v);
-    }
-    Err(match says_error(&v) {
-        true => said_error(raw),
-        false => Fault::upstream(format!(
-            "the provider's success is not a response of {format}"
-        )),
-    })
 }
 
 /// A provider's answer of `format` that cannot be read, such as a
@@ -500,12 +483,6 @@ fn write_field(form: &mut Writer, name: &str, value: &Value) {
     }
 }
 
-/// Set a response's content type.
-fn content_type(head: &mut ResponseHead, value: &'static str) {
-    head.headers
-        .insert(CONTENT_TYPE, HeaderValue::from_static(value));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +498,15 @@ mod tests {
         assert_eq!(mime_of(None, "upload", png), "image/png");
         assert_eq!(mime_of(None, "upload", b"RIFF\0\0\0\0WAVEfmt"), "audio/wav");
         assert_eq!(mime_of(None, "x", b"?"), "application/octet-stream");
+        assert_eq!(mime_of(Some("IMAGE/JPG"), "upload", png), "image/jpeg");
+    }
+
+    #[test]
+    fn a_jpg_without_a_name_is_named_as_a_jpeg() {
+        let jpg = Media::new("image/jpg", MediaSource::Bytes(Bytes::from_static(b"\xFF")));
+        assert_eq!(file_name(&jpg, "image"), "image.jpg");
+        let upper = Media::new("IMAGE/PNG", MediaSource::Bytes(Bytes::from_static(b"\x89")));
+        assert_eq!(file_name(&upper, "image"), "image.png");
     }
 
     #[test]
@@ -591,5 +577,14 @@ mod tests {
         assert_eq!(framing["stream"], "true", "the framing gets the text");
         let parsed = original.memo(|_| -> Result<Fields, Fault> { unreachable!("parsed again") });
         assert!(parsed.is_some_and(Result::is_ok), "both read the one parse");
+    }
+
+    #[test]
+    fn provider_goes_no_further_but_to_a_vendor_whose_own_it_is() {
+        let fields = serde_json::json!({ "provider": { "options": {} }, "user": "u" });
+        let fields = fields.as_object().cloned().unwrap_or_default();
+        let sent = sent_fields(&fields, false);
+        assert!(sent.get("provider").is_none() && sent["user"] == "u");
+        assert!(sent_fields(&fields, true).contains_key("provider"));
     }
 }
