@@ -126,6 +126,16 @@ impl ResponseFields {
         true
     }
 
+    fn grounded(&self, start: Option<&Start>) -> bool {
+        let obj = |m: &Map<String, Value>| search_grounded(&Value::Object(m.clone()));
+        obj(&self.candidate)
+            || self.more.iter().any(search_grounded)
+            || obj(&self.top)
+            || start
+                .and_then(|s| GeminiGenerate::value(&s.native))
+                .is_some_and(search_grounded)
+    }
+
     /// The response of `parts` and the rest.
     pub(super) fn finish(
         self,
@@ -135,7 +145,7 @@ impl ResponseFields {
         usage: &Usage,
     ) -> Result<Value, Fault> {
         let reason = reason_of(finish)?;
-        let grounded = search_grounded(&Value::Object(self.candidate.clone()));
+        let grounded = self.grounded(start);
         let mut body = Map::new();
         body.extend(own_fields::<GeminiGenerate>(start));
         let blocked = reason == BLOCKED;
@@ -235,6 +245,7 @@ impl EventStream {
         let mut candidate = Map::new();
         candidate.insert("content".into(), json!({ "role": "model", "parts": parts }));
         candidate.insert("index".into(), 0.into());
+        let grounded = last.is_some() && self.fields.grounded(self.start.as_ref());
         let mut blocked = false;
         if let Some(finish) = last {
             let reason = reason_of(finish)?;
@@ -250,7 +261,6 @@ impl EventStream {
             v.insert("candidates".into(), candidates.into());
         }
         if last.is_some() {
-            let grounded = search_grounded(&Value::Object(self.fields.candidate.clone()));
             if let Some(usage) = usage_body_grounded(&self.usage, &self.fields.usage, grounded) {
                 v.insert("usageMetadata".into(), usage);
             }

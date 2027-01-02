@@ -774,6 +774,57 @@ fn search_grounding_does_not_count_tool_context_as_input() {
             ..
         })
     )));
+    let canonical: Vec<_> = events
+        .iter()
+        .filter(|event| super::decode::Chunk::of(event).is_none())
+        .cloned()
+        .collect();
+    let streamed = stream_events(&stream_of(&canonical).expect("encoded stream"));
+    let last_usage = streamed
+        .iter()
+        .find_map(|chunk| chunk.get("usageMetadata"))
+        .expect("usageMetadata");
+    assert_eq!(last_usage["promptTokenCount"], 10);
+    assert_eq!(last_usage["toolUsePromptTokenCount"], 150);
+    assert_eq!(last_usage["totalTokenCount"], 180);
+
+    let extra_candidate = json!({
+        "candidates": [
+            {
+                "content": { "role": "model", "parts": [{ "text": "first" }] },
+                "finishReason": "STOP", "index": 0
+            },
+            {
+                "content": { "role": "model", "parts": [{ "text": "second" }] },
+                "groundingMetadata": { "webSearchQueries": ["weather"] },
+                "finishReason": "STOP", "index": 1
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+            "candidatesTokenCount": 20, "totalTokenCount": 180
+        }
+    });
+    let extra_events = decode_body(&extra_candidate);
+    let extra_written = body_of(&extra_events).expect("multi-candidate body");
+    assert_eq!(extra_written["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(extra_written["usageMetadata"]["totalTokenCount"], 180);
+
+    let top_level = json!({
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": "answer" }] },
+            "finishReason": "STOP", "index": 0
+        }],
+        "groundingMetadata": { "webSearchQueries": ["weather"] },
+        "usageMetadata": {
+            "promptTokenCount": 10, "toolUsePromptTokenCount": 150,
+            "candidatesTokenCount": 20, "totalTokenCount": 180
+        }
+    });
+    let top_events = decode_body(&top_level);
+    let top_written = body_of(&top_events).expect("top-level body");
+    assert_eq!(top_written["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(top_written["usageMetadata"]["totalTokenCount"], 180);
 }
 
 #[test]

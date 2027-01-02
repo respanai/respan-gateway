@@ -198,7 +198,7 @@ impl GeminiDecoder {
             self.response = last;
         }
         let candidates = v["candidates"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        self.search_grounded |= candidates.iter().any(search_grounded);
+        self.search_grounded |= search_grounded(v) || candidates.iter().any(search_grounded);
         for (at, c) in candidates.iter().enumerate() {
             if at > 0 {
                 self.other(json!({ "type": "candidate", "candidate": c }), out);
