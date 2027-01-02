@@ -319,10 +319,14 @@ impl VendorProvider {
         auth: HeaderMap,
     ) -> Result<Connect, Fault> {
         let follow = match format.reach() {
-            Reach::Session { binary_text } => {
+            Reach::Session {
+                binary_text,
+                first_frame_auth,
+            } => {
                 let transport = WsTransport::new(base)?
                     .with_network(&self.network)?
                     .with_binary_text(binary_text)
+                    .with_first_frame_auth(first_frame_auth)
                     .with_limits(self.sessions);
                 return Ok(Arc::new(transport.with_headers(auth)?.connect()));
             }
@@ -418,7 +422,10 @@ mod tests {
         }
         fn reach(&self) -> Reach {
             match self.session {
-                true => Reach::Session { binary_text: false },
+                true => Reach::Session {
+                    binary_text: false,
+                    first_frame_auth: None,
+                },
                 false => Reach::Http { follow: None },
             }
         }

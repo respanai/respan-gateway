@@ -28,7 +28,7 @@ use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::ideogram::IdeogramImages;
-use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
+use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions, MetaVideos};
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
@@ -42,8 +42,8 @@ use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_plugin_routing::{Model, Routes};
 use respan_gateway_realtime as realtime;
 use respan_gateway_realtime_ws::{
-    DashScopeLive, GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta,
-    PhonicSts, SessionModel, requested_model,
+    DashScopeLive, GeminiLive, GeminiLiveInteractions, MetaRealtime, MistralRealtime, OpenAiLive,
+    OpenAiRealtime, OpenAiRealtimeBeta, PhonicSts, SessionModel, requested_model,
 };
 
 /// The kinds of traffic this binary carries, as the admin API and routing
@@ -311,6 +311,7 @@ pub fn formats() -> Vec<KnownFormat> {
         KnownFormat::provider_only(kind::VIDEO, &ZaiVideos),
         KnownFormat::provider_only(kind::VIDEO, &ViduVideos),
         KnownFormat::provider_only(kind::TRANSCRIPTION, &MetaTranscriptions),
+        KnownFormat::provider_only(kind::VIDEO, &MetaVideos),
         KnownFormat::provider_only(kind::VIDEO, &MiniMaxVideos),
         KnownFormat::provider_only(kind::SPEECH, &MiniMaxSpeech),
         KnownFormat::provider_only(kind::SPEECH, &ElevenLabsSpeech),
@@ -325,11 +326,19 @@ pub fn formats() -> Vec<KnownFormat> {
         session(kind::REALTIME, GeminiLive, GeminiLive::PATH, true).model(realtime()),
         session(
             kind::REALTIME,
+            GeminiLiveInteractions,
+            GeminiLiveInteractions::PATH,
+            false,
+        )
+        .model(realtime()),
+        session(
+            kind::REALTIME,
             MistralRealtime,
             MistralRealtime::PATH,
             false,
         )
         .model(realtime()),
+        session(kind::REALTIME, MetaRealtime, MetaRealtime::PATH, false).model(realtime()),
         session(kind::REALTIME, PhonicSts, PhonicSts::PATH, false).model(realtime()),
         KnownFormat::of(kind::VIDEO, endpoints::OMNI, GeminiOmni)
             .model(Model::of(video::Input::model, video::Input::set_model)),

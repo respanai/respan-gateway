@@ -52,6 +52,9 @@ const FORMATS: &[(&str, &str)] = &[
 /// fields, such as `asr_options.enable_itn`, are its `parameters`. A translation, a prompt and a temperature are refused, 400,
 /// before the call.
 ///
+/// `qwen-audio-4-asr` takes the audio as an `input_audio` part and answers its
+/// text at the top of its body, not in an `output`.
+///
 /// An answer's text is its `output.text`, or its first choice's text, a
 /// [`Transcript`] of the seconds its usage counts. Its usage is the seconds
 /// billed, [`Output::Seconds`], and its tokens, if any, [`Output::Usage`].
@@ -134,7 +137,13 @@ fn post(
     merge_missing(&mut parameters, input.native.fields::<Key>());
     let mut body = Map::new();
     set(&mut body, "model", input.model.clone());
-    let message = json!({ "role": "user", "content": [{ "audio": data }] });
+    let content = match input.model.as_deref() {
+        Some("qwen-audio-4-asr") => {
+            json!({ "type": "input_audio", "input_audio": { "data": data } })
+        }
+        _ => json!({ "audio": data }),
+    };
+    let message = json!({ "role": "user", "content": [content] });
     body.insert("input".into(), json!({ "messages": [message] }));
     body.insert("parameters".into(), parameters.into());
     let body = serde_json::to_vec(&body)
@@ -151,7 +160,9 @@ fn read_response() -> Box<dyn Decoder<Output>> {
         }
         let output = &v["output"];
         let chosen = &output["choices"][0]["message"]["content"][0]["text"];
-        let text = output["text"].as_str().or(chosen.as_str());
+        let text = (output["text"].as_str())
+            .or(chosen.as_str())
+            .or(v["text"].as_str());
         let text = text.ok_or_else(|| Fault::upstream("DashScope's answer holds no transcript"))?;
         let usage = &v["usage"];
         let seconds = usage["duration"].as_f64().or(usage["seconds"].as_f64());
@@ -199,6 +210,34 @@ mod tests {
             assert_eq!(body["parameters"]["asr_options"]["language"], "fr");
             assert_eq!(body["parameters"]["language_hints"], json!(["fr"]));
         }
+    }
+
+    #[test]
+    fn qwen_audio_4_takes_an_input_audio_part() {
+        let url = "https://example.com/a.wav";
+        let mut input = Input::new(Media::new("audio/wav", MediaSource::Url(url.into())));
+        input.model = Some("qwen-audio-4-asr".into());
+        let mut head = http::Request::new(()).into_parts().0;
+        let mut body = Vec::new();
+        let mut encoder = post(&mut head, &input, None).expect("a call");
+        encoder.encode(&input, &mut body).expect("a body");
+        let body: Value = serde_json::from_slice(&body[0]).expect("JSON");
+        assert_eq!(
+            body["input"]["messages"][0]["content"],
+            json!([{ "type": "input_audio", "input_audio": { "data": url } }])
+        );
+    }
+
+    #[test]
+    fn qwen_audio_4_answers_at_the_top_of_its_body() {
+        let answer = json!({"sentence": {"text": "Hello. "}, "text": "Hello. ",
+            "usage": {"duration": 3, "input_tokens": 0, "output_tokens": 0}});
+        let mut transcript = Transcript::new("Hello.");
+        transcript.duration = Some(3.0);
+        assert_eq!(
+            read(answer),
+            [Output::Transcript(transcript), Output::Seconds(3.0)]
+        );
     }
 
     #[test]

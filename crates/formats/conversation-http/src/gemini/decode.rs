@@ -207,7 +207,7 @@ impl GeminiDecoder {
             let mut last = std::mem::take(&mut self.candidate);
             self.changed("candidate_fields", fields, &mut last, out);
             self.candidate = last;
-            if let Some(reason) = c["finishReason"].as_str() {
+            if let Some(reason) = c["finishReason"].as_str().filter(|s| !s.is_empty()) {
                 self.close(out);
                 let finish = match (finish_of(reason), self.called) {
                     (Finish::Stop, true) => Finish::ToolUse,
@@ -217,7 +217,12 @@ impl GeminiDecoder {
                 self.done = true;
             }
         }
-        if candidates.is_empty() && says(&v["promptFeedback"]["blockReason"]) {
+        if candidates.is_empty()
+            && v["promptFeedback"]["blockReason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.close(out);
             let filtered = Finish::native(GeminiGenerate::native(BLOCKED), Some(Finish::Filtered));
             out.push(Output::finished(filtered));
             self.done = true;
@@ -256,6 +261,9 @@ impl Chunk {
 impl GeminiDecoder {
     /// The events of one stream event, `raw`.
     pub(crate) fn event(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
+        if self.done {
+            return Ok(());
+        }
         let Some(v) = event_json(&raw) else {
             unreadable_event::<GeminiGenerate>(&raw, out);
             return Ok(());
@@ -291,6 +299,10 @@ impl GeminiDecoder {
 impl respan_gateway_http::Decoder<Output> for GeminiDecoder {
     fn decode(&mut self, raw: Bytes, out: &mut Vec<Output>) -> Result<(), Fault> {
         self.event(raw, out)
+    }
+
+    fn done(&self) -> bool {
+        self.done
     }
 
     fn end(&mut self, end: Result<(), Fault>, out: &mut Vec<Output>) -> Result<(), Fault> {

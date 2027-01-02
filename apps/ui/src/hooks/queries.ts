@@ -83,7 +83,6 @@ export function useExplain(model: string, kind: string, client?: string) {
     queryKey: ["explain", model, kind, client ?? ""] as const,
     queryFn: ({ signal }) => api.explain({ model, kind, client }, signal),
     enabled: model.length > 0,
-    placeholderData: (previous) => previous,
   });
 }
 

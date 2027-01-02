@@ -36,8 +36,10 @@ use super::{Framing, Schema, StreamResponse};
 /// [`StreamResponse`] says, else as the client's original request
 /// ([`Original`]) did, else for one. The client's request, if of this format,
 /// carries its spec's headers and query parameters ([`Schema::CARRIED`],
-/// [`Schema::CARRIED_QUERY`]) and gives its spelling of a field the format
-/// spells two ways ([`Schema::respell`]). `Err` with `config` for live input.
+/// [`Schema::CARRIED_QUERY`]) and finishes the call ([`Schema::respell`]):
+/// its spelling of a field the format spells two ways, and nothing added
+/// that it did not ask and its model refuses. `Err` with `config` for live
+/// input.
 pub(crate) fn post<C: Schema>(
     schema: C,
     head: &mut RequestHead,
@@ -75,7 +77,7 @@ pub(crate) fn post<C: Schema>(
         head.headers.entry(*name).or_insert(value);
     }
     let stream = stream.map(|s| s.0).unwrap_or_else(|| {
-        let asked = original.and_then(|w| w.memo(|r| probe(r.body())));
+        let asked = original.and_then(|w| w.memo(asked::<C>));
         asked.is_none_or(|asked| asked.stream)
     });
     match input.and_then(|input| schema.target(input, stream).transpose()) {
@@ -116,11 +118,11 @@ pub(crate) fn own_request<'a, C: Schema>(
         .filter(|r| schema.accepts(r))
 }
 
-/// Writes a conversation as a request, asking for a stream if `stream`, in
-/// the spelling of the client's `original` request, then what the format
-/// adds ([`Schema::finish`]). What cannot be written is the client's fault:
-/// without the bytes it came as, the gateway cannot tell an edit from the
-/// request.
+/// Writes a conversation as a request, asking for a stream if `stream`,
+/// finished as the client's `original` request asks ([`Schema::respell`]),
+/// then what the format adds ([`Schema::finish`]). What cannot be written
+/// is the client's fault: without the bytes it came as, the gateway cannot
+/// tell an edit from the request.
 struct RequestEncoder<C> {
     schema: C,
     stream: bool,
@@ -449,7 +451,16 @@ impl<D: Decoder<Output>> Decoder<Output> for Held<D> {
         let from = out.len();
         let result = self.reading.decode(raw, out);
         self.hold(out, from, result.is_err());
+        // The body stops at `done` without calling `end`. A quiet success
+        // still gives its start and any usage held behind it.
+        if result.is_ok() && self.reading.done() {
+            out.append(&mut self.held);
+        }
         result
+    }
+
+    fn done(&self) -> bool {
+        self.reading.done()
     }
 
     /// A broken stream ends at once; one that ended well gives what its

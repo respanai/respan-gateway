@@ -166,6 +166,8 @@ export interface Price {
   cached_input?: number;
   /** Of each input token written to a cache. */
   cache_write?: number;
+  /** Of each input token written to a cache for the longer lifetime. */
+  cache_write_long?: number;
   /** Per second of audio, for a model billed by its length. */
   per_second?: number;
 }
@@ -259,7 +261,7 @@ export interface RequestRecord {
   provider: string | null;
   /** The name of the client key the request came with; absent without named client keys. */
   client?: string;
-  /** null while the request is in flight */
+  /** HTTP status, or null when the request has no response head. */
   status: number | null;
   duration_ms: number | null;
   ttfb_ms: number | null;

@@ -109,4 +109,4 @@ provider is asked to stream.
 `Finish` records why the model stopped. Delivery completes when the event stream
 ends; usage and native events may arrive after `Finish`. A `Finish::Native`
 reason, one the kind has no form for, may carry a `fallback`
-(`Finish::native_or`), the kind's nearest reason, which another format writes.
+(`Finish::native`), the kind's nearest reason, which another format writes.

@@ -6,7 +6,8 @@ use respan_gateway_core::{Fault, Native};
 use respan_gateway_http::Decoder;
 use respan_gateway_http::bytes::Bytes;
 use respan_gateway_realtime::{
-    Audio, AudioFormat, Input, Modality, Output, Purpose, Session, Status, Tool, ToolResult, Turns,
+    Audio, AudioFormat, Input, Modality, Output, Purpose, Session, SessionDuration, Status, Tool,
+    ToolResult, Turns,
 };
 use serde_json::{Value, json};
 
@@ -139,8 +140,8 @@ fn the_seconds_billed_are_the_conversations_from_its_creation() {
     let billed: Vec<f64> = out
         .iter()
         .filter_map(|e| {
-            if let Output::Seconds(s) = e {
-                Some(*s)
+            if let Output::Duration(d) = e {
+                Some(d.audio)
             } else {
                 None
             }
@@ -228,7 +229,7 @@ fn another_formats_session_is_told_as_phonic_tells_it() {
             audio: audio(DEFAULT_FORMAT, 2),
             native: Native::default(),
         },
-        Output::Seconds(1.0),
+        Output::Duration(SessionDuration::audio(1.0)),
         // Told after its last audio: with an empty chunk at its turn's end.
         transcript(" there."),
         Output::ResponseDone {

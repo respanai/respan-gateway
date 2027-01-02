@@ -19,7 +19,7 @@ use respan_gateway_media_http::gemini::{
     GeminiEmbeddings, GeminiImages, GeminiOmni, GeminiSpeech, GeminiTranscriptions,
 };
 use respan_gateway_media_http::ideogram::IdeogramImages;
-use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions};
+use respan_gateway_media_http::meta::{MetaSegmentations, MetaTranscriptions, MetaVideos};
 use respan_gateway_media_http::minimax::{MiniMaxSpeech, MiniMaxVideos};
 use respan_gateway_media_http::openai::{
     OpenAiEmbeddings, OpenAiImages, OpenAiSpeech, OpenAiTranscriptions, OpenAiVideos,
@@ -31,8 +31,8 @@ use respan_gateway_media_http::vidu::ViduVideos;
 use respan_gateway_media_http::zai::ZaiVideos;
 use respan_gateway_passthrough_http::Passthrough;
 use respan_gateway_realtime_ws::{
-    DashScopeLive, GeminiLive, MistralRealtime, OpenAiLive, OpenAiRealtime, OpenAiRealtimeBeta,
-    PhonicSts,
+    DashScopeLive, GeminiLive, GeminiLiveInteractions, MetaRealtime, MistralRealtime, OpenAiLive,
+    OpenAiRealtime, OpenAiRealtimeBeta, PhonicSts,
 };
 
 use crate::{Upstream, Vendor};
@@ -50,7 +50,9 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &OpenAiLive,
     &DashScopeLive::DEFAULT,
     &GeminiLive,
+    &GeminiLiveInteractions,
     &MistralRealtime,
+    &MetaRealtime,
     &PhonicSts,
     &OpenAiImages,
     &OpenAiTranscriptions,
@@ -63,6 +65,7 @@ pub const FORMATS: &[&dyn Upstream] = &[
     &EmpirioLabsVideos,
     &ZaiVideos,
     &MetaTranscriptions,
+    &MetaVideos,
     &MiniMaxVideos,
     &MiniMaxSpeech,
     &ElevenLabsSpeech,

@@ -87,7 +87,7 @@ that kind.
 A provider is a `vendor` with its key, or any compatible endpoint given
 `formats` and a `base_url`. The vendors are `openai`, `anthropic`, `gemini`,
 `respan`, `typesafe`, `groq`, `deepseek`, `openrouter`, `xai`, `mistral`,
-`together`, `fireworks`, `ollama`, `azure`, `vllm`, `cloudflare`, `cerebras`,
+`minimax`, `together`, `fireworks`, `ollama`, `azure`, `bedrock`, `vllm`, `cloudflare`, `cerebras`,
 `perplexity`, `deepinfra`, `empiriolabs`, `phonic`, `morph`, `stepfun`, `qwen`,
 `baseten`, `concentrate`, `primeintellect`, `zai`, `deeprelay`, `bfl`, `elevenlabs`, `vidu`, `runway`, `ideogram` and `subquadratic`. Each vendor's tier, key, formats and
 base URL are in [Vendors](vendors.md).
@@ -146,7 +146,9 @@ address**, so nobody who can reach it spends your provider keys.
 A key may be named, may be `admin` (needed for the admin API under
 `/ui/api/`), and may be limited to certain `tools` (`server__tool` globs;
 `[]` for none). A limited key reaches MCP servers only through `/mcp`,
-never `/mcp/{name}`, which offers all of a server's tools. Browser apps on other
+never `/mcp/{name}`, which offers all of a server's tools. It has a server's
+prompts and resources only if its `tools` take in the whole server
+(`github__*`, not `github__search`). Browser apps on other
 origins need a `cors = { origins = [...] }` entry.
 
 ## Routing
@@ -178,6 +180,10 @@ from a price you declare:
 [models."openai/my-finetune"]
 pricing = { input = 1.0, output = 2.0, cached_input = 0.5 }   # $ per million tokens
 ```
+
+Tokens written to a cache cost `cache_write`, or `input` if unset, and those
+written for the longer of a provider's two lifetimes, such as Anthropic's
+hour, cost `cache_write_long`, or `cache_write` if unset.
 
 A request's cost is the sum over its calls, retries and tool-loop steps
 included. The request log and the UI show it.

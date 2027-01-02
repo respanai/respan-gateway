@@ -14,7 +14,11 @@ pub(super) fn by_name(tool: bool) -> impl Fn(&Run, &mut Value) -> Result<String,
             |name: &str| format!("unknown {} '{name}'", if tool { "tool" } else { "prompt" });
         let name = params["name"].as_str().unwrap_or_default().to_owned();
         let (server, own) = split(&run.inner.servers, &name).ok_or_else(|| unknown(&name))?;
-        if !run.inner.switches.server_on(server) || (tool && !run.offers(server, own, &name)) {
+        let offered = match tool {
+            true => run.offers(server, own, &name),
+            false => run.inner.switches.server_on(server) && run.whole(server),
+        };
+        if !offered {
             return Err(unknown(&name));
         }
         let (server, own) = (server.to_owned(), own.to_owned());
@@ -27,7 +31,7 @@ pub(super) fn by_name(tool: bool) -> impl Fn(&Run, &mut Value) -> Result<String,
 pub(super) fn by_uri(run: &Run, params: &mut Value) -> Result<String, String> {
     let uri = params["uri"].as_str().unwrap_or_default().to_owned();
     let (server, own) = unprefix(&run.inner.servers, &uri)
-        .filter(|(server, _)| run.inner.switches.server_on(server))
+        .filter(|(server, _)| run.inner.switches.server_on(server) && run.whole(server))
         .ok_or_else(|| format!("unknown resource '{uri}': it is `{SCHEME}<server>/<uri>`"))?;
     let (server, own) = (server.to_owned(), own.to_owned());
     params["uri"] = json!(own);
@@ -136,21 +140,22 @@ pub(super) fn notified(server: &str, mut m: Message) -> Option<Message> {
 /// What a server tells on its own stream that the client is told: that its
 /// lists changed, a resource changed, or a log message. The rest is meant for
 /// a request of its own.
-pub(super) fn told(server: &str, output: Output) -> Option<Output> {
+pub(super) fn told(server: &str, whole: bool, output: Output) -> Option<Output> {
     let messages: Vec<Message> = output
         .messages
         .into_iter()
         .filter(|m| {
-            matches!(
-                m.method(),
+            let told = match m.method() {
+                Some("notifications/tools/list_changed") => true,
                 Some(
-                    "notifications/tools/list_changed"
-                        | "notifications/prompts/list_changed"
-                        | "notifications/resources/list_changed"
-                        | "notifications/resources/updated"
-                        | "notifications/message"
-                )
-            ) && m.request_id().is_none()
+                    "notifications/prompts/list_changed"
+                    | "notifications/resources/list_changed"
+                    | "notifications/resources/updated"
+                    | "notifications/message",
+                ) => whole,
+                _ => false,
+            };
+            told && m.request_id().is_none()
         })
         .filter_map(|m| notified(server, m))
         .collect();
@@ -235,6 +240,28 @@ mod tests {
     }
 
     #[test]
+    fn a_key_limited_to_some_tools_of_a_server_reaches_no_prompt_or_resource() {
+        use respan_gateway_plugin_tool_loop::{ToolFilter, ToolScope};
+        use std::sync::Arc;
+        let router = crate::McpRouter::new(names(&["gh"]), ToolFilter::default());
+        let reached = |scope: Option<&[&str]>| {
+            let run = Run {
+                inner: router.0.clone(),
+                calls: Arc::default(),
+                scope: scope.map(|tools| ToolScope::new(names(tools))),
+            };
+            let prompt = by_name(false)(&run, &mut json!({ "name": "gh__search" })).is_ok();
+            let resource = by_uri(&run, &mut json!({ "uri": "mcp://gh/file:///a" })).is_ok();
+            (prompt, resource)
+        };
+        assert_eq!(reached(None), (true, true));
+        assert_eq!(reached(Some(&["gh__*"])), (true, true));
+        assert_eq!(reached(Some(&[])), (false, false));
+        assert_eq!(reached(Some(&["gh__search"])), (false, false));
+        assert_eq!(reached(Some(&["fs__*"])), (false, false));
+    }
+
+    #[test]
     fn a_name_belongs_to_the_longest_server_it_starts_with() {
         let servers = names(&["a", "a__b", "files"]);
         assert_eq!(split(&servers, "files__read"), Some(("files", "read")));
@@ -295,7 +322,9 @@ mod tests {
                 json!({ "uri": "file:///x" }),
             ),
         ]);
-        let told = told("fs", output).unwrap_or_default();
+        let limited = told("fs", false, output.clone()).unwrap_or_default();
+        assert_eq!(limited.messages.len(), 1);
+        let told = told("fs", true, output).unwrap_or_default();
         assert_eq!(told.messages.len(), 2);
         assert_eq!(
             told.messages[1].params().map(|p| p["uri"].clone()),

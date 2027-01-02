@@ -25,6 +25,10 @@ each server behind it, opened with the client's and ended with it.
   or tool turned off in the `ToolSwitches` is neither listed nor callable,
   at once.
 - Resources keep their URIs under `mcp://{server}/{uri}`.
+- A request with a `ToolScope` has a server's prompts, resources, resource
+  templates and log messages only if the scope takes in every tool of the
+  server (`{server}__*`). Otherwise they are not listed, and a request for
+  one is answered as for one that does not exist.
 - Turning a server off also withholds its prompts, resources and resource
   templates, and refuses prompt and resource requests through `/mcp`.
 - Lists are merged in the order the servers are given, with a cursor that

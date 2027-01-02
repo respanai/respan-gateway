@@ -6,10 +6,14 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use http::Uri;
-use respan_gateway_core::{Extensions, Provider};
+use respan_gateway_core::{Extensions, Fault, Provider};
 
 use crate::ProviderIo;
+
+/// Rewrites a session's first outgoing frame with the provider's bearer token.
+pub type FirstFrameAuth = fn(Bytes, &str) -> Result<Bytes, Fault>;
 
 /// What makes a provider's calls, one I/O each.
 pub type Connect = Arc<dyn Fn(Extensions) -> ProviderIo + Send + Sync>;
@@ -47,6 +51,10 @@ pub enum Reach {
         /// Whether the provider's binary frames are text, as Gemini Live
         /// sends its JSON.
         binary_text: bool,
+        /// Rewrites the first outgoing text frame with the bearer token from
+        /// `Authorization` (removing that header from the upgrade), for specs
+        /// that authenticate in their first message.
+        first_frame_auth: Option<FirstFrameAuth>,
     },
 }
 

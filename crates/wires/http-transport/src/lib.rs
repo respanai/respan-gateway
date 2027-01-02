@@ -71,7 +71,7 @@ impl HttpTransport {
     /// A transport to `base_url`: `http` or `https` ([`base_url`](respan_gateway_http::call::base_url)),
     /// else
     /// `Err` with `config`. It connects within 10 s, through
-    /// [`Network::shared`], and reads up to 32 MiB of one answer at once,
+    /// [`Network::shared`], and reads up to 128 MiB of one answer at once,
     /// until told otherwise.
     pub fn new(base_url: impl Into<String>) -> Result<Self, Fault> {
         Ok(Self {

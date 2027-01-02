@@ -407,7 +407,9 @@ fn a_vendor_is_every_format_it_speaks() {
             "gemini-embeddings",
             "gemini-images",
             "gemini-live",
+            "gemini-live-interactions",
             "mistral-realtime",
+            "meta-realtime",
             "phonic-sts",
             "gemini-omni",
             "decisions",
@@ -955,6 +957,58 @@ async fn routed(route: &str, first: Answer) -> (Gateway, FakeOpenAi, FakeOpenAi)
     (gateway, a, b)
 }
 
+struct RefuseLocally;
+
+#[respan_gateway_core::async_trait]
+impl respan_gateway_core::Plugin for RefuseLocally {
+    async fn on_provider(&self, _: &mut respan_gateway_core::ProviderContext) -> Result<(), Fault> {
+        Err(Fault::internal("local plugin failed"))
+    }
+}
+
+async fn failed_request(gateway: &Gateway) {
+    let body = r#"{"model":"gpt-x","messages":[{"role":"user","content":"hi"}]}"#;
+    let (response, _) = serve(gateway, post("/v1/chat/completions", body)).await;
+    let (status, _, _) = read_whole(response).await;
+    assert!(status.is_server_error());
+    gateway.idle().await;
+}
+
+#[tokio::test]
+async fn a_gateway_fault_does_not_cool_a_provider() {
+    let route = "to = [\"a\", \"b\"]\nfallback = false";
+    let (gateway, a, b) = routed(route, Answer::text("a")).await;
+    let refusing = gateway.clone().plugin(RefuseLocally);
+    for _ in 0..3 {
+        failed_request(&refusing).await;
+    }
+    assert!(a.requests().is_empty() && b.requests().is_empty());
+
+    request(&gateway, "gpt-x").await;
+    assert_eq!(models_asked(&a), ["gpt-x"]);
+    assert!(b.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_gateway_fault_preserves_a_provider_failure_streak() {
+    let route = "to = [\"a\", \"b\"]\nfallback = false";
+    let (gateway, a, b) = routed(route, Answer::error(503)).await;
+    a.answer(Answer::error(503));
+    a.answer(Answer::error(503));
+    let refusing = gateway.clone().plugin(RefuseLocally);
+
+    failed_request(&gateway).await;
+    failed_request(&gateway).await;
+    failed_request(&refusing).await;
+    failed_request(&gateway).await;
+    assert_eq!(a.requests().len(), 3);
+    assert!(b.requests().is_empty());
+
+    request(&gateway, "gpt-x").await;
+    assert_eq!(a.requests().len(), 3);
+    assert_eq!(models_asked(&b), ["gpt-x"]);
+}
+
 #[tokio::test]
 async fn a_route_falls_back_to_its_next_candidate() {
     let refused = Answer::error(503).message("overloaded");
@@ -1234,10 +1288,44 @@ async fn gemini_decisions_use_the_goog_key_and_answer_each_contract_in_its_own()
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let result: Value = serde_json::from_slice(&body.expect("response body")).expect("json");
     assert_eq!(result["answers"]["spam"]["noul"], 0.7);
+    // An `openai-decisions` client sending an inline MP4 is translated to a Gemini video block.
+    let openai_video = json!({
+        "model": "g/gemini-decision-2",
+        "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "watch"},
+            {"type": "input_file", "file_data": "data:video/mp4;base64,AAAA"},
+        ]}],
+        "questions": [{"type": "predicate", "name": "spam", "instructions": "Is it spam?"}],
+    });
+    let (resp, _) = serve(
+        &gateway,
+        post("/openai/v1/decisions", openai_video.to_string()),
+    )
+    .await;
+    let (status, _, body) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let result: Value = serde_json::from_slice(&body.expect("response body")).expect("json");
+    assert_eq!(result["answers"][0]["probability"], 0.7);
+    // A `gemini-decisions` client sending an inline MP4 preserves the video block.
+    let gemini_video = json!({
+        "model": "g/gemini-decision-2",
+        "input": [
+            {"type": "text", "text": "watch"},
+            {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+        ],
+        "questions": {"spam": {"type": "noul", "instructions": "Is it spam?"}},
+    });
+    let (resp, _) = serve(
+        &gateway,
+        post("/v1beta/decisions", gemini_video.to_string()),
+    )
+    .await;
+    let (status, _, body) = read_whole(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
     gateway.idle().await;
     {
         let captured = seen.lock().expect("capture");
-        assert_eq!(captured.len(), 2);
+        assert_eq!(captured.len(), 4);
         for (headers, _) in captured.iter() {
             let key = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok());
             assert_eq!(key, Some("provider-secret"));
@@ -1245,6 +1333,14 @@ async fn gemini_decisions_use_the_goog_key_and_answer_each_contract_in_its_own()
         }
         assert_eq!(captured[1].1["input"], "hello");
         assert_eq!(captured[0].1["model"], "gemini-decision-1");
+        assert_eq!(
+            captured[2].1["input"],
+            json!([
+                {"type": "text", "text": "watch"},
+                {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+            ])
+        );
+        assert_eq!(captured[3].1["input"], captured[2].1["input"]);
     }
     server.abort();
 }
@@ -1441,4 +1537,202 @@ async fn a_segmentation_goes_to_its_provider_from_its_own_path() {
         assert_eq!(call["input"], body["input"]);
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn a_meta_realtime_session_takes_its_key_in_its_first_frame() {
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::{accept_hdr_async, connect_async, tungstenite::Message as Ws};
+
+    type Seen = Arc<Mutex<(Option<String>, Vec<Value>)>>;
+    let seen: Seen = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let seen_srv = seen.clone();
+    let server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut auth_header = None;
+        let ws = accept_hdr_async(stream, |req: &Request, res: Response| {
+            auth_header = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Ok(res)
+        })
+        .await
+        .expect("accept");
+        seen_srv.lock().expect("seen").0 = auth_header;
+        let (mut tx, mut rx) = ws.split();
+        let Some(Ok(Ws::Text(first))) = rx.next().await else {
+            panic!("missing handshake");
+        };
+        let handshake: Value = serde_json::from_str(&first).expect("handshake json");
+        seen_srv.lock().expect("seen").1.push(handshake);
+        let created = json!({
+            "event_id": "srv-1",
+            "type": "session.created",
+            "message": { "type": "session.created", "session": { "id": "sess-1" } }
+        });
+        tx.send(Ws::Text(created.to_string().into()))
+            .await
+            .expect("send created");
+        while let Some(Ok(msg)) = rx.next().await {
+            if let Ws::Text(text) = msg {
+                let frame: Value = serde_json::from_str(&text).expect("frame json");
+                let is_create = frame["type"] == "response.create";
+                seen_srv.lock().expect("seen").1.push(frame);
+                if is_create {
+                    let done = json!({
+                        "event_id": "srv-2",
+                        "type": "response.done",
+                        "message": { "type": "response.done", "response": { "id": "resp-1", "status": "completed" } }
+                    });
+                    tx.send(Ws::Text(done.to_string().into()))
+                        .await
+                        .expect("send done");
+                    break;
+                }
+            }
+        }
+    });
+
+    let text = format!(
+        "providers = {{ meta = {{ formats = \"meta-realtime\", base_url = \"ws://{addr}/v1\", key = \"provider-secret\" }} }}\n"
+    );
+    let config = Config::parse(&text).expect("config");
+    let app = App::new(config).expect("gateway");
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("gw listener");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+    let gw_srv = tokio::spawn(async move {
+        let _ = app.serve(gw_listener, std::future::pending()).await;
+    });
+
+    let url = format!("ws://{gw_addr}/v1/voice/realtime?model=muse-realtime-voice-1.0");
+    let (mut client, _) = connect_async(&url).await.expect("connect");
+    let open = json!({
+        "authorization": { "access_token": "client-dummy" },
+        "model": "muse-realtime-voice-1.0",
+        "session": { "instructions": "Be brief." }
+    });
+    client
+        .send(Ws::Text(open.to_string().into()))
+        .await
+        .expect("send open");
+    let Some(Ok(Ws::Text(created))) = client.next().await else {
+        panic!("missing created");
+    };
+    let created: Value = serde_json::from_str(&created).expect("created json");
+    assert_eq!(created["type"], "session.created");
+
+    let req = json!({
+        "event_id": "cli-1",
+        "type": "response.create",
+        "message": { "type": "response.create" }
+    });
+    client
+        .send(Ws::Text(req.to_string().into()))
+        .await
+        .expect("send create");
+    let Some(Ok(Ws::Text(done))) = client.next().await else {
+        panic!("missing done");
+    };
+    let done: Value = serde_json::from_str(&done).expect("done json");
+    assert_eq!(done["type"], "response.done");
+    let _ = client.close(None).await;
+
+    let (auth_header, frames) = {
+        let guard = seen.lock().expect("seen");
+        (guard.0.clone(), guard.1.clone())
+    };
+    assert_eq!(auth_header, None);
+    assert_eq!(
+        frames[0]["authorization"]["access_token"],
+        "provider-secret"
+    );
+    assert_eq!(frames[0]["model"], "muse-realtime-voice-1.0");
+    assert_eq!(frames[1]["type"], "response.create");
+
+    server.abort();
+    gw_srv.abort();
+}
+
+#[test]
+fn gemini_routes_duplex_models_to_live_interactions() {
+    let plan = plan("providers = { gemini = { vendor = \"gemini\", key = \"AIza\" } }\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let route = |format, model| plan.routes.route(kind::REALTIME, format, Some(model));
+    assert_eq!(
+        route("openai-realtime", "gemini-live-duplex-1")
+            .expect("duplex route")
+            .internal,
+        "gemini:gemini-live-interactions"
+    );
+    assert_eq!(
+        route("gemini-live-interactions", "gemini-live-1")
+            .expect("interactions route")
+            .internal,
+        "gemini:gemini-live-interactions"
+    );
+    assert_eq!(
+        route("openai-realtime", "gemini-live-1")
+            .expect("bidi route")
+            .internal,
+        "gemini:gemini-live"
+    );
+    assert_eq!(
+        route("openai-realtime", "gemini-4-live")
+            .expect("gemini-4-live route")
+            .internal,
+        "gemini:gemini-live"
+    );
+}
+
+/// Each call of a conversation's request asks for its reasoning encrypted
+/// only if the model it is sent has reasoning, as a GPT before GPT-5 refuses
+/// the ask: a route's fallback, sent another model than its first, is asked
+/// by its own model.
+#[tokio::test]
+async fn a_conversations_call_asks_only_a_model_with_reasoning_for_it_encrypted() {
+    use serde_json::{Value, json};
+    const ASK: &str = "reasoning.encrypted_content";
+    for (first, second) in [("gpt-5", "gpt-4o-mini"), ("gpt-4o-mini", "gpt-5")] {
+        let a = FakeOpenAi::start().await;
+        let b = FakeOpenAi::start().await;
+        let text = format!(
+            "providers = {{ a = {{ formats = \"openai-responses\", base_url = \"{}\", auth = {{ type = \"bearer\", key = \"sk-test\" }} }}, b = {{ formats = \"openai-responses\", base_url = \"{}\", auth = {{ type = \"bearer\", key = \"sk-test\" }} }} }}\n[routes.\"smart\"]\nto = [\"a/{first}\", \"b/{second}\"]\n",
+            a.base_url(),
+            b.base_url(),
+        );
+        let gateway = resolve(&text).unwrap_or_else(|e| panic!("gateway: {e}"));
+        let made = json!({"items": [{"role": "user", "content": "I am in Europe."}]});
+        let (response, _) = serve(&gateway, post("/v1/conversations", made.to_string())).await;
+        let (_, _, made) = read_whole(response).await;
+        let made: Value = serde_json::from_slice(&made.expect("a body")).expect("json");
+        a.answer(Answer::error(503).message("overloaded"));
+        b.answer(Answer::text("b"));
+        let asked = json!({"model": "smart", "input": "hi", "conversation": made["id"]});
+        let (response, _) = serve(&gateway, post("/v1/responses", asked.to_string())).await;
+        let (status, _, body) = read_whole(response).await;
+        assert_eq!(status, StatusCode::OK, "{first} then {second}: {body:?}");
+        gateway.idle().await;
+        for (mock, model) in [(&a, first), (&b, second)] {
+            let calls = mock.requests();
+            let call = calls.last().and_then(|r| r.object()).expect("a call");
+            assert_eq!(call["model"], json!(model));
+            let include = call.get("include").and_then(Value::as_array);
+            let is_asked = include.is_some_and(|i| i.contains(&json!(ASK)));
+            assert_eq!(
+                is_asked,
+                model == "gpt-5",
+                "{first} then {second}: {model} {call:?}"
+            );
+        }
+    }
 }
