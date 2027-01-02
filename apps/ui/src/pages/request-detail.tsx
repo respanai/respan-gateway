@@ -27,7 +27,14 @@ function useRequestRecord(id: string) {
   const mode = useLiveMode();
   return useQuery({
     queryKey: queryKeys.request(id),
-    queryFn: ({ signal }) => api.request(id, signal),
+    queryFn: async ({ signal }) => {
+      const fetched = await api.request(id, signal);
+      const cached = queryClient.getQueryData<RequestRecord>(queryKeys.request(id));
+      // A completion event can arrive while the reconnect fetch is in flight.
+      return cached && outcomeOf(cached) !== "pending" && outcomeOf(fetched) === "pending"
+        ? cached
+        : fetched;
+    },
     initialData: () =>
       queryClient.getQueryData<RequestRecord[]>(queryKeys.requests)?.find((r) => r.id === id),
     // Records in flight change; finished ones don't.

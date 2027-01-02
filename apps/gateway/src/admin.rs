@@ -786,22 +786,21 @@ fn not_found_response() -> Response {
     auth::error(StatusCode::NOT_FOUND, "not_found_error", "not found")
 }
 
-/// Every request as it starts and finishes, with a comment each 15 s,
-/// until the server stops.
+/// Every request as it starts and finishes, with a comment each 15 s.
+/// Ends on shutdown or when the reader falls behind the bounded event buffer.
 async fn events(
     State(admin): State<Arc<Admin>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let receiver = admin.process.log.subscribe();
     let events = stream::unfold(receiver, |mut receiver| async move {
-        loop {
-            match receiver.recv().await {
-                Ok(json) => {
-                    let event = Event::default().event("request").data(&*json);
-                    return Some((Ok(event), receiver));
-                }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
+        match receiver.recv().await {
+            Ok(json) => {
+                let event = Event::default().event("request").data(&*json);
+                Some((Ok(event), receiver))
             }
+            // Missing records cannot be recovered from the broadcast stream.
+            // End it so the dashboard reconnects and refreshes its snapshot.
+            Err(RecvError::Lagged(_) | RecvError::Closed) => None,
         }
     });
     let mut stopping = admin.process.stopping.subscribe();
@@ -887,6 +886,63 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    async fn open_events(app: &App) -> Body {
+        let request = Request::builder()
+            .uri("/ui/api/events")
+            .header("host", "127.0.0.1:8080")
+            .header("accept", "text/event-stream")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let response = app
+            .router()
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|never| match never {});
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body()
+    }
+
+    #[tokio::test]
+    async fn request_event_stream_ends_when_a_slow_reader_misses_records() {
+        let config = Config::parse(TOOLS).unwrap_or_else(|e| panic!("{e}"));
+        let app = App::new(config).unwrap_or_else(|e| panic!("{e}"));
+        let off = r#"{"enabled": false}"#;
+        let (status, _) = send(&app, Method::PUT, "/ui/api/mcp/a", off).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let mut events = open_events(&app).await;
+        // A slow client does not poll its stream while more than the log's
+        // 256 buffered events are published. The requests require no upstream.
+        let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        for _ in 0..300 {
+            let (status, _) = send(&app, Method::POST, "/mcp/a", hello).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (_, snapshot) = send(&app, Method::GET, "/ui/api/requests?limit=300", "").await;
+        assert_eq!(snapshot["requests"].as_array().map(Vec::len), Some(300));
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), events.frame())
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            frame.is_none(),
+            "a lagged stream must close rather than silently lose records"
+        );
+
+        // Reconnecting restores normal delivery after the client gets a snapshot.
+        let mut reconnected = open_events(&app).await;
+        let (status, _) = send(&app, Method::POST, "/mcp/a", hello).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let frame = tokio::time::timeout(Duration::from_secs(2), reconnected.frame())
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let data = frame
+            .and_then(Result::ok)
+            .and_then(|frame| frame.into_data().ok())
+            .unwrap_or_default();
+        assert!(String::from_utf8_lossy(&data).contains("event: request"));
     }
 
     #[tokio::test]

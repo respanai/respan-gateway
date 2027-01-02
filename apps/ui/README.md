@@ -47,6 +47,11 @@ path that is not a file, so build the UI before building the binary. Config
 for one and sends it as `Authorization: Bearer` on every call; it is stored in
 `localStorage` under `respan.gatewayKey`.
 
+The live request feed reconnects if the gateway disconnects it after falling
+behind its event buffer. The dashboard refreshes the recent request list and
+open request details on reconnection to recover retained records missed
+while the feed was unavailable.
+
 ## Layout
 
 - `src/lib`: the typed API client (`api.ts`, mirroring the contract), the SSE
