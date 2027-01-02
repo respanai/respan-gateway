@@ -24,7 +24,10 @@ pub(in crate::responses) const NAMESPACE_DESCRIPTIONS: &str = "namespace_descrip
 /// Function tools, the choice and whether calls may be parallel, as the
 /// kind's.
 pub(in crate::responses) fn read_tools(v: &Value, chat: &mut Input) {
-    let tools = each_tool(&expanded_tools(&v["tools"]), function_tool, provided);
+    let (expanded, collision) = expanded_tools(&v["tools"]);
+    // Keep the original list for Responses when joined names lose a tool.
+    let tools = each_tool(&expanded, function_tool, provided)
+        .map(|(tools, provided, all)| (tools, provided, all && !collision));
     let choice = match &v["tool_choice"] {
         Value::Null => Some(None),
         choice => read_choice(choice).map(Some),
@@ -51,11 +54,12 @@ pub(in crate::responses) fn read_tools(v: &Value, chat: &mut Input) {
 }
 
 /// Expand Responses namespaces into qualified function names for formats that
-/// have no namespace container. The metadata lets this format rebuild them.
-fn expanded_tools(tools: &Value) -> Value {
+/// have no namespace container. Report whether two names joined alike.
+fn expanded_tools(tools: &Value) -> (Value, bool) {
     let Some(tools) = tools.as_array() else {
-        return tools.clone();
+        return (tools.clone(), false);
     };
+    let mut collision = false;
     let mut expanded: Vec<Value> = Vec::new();
     for tool in tools {
         if tool["type"] != "namespace" {
@@ -78,12 +82,14 @@ fn expanded_tools(tools: &Value) -> Value {
                 .iter()
                 .any(|other| other["type"] != "namespace" && other["name"] == joined)
             {
+                collision = true;
                 continue;
             }
             let mut function = function.clone();
             function["name"] = joined.as_str().into();
             function["namespace"] = namespace.into();
             if let Some(existing) = expanded.iter_mut().find(|other| other["name"] == joined) {
+                collision = true;
                 if existing["namespace"]
                     .as_str()
                     .is_some_and(|old| old.len() < namespace.len())
@@ -95,7 +101,7 @@ fn expanded_tools(tools: &Value) -> Value {
             }
         }
     }
-    expanded.into()
+    (expanded.into(), collision)
 }
 
 /// The original namespace and tool name for a qualified function offered by

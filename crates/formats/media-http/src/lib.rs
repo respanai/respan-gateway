@@ -26,8 +26,8 @@
 //!   jobs.
 //! - [`zai`]: Z.ai's video generation.
 //! - [`vidu`]: Vidu's video generation.
-//! - [`meta`]: Meta's speech recognition, and its Segment Anything models
-//!   through `responses`.
+//! - [`meta`]: Meta's speech recognition, video generation, and Segment
+//!   Anything models through `responses`.
 //!
 //! A vendor's departures from one of them are its dialect of it, laid over
 //! it ([`respan_gateway_http::dialect`]).
@@ -73,6 +73,7 @@ pub const JOB_IDS: &[(&str, &str)] = &[
     (runway::RunwayVideos::NAME, runway::videos::PREFIX),
     (minimax::MiniMaxVideos::NAME, minimax::videos::PREFIX),
     (vidu::ViduVideos::NAME, vidu::PREFIX),
+    (meta::MetaVideos::NAME, meta::videos::PREFIX),
 ];
 
 /// What the video format named `format` starts its jobs' ids with, which
@@ -134,3 +135,4 @@ impl Natives for zai::ZaiVideos {}
 impl Natives for vidu::ViduVideos {}
 impl Natives for meta::MetaTranscriptions {}
 impl Natives for meta::MetaSegmentations {}
+impl Natives for meta::MetaVideos {}

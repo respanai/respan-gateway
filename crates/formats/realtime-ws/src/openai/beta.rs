@@ -18,6 +18,7 @@ const SPEC: Spec = Spec {
     protocol: None,
     binary_text: false,
     transcribes: false,
+    first_frame_auth: None,
 };
 
 /// The server events the beta named otherwise, by their beta and GA names.

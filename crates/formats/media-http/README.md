@@ -52,7 +52,8 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   name's, then its first bytes'.
 - Text a provider rendered (`srt`, say) is kept as it came and given back as
   `text/plain`; a client that asked for text a provider gave as JSON gets
-  the transcript's text, or SubRip or WebVTT of its segments.
+  the transcript's text, or SubRip or WebVTT of its segments. Generated
+  WebVTT cues escape `&`, `<` and `>` so players display the transcript literally.
 - Audio is relayed chunk by chunk as it comes, the provider read no faster
   than the client takes it. Speech asked with no `response_format` is asked
   for as `mp3`; its raw audio is labelled as its first bytes show (WAV, MP3,
@@ -75,7 +76,9 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
 - An embeddings answer must hold one vector for each item of the call (one
   or more for a list relayed as written), each at its own `index`, in any
   order; a count that differs, an index twice or one past the inputs is a
-  provider fault.
+  provider fault. Vectors in the same answer must have the same number of
+  components after decoding. Empty vectors, as a JSON array or base64,
+  are refused as provider faults.
 - An embedding vector with a non-finite component, including a JSON number
   outside the range of `f32`, is refused as an unreadable provider response
   instead of being rewritten with JSON `null` components.
@@ -93,7 +96,7 @@ vendor's own settings by the id the vendors' config names it with
 `dashscope-videos`, `dashscope-speech`, `gemini-speech`, `zai-videos`,
 `together-videos`, `empiriolabs-videos`, `bfl-images`, `bfl-videos`,
 `elevenlabs-speech`, `elevenlabs-transcriptions`, `vidu-videos`,
-`runway-images`, `runway-videos`, `ideogram-images`) reads the settings of its
+`runway-images`, `runway-videos`, `ideogram-images`, `meta-videos`) reads the settings of its
 call's vendor
 alone, as if they were its own native fields, and lets through only the keys it
 lists; this is the one bridge between formats' native fields, and only from
@@ -120,6 +123,7 @@ reads of a request. The keys:
 | `runway-images` | `runway` | `contentModeration` |
 | `runway-videos` | `runway` | `contentModeration`, `videoUri` |
 | `ideogram-images` | `ideogram` | `magic_prompt`, `background`, `style_type`, `style_preset`, `style_codes`, `image_weight`, `enable_copyright_detection` |
+| `meta-videos` | `meta` | `safety_identifier`, `reference_images`, `reference_audios` |
 
 `openrouter-videos` sends a client's `provider` as it is: it is OpenRouter's
 own field.
@@ -160,6 +164,8 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
 - A client of it, served by any provider of the kind: a `POST` to
   `.../models/{model}:generateContent` or `:streamGenerateContent`, one
   user turn of text and images; a history is refused, 400.
+  Image parts accept both JSON and proto field names (`inlineData` or
+  `inline_data`, `fileData` or `file_data`, likewise for MIME type and file URI).
   `generationConfig`'s `candidateCount` is the count, its `imageConfig`'s
   `aspectRatio` and `imageSize` the `aspect_ratio` and `resolution`, and, of
   one of those aspect ratios (and `1K`, `2K` or `4K`), a size too, about
@@ -191,7 +197,9 @@ at `https://generativelanguage.googleapis.com/v1beta` with the key in
   same, so jobs issued so still poll and fetch; another id is not found, 404.
   A job is retrieved by `GET /files/{id}`, `in_progress` until the file is
   `ACTIVE`, `completed` then with the file's download URI as its video,
-  `failed` if `FAILED`. An answer with no video is the provider's fault, 502.
+  `failed` if `FAILED`. An error in place of an interaction or file is
+  reported even on HTTP 200. An answer with no video or error is the
+  provider's fault, 502.
   The interaction's `usage`, its tokens by modality, is the created job's
   native `usage`; a file reports none.
 - Content is a `GET` of the URL its job names at the provider's base, its
@@ -270,9 +278,10 @@ in `x-goog-api-key`.
   (`audio/l16`, 16-bit at 24 kHz). Another format, a `speed` and
   `instructions` with no voice (Gemini refuses a style without one) are
   refused, 400, before the call.
-- The audio is the answer's base64 `audio` content, the whole of it at once;
-  usage is its input and output tokens, the rest, such as the tokens of each
-  modality, a native `{"usage": {..}}`.
+- The audio is the answer's base64 `audio` content, the whole of it at once.
+  Empty parts are skipped. An answer with no audio bytes is a provider fault.
+  Usage counts input and output tokens. Other counts, such as tokens by
+  modality, stay in the native `{"usage": {..}}`.
 
 `gemini::GeminiTranscriptions`, named `gemini-transcriptions`: Gemini's
 transcription models (`gemini-3.5-transcribe`) on
@@ -383,6 +392,25 @@ provider only, its key a bearer token, its base URL the API with its version
   billed its `audioDurationMs`, and its `turns`, which a `mode` asks for,
   the segments, each with its speaker, if named.
 
+`meta::MetaVideos`, named `meta-videos`: Meta's video generation
+(`muse-video-2.0`), as a provider only, its key a bearer token, its base
+URL the API with its version (`https://api.meta.ai/v1`). Its job ids are
+Meta's after `meta_`, which `video::VideoJobs` routes a follow-up by.
+
+- `POST /videos` makes a job: the kind's `seconds` go as `duration`,
+  `aspect_ratio` (or the nearest of `size`) as `ratio`, `resolution` as
+  `resolution`, its reference image, a URL or a data URL of its bytes, as
+  the item of `reference_images`, and its `meta-videos` native fields as
+  they are. `negative_prompt`, `seed` and `generate_audio` are refused,
+  400, before any call.
+- `GET /videos/{id}` polls it (`queued`, `in_progress`, `completed` and
+  `failed` are the kind's), and `GET /videos/{id}/content` downloads the
+  MP4; another format's operation, such as OpenAI's remix, delete, list or
+  thumbnail, is refused, 400, before any call.
+- A client of OpenAI's endpoint may send `provider.options.meta` keys
+  (`safety_identifier`, `reference_images`, `reference_audios`), which join
+  the body unless already mapped.
+
 `minimax::MiniMaxVideos`, named `minimax-videos`: MiniMax's video
 generation (its `/v2` API, the H3 models), as a provider only, its key a
 bearer token, its base URL the API's host with no version
@@ -423,8 +451,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   item's native fields, such as `title`, go in its request; the `input_type`
   is each request's `taskType` (`query` is `RETRIEVAL_QUERY`, `document`
   `RETRIEVAL_DOCUMENT`, with `classification` and `clustering`).
-- An answer must hold one vector for each request; another count is a
-  provider fault.
+- An answer must hold one non-empty numeric vector per request. Vectors
+  must have equal lengths when the requests share an output size or all
+  use the default.
 - Usage is `usageMetadata`'s `promptTokenCount`, which Gemini reports for
   some models only (not `gemini-embedding-001`); its OpenAI-compatible
   endpoint reports none. `promptTokenDetails` are the input tokens of each
@@ -436,7 +465,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   rewritten with JSON `null` components.
 - A client speaks it too, of any provider of the kind: a `POST` to
   `.../models/{model}:embedContent`, one request, or
-  `:batchEmbedContents`, its `requests`. A request's `content` is an item:
+  `:batchEmbedContents`, its `requests`. Each batch entry may omit `model` or
+  name the model in the path, with or without `models/`. A different model
+  is refused before the call. A request's `content` is an item:
   a text if it is one `text` part and says no more, else parts (`text`,
   `inlineData`, `fileData`). An `outputDimensionality` every request says
   is the `dimensions`, and a `taskType` every request says, if the kind has
@@ -457,8 +488,8 @@ only, its key a Bedrock API key as a bearer token.
 - Titan Text (`amazon.titan-embed-text-*`) and Titan Multimodal's texts
   (`amazon.titan-embed-image-v1`) embed one text per call, so a request of
   several is refused, 400; v2 and Multimodal take `dimensions`.
-- An answer must hold one vector for each text; another count is a
-  provider fault.
+- An answer must hold one non-empty numeric vector per text. All vectors
+  in a batch must have equal lengths.
 - Usage is the input tokens Bedrock counts: Titan's `inputTextTokenCount`,
   else the `x-amzn-bedrock-input-token-count` header.
 - Token ids, parts and a `dimensions` the model takes none of are refused,
@@ -527,7 +558,9 @@ its key a bearer token.
   audio as a data URI of its bytes, or its URL, with its `format` (from its
   type) and the language as both `language_hints` and `asr_options.language`
   in `parameters`, as Qwen3-ASR and the other models each read one. The answer's
-  `output.text`, or its first choice's text, is the transcript; its usage is
+  `output.text`, or its first choice's text, is the transcript
+  (`qwen-audio-4-asr` takes the audio as an `input_audio` part and answers its
+  `text` at the top of its body); its usage is
   the seconds billed and its tokens, if any. A translation, a prompt and a
   temperature are refused, 400, before the call.
 

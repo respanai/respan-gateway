@@ -425,6 +425,10 @@ fn render(events: &[Output], format: &str) -> Result<String, Fault> {
             out.push_str("WEBVTT\n\n");
             for (start, end, text) in cues {
                 let (start, end) = (timestamp(start, '.'), timestamp(end, '.'));
+                let text = text
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
                 out.push_str(&format!("{start} --> {end}\n{text}\n\n"));
             }
         }
@@ -563,5 +567,17 @@ mod tests {
         );
         let rendered = [Output::Rendered("1\nkept\n".into())];
         assert_eq!(render(&rendered, "srt").ok().as_deref(), Some("1\nkept\n"));
+    }
+
+    #[test]
+    fn webvtt_preserves_literal_transcript_text() {
+        let text = "Show <b> & copy &amp;";
+        let mut transcript = Transcript::new(text);
+        transcript.segments = vec![Segment::new(0.0, 1.5, text)];
+        let events = [Output::Transcript(transcript)];
+        assert_eq!(
+            render(&events, "vtt").expect("WebVTT"),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nShow &lt;b&gt; &amp; copy &amp;amp;\n\n"
+        );
     }
 }

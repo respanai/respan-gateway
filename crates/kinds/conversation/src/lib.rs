@@ -849,6 +849,19 @@ impl Finish {
         let fallback = fallback.map(Box::new);
         Finish::Native { native, fallback }
     }
+
+    /// The nearest non-`Native` reason following `fallback`, if any.
+    pub fn canonical(&self) -> Option<&Finish> {
+        match self {
+            Finish::Native { fallback, .. } => fallback.as_deref().and_then(Finish::canonical),
+            other => Some(other),
+        }
+    }
+
+    /// Whether this reason, or its canonical fallback, is [`Finish::Filtered`].
+    pub fn is_filtered(&self) -> bool {
+        matches!(self.canonical(), Some(Finish::Filtered))
+    }
 }
 
 /// A response block with its deltas joined. Its text is ordinary text,
@@ -1491,5 +1504,21 @@ mod tests {
         assert!(Output::finished(Finish::Stop).is_content());
         assert!(!Output::usage(Usage::default()).is_content());
         assert!(!Output::Native(Native::new(1)).is_content());
+    }
+
+    #[test]
+    fn finish_canonical_and_is_filtered_unwrap_native_fallbacks() {
+        assert_eq!(Finish::Stop.canonical(), Some(&Finish::Stop));
+        assert!(Finish::Filtered.is_filtered());
+        assert!(!Finish::Stop.is_filtered());
+        let nested = Finish::native(
+            Native::new("outer"),
+            Some(Finish::native(Native::new("inner"), Some(Finish::Filtered))),
+        );
+        assert_eq!(nested.canonical(), Some(&Finish::Filtered));
+        assert!(nested.is_filtered());
+        let bare = Finish::native(Native::new("unknown"), None);
+        assert_eq!(bare.canonical(), None);
+        assert!(!bare.is_filtered());
     }
 }

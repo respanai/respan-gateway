@@ -78,7 +78,7 @@ use std::marker::PhantomData;
 
 use decode::OpenAiDecoder;
 use encode::{Chunks, call_json, envelope, merge_call, merge_choice};
-pub(crate) use request::fit_gpt;
+pub(crate) use request::{fit_gpt, takes_encrypted_reasoning};
 use request::{
     read_openai_message, read_openai_tools, read_response_format, write_openai_message,
     write_openai_tools, write_reasoning, write_response_format,
@@ -164,6 +164,17 @@ const FINISH: Names<Finish, OpenAiChat> = Names(
     ],
     PhantomData,
 );
+
+/// A reason as a [`Finish`]: compatible vendors' filter reasons fall back to
+/// [`Finish::Filtered`] while keeping their native name.
+pub(crate) fn finish_of(reason: &str) -> Finish {
+    match reason {
+        "sensitive" | "content_filtered" | "guardrail_intervened" => {
+            Finish::native(OpenAiChat::native(reason), Some(Finish::Filtered))
+        }
+        _ => FINISH.finish(reason),
+    }
+}
 
 impl Format<ClientIo, Input, Output> for OpenAiChat {
     fn name(&self) -> &str {
@@ -289,6 +300,18 @@ impl Schema for OpenAiChat {
             _ => Vec::new(),
         };
         chat.native = OpenAiChat::native(unsupported_fields(v, KNOWN, INERT));
+        if let Some(opts) = v.get("stream_options").and_then(Value::as_object) {
+            let rest: Map<String, Value> = opts
+                .iter()
+                .filter(|(key, val)| key.as_str() != "include_usage" && !val.is_null())
+                .map(|(key, val)| (key.clone(), val.clone()))
+                .collect();
+            if !rest.is_empty() {
+                chat.native = OpenAiChat::with_fields(&chat.native, |fields| {
+                    fields.insert("stream_options".into(), Value::Object(rest));
+                });
+            }
+        }
         read_openai_options::<Self>(&mut chat);
         for m in v["messages"].as_array().into_iter().flatten() {
             let mut message = decode_message::<Self>(m, &ROLES)?;
@@ -474,10 +497,14 @@ impl Schema for OpenAiChat {
     }
 
     /// Asks a provider stream for usage, which the encoder hides from a client that
-    /// did not ask.
+    /// did not ask, and drops `stream_options` from non-streaming requests.
     fn prepare_call(v: &mut Map<String, Value>) {
+        if v.get("stream") != Some(&Value::Bool(true)) {
+            v.shift_remove("stream_options");
+            return;
+        }
         let usage = v.get("stream_options").and_then(|o| o.get("include_usage"));
-        if v.get("stream") != Some(&Value::Bool(true)) || usage == Some(&Value::Bool(true)) {
+        if usage == Some(&Value::Bool(true)) {
             return;
         }
         let options = v.entry("stream_options").or_insert(Value::Null);
@@ -505,10 +532,20 @@ impl Schema for OpenAiChat {
 /// A response's usage, as the kind counts it, from its usage object `u`.
 fn usage_of(u: &Value) -> Result<Usage, Fault> {
     let n = |ptr| Ok::<_, Fault>(count(u.pointer(ptr))?.unwrap_or(0));
-    let mut usage = Usage::new(n("/prompt_tokens")?, n("/completion_tokens")?);
+    let input = n("/prompt_tokens")?;
+    let completion = n("/completion_tokens")?;
+    let reasoning = n("/completion_tokens_details/reasoning_tokens")?;
+    let total = n("/total_tokens")?;
+    let output =
+        if reasoning > 0 && total == input.saturating_add(completion).saturating_add(reasoning) {
+            completion.saturating_add(reasoning)
+        } else {
+            completion
+        };
+    let mut usage = Usage::new(input, output);
     usage.cached_input_tokens = n("/prompt_tokens_details/cached_tokens")?;
     usage.cache_write_input_tokens = n("/prompt_tokens_details/cache_write_tokens")?;
-    usage.reasoning_tokens = n("/completion_tokens_details/reasoning_tokens")?;
+    usage.reasoning_tokens = reasoning;
     Ok(usage)
 }
 

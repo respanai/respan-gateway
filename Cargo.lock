@@ -1720,6 +1720,7 @@ dependencies = [
 name = "respan-gateway-decision-http"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "respan-gateway-conversation-http",
  "respan-gateway-core",
  "respan-gateway-decision",

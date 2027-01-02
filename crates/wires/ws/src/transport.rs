@@ -10,7 +10,7 @@ use respan_gateway_http::call::{invalid, prepare_call, strip_origin_headers};
 use respan_gateway_http::http::header::{self, HeaderName};
 use respan_gateway_http::http::{self, HeaderMap, StatusCode};
 use respan_gateway_http::rules::is_connection_header;
-use respan_gateway_http::{Body, Completion, Frames, Sent, raw::Relayed};
+use respan_gateway_http::{Body, Completion, FirstFrameAuth, Frames, Sent, raw::Relayed};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -86,6 +86,7 @@ pub struct WsTransport {
     headers: HeaderMap,
     limits: Limits,
     binary_text: bool,
+    first_frame_auth: Option<FirstFrameAuth>,
 }
 
 impl std::fmt::Debug for WsTransport {
@@ -96,6 +97,7 @@ impl std::fmt::Debug for WsTransport {
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("limits", &self.limits)
             .field("binary_text", &self.binary_text)
+            .field("first_frame_auth", &self.first_frame_auth.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -113,6 +115,7 @@ impl WsTransport {
             headers: HeaderMap::new(),
             limits: Limits::default(),
             binary_text: false,
+            first_frame_auth: None,
         })
     }
 
@@ -152,6 +155,13 @@ impl WsTransport {
     /// messages and the normalized response body remain text.
     pub fn with_binary_text(mut self, enabled: bool) -> Self {
         self.binary_text = enabled;
+        self
+    }
+
+    /// Rewrite the first outgoing text frame with the bearer token from
+    /// `Authorization`, removing that header from the WebSocket upgrade.
+    pub fn with_first_frame_auth(mut self, auth: Option<FirstFrameAuth>) -> Self {
+        self.first_frame_auth = auth;
         self
     }
 }
@@ -258,8 +268,8 @@ impl WsTransport {
             .get::<Extensions>()
             .is_some_and(|e| e.get::<Relayed>().is_some());
         prepare_call(&mut call, &self.base, &self.headers)?;
-        let (head, body) = call.into_parts();
-        let body = body.boxed();
+        let (mut head, body) = call.into_parts();
+        let body = apply_first_frame_auth(&mut head.headers, body, self.first_frame_auth);
         let mut req = head
             .uri
             .to_string()
@@ -337,6 +347,41 @@ impl WsTransport {
 fn is_token(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && (bytes.iter()).all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+}
+
+/// Remove `Authorization` when `auth` is set and rewrite only the first
+/// outgoing frame with the extracted token.
+fn apply_first_frame_auth(
+    headers: &mut HeaderMap,
+    body: Body,
+    auth: Option<FirstFrameAuth>,
+) -> respan_gateway_core::futures::stream::BoxStream<'static, Result<Bytes, Fault>> {
+    let Some(inject) = auth else {
+        return body.boxed();
+    };
+    let Some(token) = take_bearer(headers) else {
+        return body.boxed();
+    };
+    let mut token = Some(token);
+    body.map(move |item| match item {
+        Ok(frame) => match token.take() {
+            Some(token) => inject(frame, &token),
+            None => Ok(frame),
+        },
+        Err(fault) => Err(fault),
+    })
+    .boxed()
+}
+
+/// Take a non-empty bearer token from `Authorization`, stripping `Bearer ` if present.
+fn take_bearer(headers: &mut HeaderMap) -> Option<String> {
+    let value = headers.remove(header::AUTHORIZATION)?;
+    let text = value.to_str().ok()?.trim();
+    let token = match text.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("bearer ") => text.get(7..)?.trim(),
+        _ => text,
+    };
+    (!token.is_empty()).then(|| token.to_owned())
 }
 
 #[cfg(test)]
@@ -441,5 +486,36 @@ mod tests {
             );
             assert!(validate_upgrade(&sent, &received).is_err(), "{invalid:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn first_frame_auth_strips_header_and_rewrites_only_the_first_frame() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer secret-token".parse().expect("auth header"),
+        );
+        let body = Body::stream(stream::iter([
+            Ok(Bytes::from_static(b"first")),
+            Ok(Bytes::from_static(b"second")),
+        ]));
+        let inject: FirstFrameAuth = |frame, token| {
+            let text = String::from_utf8(frame.to_vec()).expect("utf8");
+            Ok(Bytes::from(format!("{text}:{token}")))
+        };
+        let frames: Vec<_> = apply_first_frame_auth(&mut headers, body, Some(inject))
+            .collect()
+            .await;
+        assert!(!headers.contains_key(header::AUTHORIZATION));
+        assert_eq!(
+            frames
+                .into_iter()
+                .map(|r| r.expect("frame"))
+                .collect::<Vec<_>>(),
+            vec![
+                Bytes::from_static(b"first:secret-token"),
+                Bytes::from_static(b"second"),
+            ]
+        );
     }
 }

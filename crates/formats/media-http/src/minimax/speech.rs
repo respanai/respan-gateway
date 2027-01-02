@@ -338,7 +338,7 @@ mod tests {
             "base_resp": {"status_code": 0}
         });
         let fault = read(&mut done, &event(v), &mut out).expect_err("an empty stream");
-        assert!(fault.is(FaultKind::Upstream));
+        assert!(fault.is(FaultKind::Provider));
         assert_eq!(fault.message(), "MiniMax's speech stream holds no audio");
     }
 

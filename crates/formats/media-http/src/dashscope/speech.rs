@@ -193,7 +193,7 @@ mod tests {
         let last = serde_json::json!({"output": {"audio": {"data": ""},
             "finish_reason": "stop"}, "usage": {"input_tokens": 5, "output_tokens": 23}});
         let fault = read(&mut done, &event(last), &mut out).expect_err("an empty stream");
-        assert!(fault.is(FaultKind::Upstream));
+        assert!(fault.is(FaultKind::Provider));
         assert_eq!(fault.message(), "DashScope's speech stream holds no audio");
     }
 

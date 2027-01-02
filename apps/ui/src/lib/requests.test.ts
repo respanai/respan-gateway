@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RequestRecord } from "./api";
-import { ANY, distinct, filterRequests, timingOf, tokensPerSecond } from "./requests";
+import { ANY, distinct, filterRequests, outcomeOf, timingOf, tokensPerSecond } from "./requests";
 
 const base: RequestRecord = {
   id: "r_1",
@@ -48,6 +48,13 @@ describe("filterRequests", () => {
   it("searches model and path, ignoring case and padding", () => {
     expect(ids({ q: "  CLAUDE " })).toEqual(["r_2"]);
     expect(ids({ q: "images" })).toEqual(["r_3"]);
+  });
+});
+
+describe("outcomeOf", () => {
+  it("treats omitted error as absent and empty string error as failed", () => {
+    expect(outcomeOf({ status: 200, error: undefined as unknown as null })).toBe("ok");
+    expect(outcomeOf({ status: null, error: "" })).toBe("error");
   });
 });
 

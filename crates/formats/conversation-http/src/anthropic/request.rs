@@ -475,8 +475,17 @@ pub(crate) fn read_output(v: &Value, input: &mut Input) {
 }
 
 /// The kind's effort of `output_config.effort`, if it is one the kind names:
-/// then it leaves the request's `native`.
+/// then it leaves the request's `native`. Leaves `output_config.effort` in
+/// `native` when `thinking: {type: "disabled"}` already set `Effort::Off`.
 pub(crate) fn read_effort(input: &mut Input) {
+    if input
+        .options
+        .reasoning
+        .as_ref()
+        .is_some_and(|r| r.effort == Some(Effort::Off))
+    {
+        return;
+    }
     let named = |effort: &Value| match effort.as_str()? {
         "low" => Some(Effort::Low),
         "medium" => Some(Effort::Medium),

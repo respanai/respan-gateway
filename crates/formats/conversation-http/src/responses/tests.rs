@@ -513,6 +513,41 @@ fn a_message_streamed_without_its_parts_events_decodes_alike() {
 }
 
 #[test]
+fn a_message_without_text_events_recovers_text_from_the_finished_item() {
+    let mut stream = text_stream();
+    stream.retain(|event| {
+        !matches!(
+            event["type"].as_str(),
+            Some(
+                "response.output_text.delta"
+                    | "response.output_text.done"
+                    | "response.content_part.done"
+            )
+        )
+    });
+    let (out, end) = decode_stream(&stream);
+    end.expect("a whole stream");
+    let mut all = Assembled::default();
+    for event in &out {
+        all.push(event).expect("events");
+    }
+    assert_eq!(all.text(), "Hello world");
+}
+
+#[test]
+fn a_streamed_text_part_is_not_duplicated_when_the_finished_item_closes_it() {
+    let mut stream = text_stream();
+    stream.retain(|event| event["type"] != "response.content_part.done");
+    let (out, end) = decode_stream(&stream);
+    end.expect("a whole stream");
+    let mut all = Assembled::default();
+    for event in &out {
+        all.push(event).expect("events");
+    }
+    assert_eq!(all.text(), "Hello world");
+}
+
+#[test]
 fn a_whole_body_decodes_to_the_same_events() {
     let done = text_stream().pop().expect("completed");
     let (streamed, _) = decode_stream(&text_stream());
@@ -1374,22 +1409,50 @@ fn a_streamed_call_of_a_namespaces_function_is_answered_with_its_namespace() {
 }
 
 #[test]
+fn noncolliding_tools_are_rebuilt_from_the_kind() {
+    let mut v = codex_request();
+    v["tools"].as_array_mut().expect("tools").pop();
+    let mut chat = decode_request(&v);
+    assert!(!OpenAiResponses::fields(&chat.native).contains_key("tools"));
+    assert_eq!(round_trip(&v)["tools"], v["tools"]);
+
+    // A host may change the decoded tools before relaying the request.
+    chat.tools[1].description = Some("Updated description".into());
+    v["tools"][1]["tools"][0]["description"] = "Updated description".into();
+    let responses = OpenAiResponses.encode_request(&chat).expect("Responses");
+    assert_eq!(responses["tools"], v["tools"]);
+    let sent = OpenAiChat.encode_request(&chat).expect("Chat");
+    assert_eq!(sent["tools"][0]["function"]["name"], "shell");
+    assert_eq!(sent["tools"][1]["function"]["name"], "mcp__railway__deploy");
+    assert_eq!(
+        sent["tools"][1]["function"]["description"],
+        "Updated description"
+    );
+}
+
+#[test]
 fn a_namespaced_name_another_tool_has_is_not_read() {
     let v = json!({
         "model": "m",
         "input": "hi",
         "tools": [
-            { "type": "function", "name": "mcp__railway__deploy", "parameters": { "type": "object" } },
+            { "type": "function", "name": "mcp__railway__deploy", "description": "Top level", "parameters": { "type": "object" } },
             { "type": "namespace", "name": "mcp__railway", "tools": [
-                { "type": "function", "name": "deploy", "parameters": { "type": "object" } },
+                { "type": "function", "name": "deploy", "description": "Namespaced", "parameters": { "type": "object" } },
                 { "type": "function", "name": "status", "parameters": { "type": "object" } },
             ] },
         ],
     });
+    assert_eq!(round_trip(&v)["tools"], v["tools"]);
     let chat = decode_request(&v);
     let names: Vec<&str> = chat.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["mcp__railway__deploy", "mcp__railway__status"]);
     assert_eq!(chat.tools[0].parameters, json!({ "type": "object" }));
+    let sent = OpenAiChat.encode_request(&chat).expect("Chat");
+    assert_eq!(sent["tools"].as_array().expect("tools").len(), 2);
+    assert_eq!(sent["tools"][0]["function"]["name"], "mcp__railway__deploy");
+    assert_eq!(sent["tools"][0]["function"]["description"], "Top level");
+    assert_eq!(sent["tools"][1]["function"]["name"], "mcp__railway__status");
     let replies = chat_calls(&["mcp__railway__deploy", "mcp__railway__status"]);
     let body: Value = serde_json::from_slice(&answer(&v, &replies)).expect("a body");
     let output = body["output"].as_array().expect("output");
@@ -1414,6 +1477,7 @@ fn of_two_namespaces_whose_names_join_alike_the_longer_ones_is_read() {
             { "type": "namespace", "name": "mcp__railway", "tools": [tool("deploy")] },
         ],
     });
+    assert_eq!(round_trip(&v)["tools"], v["tools"]);
     let chat = decode_request(&v);
     let names: Vec<&str> = chat.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["mcp__railway__deploy"]);
@@ -1721,4 +1785,82 @@ fn an_already_namespaced_tool_call_keeps_its_namespace() {
     ];
     let body: Value = serde_json::from_slice(&answer(&request, &replies)).expect("a body");
     assert_eq!(named(&body["output"][0]), (&json!("a__b"), &json!("mcp")));
+}
+
+#[test]
+fn only_a_model_with_reasoning_is_asked_for_it_encrypted() {
+    for (model, takes) in [
+        ("gpt-3.5-turbo", false),
+        ("gpt-4o-mini", false),
+        ("GPT-4o", false),
+        ("gpt-4.1-mini", false),
+        ("gpt-4.1-nano-2025-04-14", false),
+        ("gpt-5", true),
+        ("gpt-5-mini", true),
+        ("gpt-5.4-mini", true),
+        ("o4-mini", true),
+        ("o3", true),
+        ("claude-sonnet-4-5", true),
+        ("", true),
+    ] {
+        let mut v = Map::new();
+        v.insert("model".into(), model.into());
+        OpenAiResponses::translated(&Input::default(), &mut v);
+        let asked = v.get("include") == Some(&json!(["reasoning.encrypted_content"]));
+        assert_eq!(asked, takes, "{model}: {v:?}");
+        assert_eq!(v.get("store"), Some(&json!(false)), "{model}");
+    }
+}
+
+#[test]
+fn an_ask_for_encrypted_reasoning_a_plugin_added_is_written_only_to_a_model_with_reasoning() {
+    let encrypted = json!("reasoning.encrypted_content");
+    let written = |model: &str, original: Value, include: Value| {
+        let mut v = Map::new();
+        v.insert("model".into(), model.into());
+        v.insert("include".into(), include);
+        OpenAiResponses::respell(&original, &mut v);
+        v.remove("include")
+    };
+    let both = json!(["file_search_call.results", encrypted]);
+    // What a plugin added is not written to a model that refuses it.
+    assert_eq!(written("gpt-4o-mini", json!({}), json!([encrypted])), None);
+    assert_eq!(
+        written(
+            "gpt-4o-mini",
+            json!({"include": ["file_search_call.results"]}),
+            both.clone()
+        ),
+        Some(json!(["file_search_call.results"]))
+    );
+    assert_eq!(
+        written("gpt-4o-mini", json!({"include": []}), json!([encrypted])),
+        None
+    );
+    // What the client asked is, whatever its model.
+    assert_eq!(
+        written("gpt-4o-mini", json!({"include": [encrypted]}), both.clone()),
+        Some(both)
+    );
+    // A model with reasoning is asked.
+    for model in ["gpt-5", "o4-mini", ""] {
+        assert_eq!(
+            written(model, json!({}), json!([encrypted])),
+            Some(json!([encrypted])),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn a_streamed_response_that_was_cancelled_is_an_error() {
+    let mut decoder = ResponsesDecoder::default();
+    let mut out = Vec::new();
+    let event = Bytes::from_static(
+        br#"data: {"type":"response.cancelled","response":{"id":"r1","status":"cancelled"}}"#,
+    );
+    let err = decoder
+        .event(event, &mut out)
+        .expect_err("cancelled must fail");
+    assert!(err.message().contains("cancelled"), "{err}");
 }

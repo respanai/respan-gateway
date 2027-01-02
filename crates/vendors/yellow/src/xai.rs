@@ -1,8 +1,9 @@
-//! xAI: Chat Completions, images and Realtime, as OpenAI serves them,
-//! images in its dialect; its Grok Voice models speak OpenAI Realtime at
-//! `wss://api.x.ai/v1/realtime`.
+//! xAI: Chat Completions, Responses, images and Realtime, as OpenAI serves
+//! them, images in its dialect; its Grok Voice models speak OpenAI Realtime
+//! at `wss://api.x.ai/v1/realtime`.
 
 use respan_gateway_conversation_http::openai::OpenAiChat;
+use respan_gateway_conversation_http::responses::OpenAiResponses;
 use respan_gateway_core::{Fault, Filter};
 use respan_gateway_media::image;
 use respan_gateway_media_http::named_aspect;
@@ -20,6 +21,7 @@ pub const VENDOR: Vendor = Vendor {
     key_env: &["XAI_API_KEY"],
     formats: &[
         (&OpenAiChat, Some(BASE_URL)),
+        (&OpenAiResponses, Some(BASE_URL)),
         (&Dialected::new(OpenAiImages, XaiImages), Some(BASE_URL)),
         (&OpenAiRealtime, Some(BASE_URL)),
     ],
