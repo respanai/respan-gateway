@@ -6,7 +6,7 @@ import { json, renderApp, serve } from "@/test/render";
 import { RealtimeTab } from "./realtime";
 
 const mic = vi.hoisted(() => ({ stop: vi.fn(), onChunk: null as null | ((b64: string) => void) }));
-const player = vi.hoisted(() => ({ play: vi.fn(), stop: vi.fn(), close: vi.fn() }));
+const player = vi.hoisted(() => ({ play: vi.fn(), stop: vi.fn(), finishResponse: vi.fn(), close: vi.fn() }));
 vi.mock("@/lib/realtime-io", () => ({
   startMic: vi.fn(async (_player: unknown, onChunk: (b64: string) => void) => {
     mic.onChunk = onChunk;
@@ -30,7 +30,7 @@ vi.mock("@/lib/realtime-io", () => ({
       this.changed(false);
       return cuts;
     }
-    finishResponse = vi.fn();
+    finishResponse = player.finishResponse;
     close = player.close;
   },
 }));
@@ -77,6 +77,7 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", FakeSocket);
   player.play.mockClear();
   player.stop.mockClear();
+  player.finishResponse.mockClear();
   mic.stop.mockClear();
 });
 afterEach(() => setGatewayKey(null));
@@ -269,6 +270,7 @@ it("can interrupt buffered speech after generation ends without cancelling a fin
     ws.emit({ type: "response.output_audio.done" });
     ws.emit({ type: "response.done", response: { status: "completed" } });
   });
+  expect(player.finishResponse).toHaveBeenCalledOnce();
   const interrupt = screen.getByRole("button", { name: "Interrupt" });
   expect(interrupt).toBeEnabled();
   expect(screen.getByRole("status")).toHaveTextContent("Model is speaking");

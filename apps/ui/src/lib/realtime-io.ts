@@ -105,6 +105,7 @@ export class Player {
   private next = 0;
   private samples = new Map<string, number>();
   private finished = new Set<string>();
+  private closed = false;
   private changed: (playing: boolean) => void;
 
   constructor(changed: (playing: boolean) => void) {
@@ -112,6 +113,7 @@ export class Player {
   }
 
   play(base64: string, part: AudioPart): void {
+    if (this.closed) return;
     const pcm = base64ToPcm16(base64);
     if (pcm.length === 0) return;
     const buffer = this.context.createBuffer(1, pcm.length, REALTIME_RATE);
@@ -154,7 +156,8 @@ export class Player {
     const cuts: (AudioPart & { heardMs: number })[] = [];
     for (const [source, { part, start, end, offset }] of this.sources) {
       if (now < end && !cuts.some((cut) => cut.id === part.id && cut.index === part.index)) {
-        const heardMs = Math.round(pcmMs(offset) + Math.max(0, now - start) * 1000);
+        const played = Math.min(Math.max(0, now - start), end - start);
+        const heardMs = Math.round(pcmMs(offset) + played * 1000);
         cuts.push({ ...part, heardMs });
       }
       source.onended = null;
@@ -172,6 +175,7 @@ export class Player {
   }
 
   close(): void {
+    this.closed = true;
     this.stop();
     void this.context.close();
   }
