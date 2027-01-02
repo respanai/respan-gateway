@@ -21,7 +21,7 @@ export interface Mic {
 
 /**
  * Captures the mic, in `player`'s AudioContext, and calls `onChunk` with
- * base64 PCM16 at 24 kHz, ~40 ms apiece.
+ * base64 PCM16 at 24 kHz, ~40 ms apiece. Releases the microphone if setup fails.
  */
 export async function startMic(
   player: Player,
@@ -36,51 +36,71 @@ export async function startMic(
       autoGainControl: true,
     },
   });
-  // What the browser applied, which may not be what was asked: without echo
-  // cancellation, the speaker's audio comes back through the mic.
-  console.info("[realtime] microphone settings", stream.getAudioTracks()[0]?.getSettings());
-  const { context } = player;
-  const url = URL.createObjectURL(new Blob([MIC_WORKLET], { type: "text/javascript" }));
-  try {
-    await context.audioWorklet.addModule(url);
-  } catch (error) {
+  let tap: AudioWorkletNode | undefined;
+  let source: MediaStreamAudioSourceNode | undefined;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
     stream.getTracks().forEach((t) => t.stop());
-    throw error;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-  const tap = new AudioWorkletNode(context, "mic-tap");
-  const wanted = Math.round(context.sampleRate * CHUNK_SECONDS);
-  let pending: Float32Array[] = [];
-  let count = 0;
-  tap.port.onmessage = (e: MessageEvent<Float32Array>) => {
-    pending.push(e.data);
-    count += e.data.length;
-    if (count < wanted) return;
-    const chunk = new Float32Array(count);
-    let at = 0;
-    for (const part of pending) {
-      chunk.set(part, at);
-      at += part.length;
+    if (tap) tap.port.onmessage = null;
+    // Cleanup is best-effort: a failed disconnect must not prevent the other
+    // node from being released or replace the original setup error.
+    for (const node of [source, tap]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // The audio graph may no longer be available.
+      }
     }
-    pending = [];
-    count = 0;
-    let sum = 0;
-    for (const v of chunk) sum += v * v;
-    onLevel(Math.min(1, Math.sqrt(sum / chunk.length) * 4));
-    onChunk(encodeMic(chunk, context.sampleRate));
+    source = undefined;
+    tap = undefined;
   };
-  const source = context.createMediaStreamSource(stream);
-  source.connect(tap);
-  return {
-    stop() {
-      tap.port.onmessage = null;
-      source.disconnect();
-      tap.disconnect();
-      stream.getTracks().forEach((t) => t.stop());
-      onLevel(0);
-    },
-  };
+  try {
+    // What the browser applied, which may not be what was asked: without echo
+    // cancellation, the speaker's audio comes back through the mic.
+    console.info("[realtime] microphone settings", stream.getAudioTracks()[0]?.getSettings());
+    const { context } = player;
+    const url = URL.createObjectURL(new Blob([MIC_WORKLET], { type: "text/javascript" }));
+    try {
+      await context.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    tap = new AudioWorkletNode(context, "mic-tap");
+    const wanted = Math.round(context.sampleRate * CHUNK_SECONDS);
+    let pending: Float32Array[] = [];
+    let count = 0;
+    tap.port.onmessage = (e: MessageEvent<Float32Array>) => {
+      pending.push(e.data);
+      count += e.data.length;
+      if (count < wanted) return;
+      const chunk = new Float32Array(count);
+      let at = 0;
+      for (const part of pending) {
+        chunk.set(part, at);
+        at += part.length;
+      }
+      pending = [];
+      count = 0;
+      let sum = 0;
+      for (const v of chunk) sum += v * v;
+      onLevel(Math.min(1, Math.sqrt(sum / chunk.length) * 4));
+      onChunk(encodeMic(chunk, context.sampleRate));
+    };
+    source = context.createMediaStreamSource(stream);
+    source.connect(tap);
+    return {
+      stop() {
+        if (released) return;
+        release();
+        onLevel(0);
+      },
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 interface AudioPart {

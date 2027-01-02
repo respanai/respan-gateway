@@ -207,9 +207,9 @@ workspace's own domain, so it is a provider of its own, with that format
 and base URL, `wss://<workspace>.ap-southeast-1.maas.aliyuncs.com/api-ws/v1`:
 the key a bearer token and the service, such as `qwen-audio-3.1-live`, at
 `?model=`, its clients speaking `openai-live` or `openai-realtime`. The
-speech model that talks is `qwen-audio-3.1-realtime-flash`, tasks are
-delegated to the client unless the session says otherwise, and it hears
-and speaks as Qwen's Realtime does.
+speech model that talks is `qwen-audio-3.1-realtime-flash`, or the service's
+own for `qwen-audio-4-live`, tasks are delegated to the client unless the
+session says otherwise, and it hears and speaks as Qwen's Realtime does.
 Perplexity's Agent API speaks `openai-responses` at
 `https://api.perplexity.ai/v1`; its models are named `<vendor>/<model>`,
 such as `openai/gpt-5.6-sol`. Its `decisions` are at the same base, and

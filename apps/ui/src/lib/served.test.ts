@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
-import type { Provider, RequestRecord } from "@/lib/api";
-import { findCall, servedBy } from "./served";
+import { describe, expect, it, vi } from "vitest";
+import { api as gateway, type Provider, type RequestRecord } from "@/lib/api";
+import { findCall, locateCall, servedBy } from "./served";
 
 const record = (over: Partial<RequestRecord>): RequestRecord => ({
   id: "r_1",
@@ -52,5 +52,18 @@ describe("servedBy", () => {
 
   it("claims no translation when the providers are unknown", () => {
     expect(servedBy(record({}), undefined).translatedFrom).toBeNull();
+  });
+});
+
+describe("locateCall", () => {
+  it("stops polling once a request fails before its response head", async () => {
+    const failed = record({ status: null, error: "the client left before the response began" });
+    const spy = vi.spyOn(gateway, "requests").mockResolvedValue([failed]);
+    try {
+      expect(await locateCall(want)).toEqual(failed);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

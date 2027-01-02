@@ -77,7 +77,8 @@ version, as OpenAI's SDKs take it: `https://api.openai.com/v1`,
   or more for a list relayed as written), each at its own `index`, in any
   order; a count that differs, an index twice or one past the inputs is a
   provider fault. Vectors in the same answer must have the same number of
-  components after decoding.
+  components after decoding. Empty vectors, as a JSON array or base64,
+  are refused as provider faults.
 - An embedding vector with a non-finite component, including a JSON number
   outside the range of `f32`, is refused as an unreadable provider response
   instead of being rewritten with JSON `null` components.
@@ -450,8 +451,9 @@ models on `POST /models/{model}:batchEmbedContents`, its key in
   item's native fields, such as `title`, go in its request; the `input_type`
   is each request's `taskType` (`query` is `RETRIEVAL_QUERY`, `document`
   `RETRIEVAL_DOCUMENT`, with `classification` and `clustering`).
-- An answer must hold one vector for each request; another count is a
-  provider fault.
+- An answer must hold one non-empty numeric vector per request. Vectors
+  must have equal lengths when the requests share an output size or all
+  use the default.
 - Usage is `usageMetadata`'s `promptTokenCount`, which Gemini reports for
   some models only (not `gemini-embedding-001`); its OpenAI-compatible
   endpoint reports none. `promptTokenDetails` are the input tokens of each
@@ -486,8 +488,8 @@ only, its key a Bedrock API key as a bearer token.
 - Titan Text (`amazon.titan-embed-text-*`) and Titan Multimodal's texts
   (`amazon.titan-embed-image-v1`) embed one text per call, so a request of
   several is refused, 400; v2 and Multimodal take `dimensions`.
-- An answer must hold one vector for each text; another count is a
-  provider fault.
+- An answer must hold one non-empty numeric vector per text. All vectors
+  in a batch must have equal lengths.
 - Usage is the input tokens Bedrock counts: Titan's `inputTextTokenCount`,
   else the `x-amzn-bedrock-input-token-count` header.
 - Token ids, parts and a `dimensions` the model takes none of are refused,
@@ -556,7 +558,9 @@ its key a bearer token.
   audio as a data URI of its bytes, or its URL, with its `format` (from its
   type) and the language as both `language_hints` and `asr_options.language`
   in `parameters`, as Qwen3-ASR and the other models each read one. The answer's
-  `output.text`, or its first choice's text, is the transcript; its usage is
+  `output.text`, or its first choice's text, is the transcript
+  (`qwen-audio-4-asr` takes the audio as an `input_audio` part and answers its
+  `text` at the top of its body); its usage is
   the seconds billed and its tokens, if any. A translation, a prompt and a
   temperature are refused, 400, before the call.
 

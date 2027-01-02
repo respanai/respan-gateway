@@ -391,6 +391,9 @@ fn vector_of(v: &Value) -> Result<Vec<f32>, Fault> {
             .ok_or_else(|| unreadable(NAME, "holds a vector not in base64 of `f32`s")),
         _ => Err(unreadable(NAME, "holds an item with no vector")),
     }?;
+    if vector.is_empty() {
+        return Err(unreadable(NAME, "holds an empty vector"));
+    }
     if vector.iter().any(|number| !number.is_finite()) {
         return Err(unreadable(NAME, "holds a vector with non-finite numbers"));
     }
@@ -591,6 +594,20 @@ mod tests {
         decoder.decode(Bytes::from(answer.to_string()), &mut events)?;
         decoder.end(Ok(()), &mut events)?;
         Ok(events)
+    }
+
+    #[test]
+    fn empty_vectors_in_either_encoding_are_refused() {
+        for embedding in [json!([]), json!("")] {
+            let answer = json!({"data": [{"index": 0, "embedding": embedding}]});
+            let mut out = Vec::new();
+            let result = decode_whole(Bytes::from(answer.to_string()), Some(1), &mut out);
+            assert!(
+                result.is_err_and(|f| f.is(FaultKind::Provider)),
+                "{embedding}"
+            );
+            assert!(out.is_empty());
+        }
     }
 
     #[test]
