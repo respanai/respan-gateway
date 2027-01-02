@@ -513,7 +513,7 @@ fn a_message_streamed_without_its_parts_events_decodes_alike() {
 }
 
 #[test]
-fn an_open_text_part_can_get_its_text_from_the_finished_item() {
+fn a_message_without_text_events_recovers_text_from_the_finished_item() {
     let mut stream = text_stream();
     stream.retain(|event| {
         !matches!(
@@ -525,6 +525,19 @@ fn an_open_text_part_can_get_its_text_from_the_finished_item() {
             )
         )
     });
+    let (out, end) = decode_stream(&stream);
+    end.expect("a whole stream");
+    let mut all = Assembled::default();
+    for event in &out {
+        all.push(event).expect("events");
+    }
+    assert_eq!(all.text(), "Hello world");
+}
+
+#[test]
+fn a_streamed_text_part_is_not_duplicated_when_the_finished_item_closes_it() {
+    let mut stream = text_stream();
+    stream.retain(|event| event["type"] != "response.content_part.done");
     let (out, end) = decode_stream(&stream);
     end.expect("a whole stream");
     let mut all = Assembled::default();
