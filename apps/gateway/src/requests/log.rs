@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime};
 
 use axum::extract::Request;
 use respan_gateway_core::Extensions;
+use respan_gateway_plugin_fallback::{Attempt, Role};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
@@ -75,6 +76,9 @@ pub struct Entry {
     pub(super) recorded: AtomicBool,
     /// Set when the plugin's end hook ran.
     pub(super) ended: AtomicBool,
+    /// Each call sent as a fallback's or race's attempt, with its
+    /// provider's name, in the order sent.
+    attempts: Mutex<Vec<(Attempt, String)>>,
 }
 
 impl Entry {
@@ -82,8 +86,37 @@ impl Entry {
         self.record.lock()
     }
 
+    /// Notes a call sent as `attempt` to `provider`.
+    pub(super) fn attempt(&self, attempt: Attempt, provider: String) {
+        self.attempts.lock().push((attempt, provider));
+    }
+
+    /// Clears prior attempts when a subsequent direct call bypasses fallback/race.
+    pub(super) fn clear_attempts(&self) {
+        self.attempts.lock().clear();
+    }
+
+    /// The provider of the last attempt whose response was returned: a
+    /// race's or fallback's winner need not be the last call sent.
+    fn winner_of(attempts: &[(Attempt, String)]) -> Option<String> {
+        let (_, provider) = attempts
+            .iter()
+            .rev()
+            .find(|(a, _)| a.role() == Role::Winner)?;
+        Some(provider.clone())
+    }
+
+    fn answered_by(&self) -> Option<String> {
+        Self::winner_of(&self.attempts.lock())
+    }
+
     pub fn snapshot(&self) -> RequestRecord {
-        self.record().clone()
+        let answered_by = self.answered_by();
+        let mut record = self.record().clone();
+        if answered_by.is_some() {
+            record.provider = answered_by;
+        }
+        record
     }
 
     pub(super) fn elapsed_ms(&self) -> u64 {
@@ -240,6 +273,7 @@ impl RequestLog {
             finished: AtomicBool::new(false),
             recorded: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            attempts: Mutex::new(Vec::new()),
         });
         {
             let mut kept = self.kept();
@@ -258,8 +292,13 @@ impl RequestLog {
         if entry.finished.swap(true, Ordering::SeqCst) {
             return;
         }
+        let attempts = std::mem::take(&mut *entry.attempts.lock());
+        let answered_by = Entry::winner_of(&attempts);
         let record = {
             let mut record = entry.record();
+            if answered_by.is_some() {
+                record.provider = answered_by;
+            }
             record.duration_ms = Some(entry.elapsed_ms());
             if record.error.is_none() {
                 record.error = error;
