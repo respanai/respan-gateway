@@ -432,7 +432,7 @@ mod tests {
         ] {
             assert_eq!(kind_of(id), kind::EMBEDDING, "{id}");
         }
-        assert_ne!(kind_of("BAAI/bge-reranker-v2-m3"), kind::EMBEDDING);
+        assert_eq!(kind_of("BAAI/bge-reranker-v2-m3"), kind::CHAT);
     }
 
     #[test]
