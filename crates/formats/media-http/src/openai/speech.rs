@@ -243,10 +243,12 @@ impl Labelled {
 
     /// Keep only enough bytes to identify the formats accepted by speech.
     fn hear(&mut self, bytes: &[u8]) {
-        if self.unopened.is_none() {
+        let Some((_, _, named)) = &self.unopened else {
             return;
-        }
-        if hear_prefix(&mut self.prefix, bytes) {
+        };
+        if *named == "audio/pcm" {
+            self.open(None);
+        } else if hear_prefix(&mut self.prefix, bytes) {
             let prefix = self.prefix.clone();
             self.open(Some(&prefix));
         }
@@ -403,14 +405,55 @@ mod tests {
         read_response(&head)
     }
 
-    #[test]
-    fn raw_audio_sniffing_waits_for_a_split_wav_header() {
-        let wav = b"RIFF1234WAVEfmt ";
-        let mut prefix = BytesMut::new();
-        assert!(!hear_prefix(&mut prefix, &wav[..1]));
-        assert!(hear_prefix(&mut prefix, &wav[1..]));
-        assert_eq!(heard_type("audio/mpeg", &prefix), Some("audio/wav"));
-        assert_eq!(&prefix[..], &wav[..SNIFF_PREFIX]);
+    #[tokio::test]
+    async fn raw_speech_waits_for_a_split_header_but_relays_pcm_at_once() {
+        use futures::{SinkExt, StreamExt};
+        use respan_gateway_core::EventStream;
+        use respan_gateway_http::Body;
+
+        for (format, first, rest, mime) in [
+            ("pcm", "RI", "", "audio/pcm"),
+            ("mp3", "R", "IFF1234WAVEfmt ", "audio/wav"),
+        ] {
+            let request = http::Request::post("/audio/speech")
+                .header("content-type", "application/json")
+                .body(Body::full(
+                    json!({"input":"hi","response_format":format}).to_string(),
+                ))
+                .expect("request");
+            let (io, answer) = ClientIo::accept(request, 1024);
+            let (incoming, mut sink) = OpenAiSpeech.bind(io).expect("bind");
+            incoming.await.expect("input");
+            sink.prepare(&mut EventStream::empty()).expect("prepare");
+            let send = async {
+                for part in [first, rest].into_iter().filter(|s| !s.is_empty()) {
+                    sink.send(Ok(Output::Audio(Bytes::from_static(part.as_bytes()))))
+                        .await
+                        .expect("send");
+                }
+            };
+            let receive = async {
+                let (mut response, _completion) = answer.await.expect("response");
+                assert_eq!(response.headers()["content-type"], mime);
+                for part in [first, rest].into_iter().filter(|s| !s.is_empty()) {
+                    assert_eq!(
+                        response
+                            .body_mut()
+                            .next()
+                            .await
+                            .expect("chunk")
+                            .expect("audio"),
+                        part
+                    );
+                }
+                response
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                futures::join!(send, receive)
+            })
+            .await
+            .expect("audio before close");
+        }
     }
 
     #[test]
