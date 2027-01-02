@@ -694,8 +694,26 @@ async fn callback(
     let server = escape(server);
     loop {
         let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        // A browser's request line can span several reads. Bound both the
+        // line and the time one connection can hold up the next visit.
         let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+        let line = async {
+            let mut used = 0;
+            while used < buf.len() {
+                let n = stream.read(&mut buf[used..]).await.ok()?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(end) = buf[used..used + n].iter().position(|&b| b == b'\n') {
+                    return Some(used + end);
+                }
+                used += n;
+            }
+            None
+        };
+        let Ok(Some(n)) = tokio::time::timeout(Duration::from_secs(5), line).await else {
+            continue;
+        };
         let head = String::from_utf8_lossy(&buf[..n]);
         let target = head.split_whitespace().nth(1).unwrap_or_default();
         let Some(query) = target.strip_prefix("/callback?") else {
@@ -836,6 +854,39 @@ fn error_of(answer: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_callback_waits_for_the_whole_request_line() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let mut browser = TcpStream::connect(listener.local_addr().expect("address"))
+            .await
+            .expect("connect");
+        let login = callback(&listener, "test", "demo");
+        tokio::pin!(login);
+        browser
+            .write_all(b"GET /callback?state=test&code=fi")
+            .await
+            .expect("first part");
+        assert!(
+            timeout(Duration::from_millis(50), &mut login)
+                .await
+                .is_err()
+        );
+        browser
+            .write_all(b"nish HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("rest");
+        assert_eq!(
+            timeout(Duration::from_secs(2), login)
+                .await
+                .expect("callback")
+                .expect("code"),
+            "finish"
+        );
+    }
 
     #[test]
     fn a_challenge_names_its_resource_metadata() {
