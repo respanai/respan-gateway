@@ -44,8 +44,10 @@ export function RouteTester({ routes, kinds }: {
   const [kind, setKind] = useState(kinds.includes("chat") ? "chat" : kinds[0]);
   const [client, setClient] = useState(ANY);
   const clients = [...new Set(routes.rules.flatMap((r) => r.clients))];
-  const asked = useDeferredValue(model.trim());
-  const { data, error } = useExplain(asked, kind, client === ANY ? undefined : client);
+  const wanted = model.trim();
+  const asked = useDeferredValue(wanted);
+  const { data, error, isPending, isFetching } = useExplain(asked, kind, client === ANY ? undefined : client);
+  const checking = asked !== wanted || isPending || (isFetching && Boolean(error));
 
   return (
     <Card className="gap-4">
@@ -93,9 +95,11 @@ export function RouteTester({ routes, kinds }: {
             ))}
           </div>
         )}
-        {asked && (
+        {wanted && (
           <div aria-live="polite" className="grid gap-3">
-            {error ? (
+            {checking ? (
+              <p className="text-sm text-muted-foreground">Checking route…</p>
+            ) : error ? (
               <p role="alert" className="text-sm text-destructive">{describeError(error)}</p>
             ) : !data ? null : !data.by ? (
               <p className="flex items-center gap-2 text-sm text-warning"><Ban className="size-4" />No provider serves {kind} requests</p>

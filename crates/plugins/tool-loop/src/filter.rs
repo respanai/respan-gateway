@@ -44,6 +44,12 @@ impl ToolScope {
     pub fn offers(&self, name: &str) -> bool {
         self.0.iter().any(|p| glob(p, name))
     }
+
+    /// Whether one pattern of the scope takes in every name that starts
+    /// with `prefix`.
+    pub fn offers_all(&self, prefix: &str) -> bool {
+        self.0.iter().any(|p| p.ends_with('*') && glob(p, prefix))
+    }
 }
 
 /// Tool servers and tools turned off while the gateway runs, held in memory
@@ -138,6 +144,17 @@ mod tests {
         assert!(!ToolScope::new(Vec::new()).offers("gh__search"));
         let scope = ToolScope::new(vec!["gh__*".to_owned()]);
         assert!(scope.offers("gh__search") && !scope.offers("fs__read"));
+    }
+
+    #[test]
+    fn a_scope_offers_all_of_a_prefix_only_by_a_pattern_open_after_it() {
+        let all = |patterns: &[&str]| {
+            let names = patterns.iter().map(|s| (*s).to_owned()).collect();
+            ToolScope::new(names).offers_all("gh__")
+        };
+        assert!(all(&["*"]) && all(&["g*"]) && all(&["fs__read", "gh__*"]));
+        assert!(!all(&[]) && !all(&["gh__search"]) && !all(&["gh__s*"]));
+        assert!(!all(&["gh__*_read"]) && !all(&["fs__*"]) && !all(&["gh__"]));
     }
 
     #[test]

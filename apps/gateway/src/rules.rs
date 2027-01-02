@@ -68,7 +68,10 @@ fn rule(
                 target.target
             ));
         }
-        if to.contains(&candidate) {
+        if to
+            .iter()
+            .any(|c| c.provider == candidate.provider && c.model == candidate.model)
+        {
             return Err(format!("to: '{}' is listed twice", target.target));
         }
         if target.weight == 0 && route.pick == Pick::Weighted {
@@ -143,7 +146,7 @@ fn retired(config: &Config) -> Result<(), Fault> {
         ),
         (
             config.mcp.is_some(),
-            "mcp is now tools: `[tools.github]` is `[tools.github]`, with the same fields",
+            "mcp is now tools: `[mcp.github]` is `[tools.github]`, with the same fields",
         ),
         (
             config.prices.is_some(),
@@ -159,5 +162,22 @@ fn retired(config: &Config) -> Result<(), Fault> {
     match moved.into_iter().find(|(set, _)| *set) {
         Some((_, how)) => Err(Fault::config(how)),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retired_mcp_server_is_told_its_tools_section() {
+        let text = "[mcp.github]\nurl = \"http://a.test/mcp\"\n";
+        let config = Config::parse(text).unwrap_or_else(|e| panic!("{e}"));
+        let refused = retired(&config).expect_err("refused");
+        let said = refused.message();
+        assert!(
+            said.contains("`[mcp.github]` is `[tools.github]`"),
+            "{said}"
+        );
     }
 }

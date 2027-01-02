@@ -62,7 +62,7 @@ mod dropped {
         IgnoredAny::deserialize(d).map(|_| Native::default())
     }
 }
-pub use media::{Media, MediaSource};
+pub use media::{Detail, Media, MediaSource};
 pub use usage::{Totals, Usage};
 
 /// Provider-neutral generation settings, independent of response framing.
@@ -70,15 +70,40 @@ pub use usage::{Totals, Usage};
 #[non_exhaustive]
 pub struct GenerationOptions {
     /// The processing tier asked for, as OpenAI names it.
-    // WARN: Anthropic, Gemini and Converse have tiers under fields of their
-    // own (Anthropic's names differ too); they drop it.
+    // WARN: Gemini says `default`, `flex` and `priority` alone; Anthropic and
+    // Converse have tiers under fields of their own (Anthropic's names differ
+    // too), and drop it.
     pub service_tier: Option<String>,
+    /// The key used by OpenAI formats to group requests for prompt caching.
+    pub prompt_cache_key: Option<String>,
+    /// The maximum cache lifetime requested in OpenAI formats.
+    pub prompt_cache_retention: Option<String>,
+    /// The prompt cache policy object used by OpenAI formats.
+    pub prompt_cache_options: Option<serde_json::Map<String, Value>>,
+    /// The end-user safety identifier used by OpenAI formats.
+    pub safety_identifier: Option<String>,
     /// Maximum generated tokens.
     pub max_output_tokens: Option<u64>,
     /// Sampling temperature.
     pub temperature: Option<f64>,
     /// Nucleus sampling cutoff.
     pub top_p: Option<f64>,
+    /// Sampling from only the `top_k` likeliest tokens.
+    // WARN: Chat Completions and Responses have none, and Converse has one
+    // only for a Claude.
+    pub top_k: Option<u64>,
+    /// A seed, for samples that repeat.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini takes
+    // only one of 32 bits.
+    pub seed: Option<i64>,
+    /// A penalty on each token already in the answer.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini's
+    // models refuse one.
+    pub presence_penalty: Option<f64>,
+    /// A penalty on each token by how often it is already in the answer.
+    // WARN: Anthropic, Responses and Converse have none, and Gemini's
+    // models refuse one.
+    pub frequency_penalty: Option<f64>,
     /// How hard the model thinks before it answers.
     pub reasoning: Option<Reasoning>,
     /// Stop sequences.
@@ -149,8 +174,10 @@ pub enum Effort {
     /// Much thinking.
     High,
     /// More thinking than [`Effort::High`].
-    // WARN: Gemini has none.
     XHigh,
+    /// The most thinking the model can do.
+    // WARN: Chat Completions and Gemini write their nearest, `xhigh`.
+    Max,
 }
 
 /// A common structured-output requirement.
@@ -169,6 +196,10 @@ pub enum ResponseFormat {
         description: Option<String>,
         /// JSON Schema definition.
         schema: Value,
+        /// Whether the answer must hold to the schema exactly.
+        // WARN: only OpenAI's two formats say it; Anthropic, Gemini and
+        // Converse hold the answer to the schema, and drop it.
+        strict: Option<bool>,
     },
 }
 
@@ -303,8 +334,14 @@ pub enum Content {
     Text {
         /// The text.
         text: String,
-        /// The part's fields the kind has no place for, such as a cache
-        /// marker.
+        /// A mark that the conversation up to the end of this text is kept
+        /// in the provider's cache, for a later request to read.
+        // WARN: only Anthropic and OpenAI's two formats mark a part; Gemini
+        // and Converse drop it. A mark on a part that is no text, or on a
+        // tool, stays native.
+        #[cfg_attr(feature = "serde", serde(default))]
+        cache: Option<CacheMark>,
+        /// The part's fields the kind has no place for.
         #[cfg_attr(feature = "serde", serde(skip))]
         native: Native,
     },
@@ -391,6 +428,19 @@ impl Content {
     }
 }
 
+/// How long a provider keeps what a [`Content::Text`] marks for its cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum CacheMark {
+    /// As long as the provider does unless told: Anthropic's five minutes,
+    /// OpenAI's thirty.
+    Default,
+    /// The longer of the provider's two lifetimes: Anthropic's hour,
+    /// OpenAI's twelve.
+    Long,
+}
+
 /// A tool a request offers the model.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -425,12 +475,51 @@ impl Tool {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ProviderTool {
-    /// A search of the web. What bounds it, such as its domains, is its
-    /// format's `native`, which only that format sends.
+    /// A search of the web, bounded by its domains and where the user is.
+    /// What else bounds it is its format's `native`, which only that format
+    /// sends.
     WebSearch {
+        /// The only domains searched, if any.
+        // WARN: Chat Completions and Gemini have none.
+        allowed_domains: Vec<String>,
+        /// Domains not searched.
+        // WARN: only Anthropic has them.
+        blocked_domains: Vec<String>,
+        /// Roughly where the user is, for local results.
+        // WARN: Gemini has none.
+        user_location: Option<Location>,
         /// Its fields the kind has no place for.
         native: Native,
     },
+    /// Code the model writes and the provider runs, in a sandbox of its own.
+    /// What the sandbox is, such as a container, is its format's `native`.
+    // WARN: Chat Completions has none. What was run and what it printed
+    // come back as the provider's own blocks, which only its format sends.
+    CodeExecution {
+        /// Its fields the kind has no place for.
+        native: Native,
+    },
+    /// Fetching the pages whose URLs the conversation names.
+    // WARN: only Anthropic and Gemini have one.
+    UrlFetch {
+        /// Its fields the kind has no place for.
+        native: Native,
+    },
+}
+
+/// Roughly where someone is, each part as its vendors name it: a city, a
+/// region, an ISO 3166-1 country code and an IANA time zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Location {
+    /// The city.
+    pub city: Option<String>,
+    /// The region or state.
+    pub region: Option<String>,
+    /// The two-letter country code.
+    pub country: Option<String>,
+    /// The time zone.
+    pub timezone: Option<String>,
 }
 
 /// Whether, or which, tool the model must call.
@@ -445,12 +534,23 @@ pub enum ToolChoice {
     Required,
     /// The tool of this name.
     Tool(String),
+    /// A tool of these names alone, if the model calls one, or, `required`,
+    /// one of them.
+    // WARN: Anthropic and Converse cannot narrow the tools, and Gemini only
+    // when a call is required: they write `Auto` or `Required`.
+    Allowed {
+        /// The tools it may call.
+        names: Vec<String>,
+        /// Whether it must call one.
+        required: bool,
+    },
 }
 
 impl From<&str> for Content {
     fn from(text: &str) -> Self {
         Content::Text {
             text: text.into(),
+            cache: None,
             native: Native::default(),
         }
     }
@@ -460,6 +560,7 @@ impl From<String> for Content {
     fn from(text: String) -> Self {
         Content::Text {
             text,
+            cache: None,
             native: Native::default(),
         }
     }
@@ -747,6 +848,19 @@ impl Finish {
     pub fn native(native: Native, fallback: Option<Finish>) -> Self {
         let fallback = fallback.map(Box::new);
         Finish::Native { native, fallback }
+    }
+
+    /// The nearest non-`Native` reason following `fallback`, if any.
+    pub fn canonical(&self) -> Option<&Finish> {
+        match self {
+            Finish::Native { fallback, .. } => fallback.as_deref().and_then(Finish::canonical),
+            other => Some(other),
+        }
+    }
+
+    /// Whether this reason, or its canonical fallback, is [`Finish::Filtered`].
+    pub fn is_filtered(&self) -> bool {
+        matches!(self.canonical(), Some(Finish::Filtered))
     }
 }
 
@@ -1390,5 +1504,21 @@ mod tests {
         assert!(Output::finished(Finish::Stop).is_content());
         assert!(!Output::usage(Usage::default()).is_content());
         assert!(!Output::Native(Native::new(1)).is_content());
+    }
+
+    #[test]
+    fn finish_canonical_and_is_filtered_unwrap_native_fallbacks() {
+        assert_eq!(Finish::Stop.canonical(), Some(&Finish::Stop));
+        assert!(Finish::Filtered.is_filtered());
+        assert!(!Finish::Stop.is_filtered());
+        let nested = Finish::native(
+            Native::new("outer"),
+            Some(Finish::native(Native::new("inner"), Some(Finish::Filtered))),
+        );
+        assert_eq!(nested.canonical(), Some(&Finish::Filtered));
+        assert!(nested.is_filtered());
+        let bare = Finish::native(Native::new("unknown"), None);
+        assert_eq!(bare.canonical(), None);
+        assert!(!bare.is_filtered());
     }
 }

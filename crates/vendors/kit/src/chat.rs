@@ -95,6 +95,11 @@ const RESPONSES_ONLY: &[&str] = &["-pro", "codex", "deep-research", "computer-us
 /// unless told not to). Any other chat stays in Chat Completions, which
 /// takes what Responses cannot, such as `stop`, `seed` and `n`.
 pub fn in_responses(model: &str, tools: bool) -> bool {
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
     if RESPONSES_ONLY.iter().any(|p| model.contains(p)) {
         return true;
     }
@@ -104,12 +109,18 @@ pub fn in_responses(model: &str, tools: bool) -> bool {
     let Some(version) = model.strip_prefix("gpt-") else {
         return false;
     };
-    let version = version.split('-').next().unwrap_or_default();
-    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    match (major.parse::<u32>(), minor.parse::<u32>()) {
-        (Ok(major), Ok(minor)) => (major, minor) >= (5, 4),
-        _ => false,
-    }
+    let mut parts = version.split(['.', '-']);
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    // Ignore a date after the major, as in `gpt-5-2025-08-07`.
+    let minor = parts
+        .next()
+        .filter(|s| s.len() < 3)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    // `gpt-35-turbo` is GPT-3.5.
+    major != 35 && (major, minor) >= (5, 4)
 }
 
 #[cfg(test)]
@@ -136,16 +147,37 @@ mod tests {
         for model in [
             "gpt-5.5-pro",
             "gpt-5-codex",
+            "openai/GPT-5-CODEX",
             "o3-deep-research",
             "computer-use-preview",
         ] {
             assert!(in_responses(model, false), "{model}");
         }
-        for model in ["gpt-5.4", "gpt-5.6-terra", "gpt-6-luna"] {
+        for model in [
+            "gpt-5.4",
+            "openai/gpt-5.4",
+            "GPT-5.4",
+            "gpt-5-4",
+            "openai/models/GPT-5-4-mini",
+            "gpt-5.4-2026-03-05",
+            "gpt-5-10",
+            "gpt-5.6-terra",
+            "gpt-6-luna",
+            "gpt-10",
+        ] {
             assert!(in_responses(model, true), "{model}");
             assert!(!in_responses(model, false), "{model} without tools");
         }
-        for model in ["gpt-5.2", "gpt-5-mini", "gpt-4o", "o4-mini"] {
+        for model in [
+            "gpt-5.2",
+            "gpt-5-3",
+            "gpt-5-mini",
+            "gpt-5-2025-08-07",
+            "gpt-35-turbo",
+            "gpt-4o",
+            "o4-mini",
+            "vendor-pro/gpt-4o",
+        ] {
             assert!(!in_responses(model, true), "{model}");
         }
     }

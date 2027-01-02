@@ -18,10 +18,16 @@ export interface ChatMessage {
 
 /** What one stream event carries; any part may be absent. */
 export interface ChatDelta {
+  /** A terminal event for this API. Usage can arrive separately. */
+  done?: boolean;
+  /** Chat can end without [DONE] if both usage and a finish reason arrived. */
+  counted?: boolean;
   text?: string;
   inputTokens?: number;
   outputTokens?: number;
   finishReason?: string;
+  /** A terminal prompt-level refusal, not a generated candidate. */
+  blockedReason?: string;
 }
 
 export interface ChatApi {
@@ -63,11 +69,12 @@ const openaiChat: ChatApi = {
     stream_options: { include_usage: true },
   }),
   read(event) {
-    if (event.data === "[DONE]") return {};
+    if (event.data === "[DONE]") return { done: true };
     const chunk = parse(event);
     if (chunk.error) fail(chunk.error);
     const choice = chunk.choices?.[0];
     return {
+      counted: chunk.usage != null && typeof chunk.usage === "object" && !Array.isArray(chunk.usage),
       text: choice?.delta?.content || undefined,
       finishReason: choice?.finish_reason || undefined,
       inputTokens: chunk.usage?.prompt_tokens,
@@ -87,7 +94,9 @@ const anthropicMessages: ChatApi = {
   },
   read(event) {
     const data = parse(event);
-    switch (event.event) {
+    switch (data.type ?? event.event) {
+      case "message_stop":
+        return { done: true };
       case "error":
         return fail(data.error);
       case "message_start":
@@ -113,9 +122,12 @@ const openaiResponses: ChatApi = {
   },
   read(event) {
     const data = parse(event);
-    switch (data.type ?? event.event) {
+    const type = data.type ?? event.event;
+    switch (type) {
       case "error":
         return fail(data);
+      case "response.cancelled":
+        return fail("The provider cancelled the response");
       case "response.failed":
         return fail(data.response?.error);
       case "response.output_text.delta":
@@ -123,7 +135,9 @@ const openaiResponses: ChatApi = {
       case "response.completed":
       case "response.incomplete":
         return {
-          finishReason: data.response?.incomplete_details?.reason ?? "stop",
+          done: true,
+          finishReason: data.response?.incomplete_details?.reason ??
+            (type === "response.incomplete" ? "incomplete" : "stop"),
           inputTokens: data.response?.usage?.input_tokens,
           outputTokens: data.response?.usage?.output_tokens,
         };
@@ -152,12 +166,16 @@ const geminiGenerate: ChatApi = {
     const chunk = parse(event);
     if (chunk.error) fail(chunk.error);
     const candidate = chunk.candidates?.[0];
+    const blockedReason = candidate ? undefined : chunk.promptFeedback?.blockReason;
+    const reason = candidate ? candidate.finishReason : blockedReason;
     const text = (candidate?.content?.parts ?? [])
       .map((p: Json) => p.text ?? "")
       .join("");
     return {
       text: text || undefined,
-      finishReason: candidate?.finishReason?.toLowerCase(),
+      done: !!reason,
+      finishReason: reason?.toLowerCase(),
+      blockedReason: blockedReason || undefined,
       inputTokens: chunk.usageMetadata?.promptTokenCount,
       outputTokens: chunk.usageMetadata?.candidatesTokenCount,
     };
