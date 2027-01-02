@@ -1,9 +1,12 @@
+import { focusManager } from "@tanstack/react-query";
 import { act, screen } from "@testing-library/react";
+import { Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useLiveMode } from "@/hooks/use-live-requests";
 import { queryKeys } from "@/hooks/queries";
 import type { RequestRecord } from "@/lib/api";
 import { renderApp } from "@/test/render";
+import { RequestDetailSheet } from "@/pages/request-detail";
 import { LiveProvider } from "./live-provider";
 
 const record: RequestRecord = {
@@ -79,6 +82,7 @@ beforeEach(() => {
   vi.useFakeTimers();
 });
 afterEach(() => {
+  focusManager.setFocused(undefined);
   vi.useRealTimers();
 });
 
@@ -194,6 +198,76 @@ describe("LiveProvider", () => {
     expect(streams).toHaveLength(3);
     await advance(1);
     expect(streams).toHaveLength(4);
+  });
+
+  it("refreshes an open request detail after reconnecting, even if no new event comes", async () => {
+    const streams = events();
+    let detail: RequestRecord = { ...record, status: null, duration_ms: null };
+    const fetchEvents = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) =>
+      String(input) === `/ui/api/requests/${record.id}`
+        ? new Response(JSON.stringify(detail))
+        : fetchEvents(input, init ?? {}),
+    );
+    const { client } = renderApp(
+      <LiveProvider>
+        <Routes>
+          <Route path="/requests/:id" element={<RequestDetailSheet />} />
+        </Routes>
+      </LiveProvider>,
+      `/requests/${record.id}`,
+    );
+    await advance(0);
+    expect(client.getQueryData(queryKeys.request(record.id))).toEqual(detail);
+
+    // A background tab doesn't poll while disconnected. The completion
+    // happens in this gap, and no further request events arrive.
+    focusManager.setFocused(false);
+    streams[0].close();
+    await advance(0);
+    detail = record;
+    await advance(2000);
+    expect(streams).toHaveLength(2);
+    await advance(0);
+    expect(client.getQueryData(queryKeys.request(record.id))).toEqual(record);
+  });
+
+  it("keeps a finished detail event over a pending reconnect snapshot", async () => {
+    const streams = events();
+    const pending: RequestRecord = { ...record, status: null, duration_ms: null };
+    let reconnect = false;
+    let resolveSnapshot!: (value: Response) => void;
+    const snapshot = new Promise<Response>((resolve) => { resolveSnapshot = resolve; });
+    const fetchEvents = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) =>
+      String(input) === `/ui/api/requests/${record.id}`
+        ? reconnect ? snapshot : new Response(JSON.stringify(pending))
+        : fetchEvents(input, init ?? {}),
+    );
+    const { client } = renderApp(
+      <LiveProvider>
+        <Routes>
+          <Route path="/requests/:id" element={<RequestDetailSheet />} />
+        </Routes>
+      </LiveProvider>,
+      `/requests/${record.id}`,
+    );
+    await advance(0);
+    expect(client.getQueryData(queryKeys.request(record.id))).toEqual(pending);
+
+    focusManager.setFocused(false);
+    streams[0].close();
+    await advance(0);
+    reconnect = true;
+    await advance(2000);
+    expect(streams).toHaveLength(2);
+    streams[1].write(sent(record));
+    await advance(0);
+    expect(client.getQueryData(queryKeys.request(record.id))).toEqual(record);
+
+    resolveSnapshot(new Response(JSON.stringify(pending)));
+    await advance(0);
+    expect(client.getQueryData(queryKeys.request(record.id))).toEqual(record);
   });
 
   it("stops everything when unmounted", async () => {

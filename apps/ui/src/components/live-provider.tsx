@@ -58,8 +58,10 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         });
         if (!res.body) throw new Error("event stream has no body");
         setMode("live");
-        // Catch up on anything that happened before the stream opened.
+        // Catch up on anything that happened before the stream opened. A
+        // request detail has its own cache, so refresh it as well.
         void queryClient.invalidateQueries({ queryKey: queryKeys.requests });
+        void queryClient.invalidateQueries({ queryKey: ["request"] });
         await readSse(res.body, (event) => {
           if (event.event !== "request") return;
           try {
