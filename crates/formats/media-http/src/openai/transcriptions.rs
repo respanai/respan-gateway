@@ -409,7 +409,15 @@ fn render(events: &[Output], format: &str) -> Result<String, Fault> {
             .map(|s| (s.start, s.end, s.text.trim()))
             .collect(),
         t => {
-            let end = t.as_ref().and_then(|t| t.duration).unwrap_or(0.0);
+            // Without segments, use the duration if reported. Some
+            // providers return word timestamps but omit the duration.
+            let end = t
+                .as_ref()
+                .map(|t| {
+                    t.duration
+                        .unwrap_or_else(|| t.words.iter().map(|w| w.end).fold(0.0, f64::max))
+                })
+                .unwrap_or(0.0);
             vec![(0.0, end, text.trim())]
         }
     };
@@ -567,6 +575,87 @@ mod tests {
         );
         let rendered = [Output::Rendered("1\nkept\n".into())];
         assert_eq!(render(&rendered, "srt").ok().as_deref(), Some("1\nkept\n"));
+    }
+
+    #[tokio::test]
+    async fn word_timestamps_keep_subtitle_cues_visible_without_diarization() {
+        use crate::elevenlabs::ElevenLabsTranscriptions;
+        use respan_gateway_core::{Extensions, Gateway};
+        use respan_gateway_http::{Body, connect, handle, http_body_util::BodyExt};
+
+        // ElevenLabs defaults to word timestamps with diarization off.
+        // Such transcripts can have neither segment speaker IDs nor duration.
+        let send = |request: http::Request<Body>| async move {
+            assert_eq!(request.uri().path(), "/speech-to-text");
+            let body = BodyExt::collect(request.into_body())
+                .await
+                .expect("form")
+                .to_bytes();
+            assert!(String::from_utf8_lossy(&body).contains("scribe_v2"));
+            let reply = serde_json::json!({
+                "language_code": "en", "language_probability": 0.98, "text": "Hello world!",
+                "words": [
+                    {"text": "Hello", "type": "word", "start": 0.25, "end": 0.5},
+                    {"text": " ", "type": "spacing", "start": 0.5, "end": 0.6},
+                    {"text": "world!", "type": "word", "start": 0.6, "end": 1.25}
+                ]
+            });
+            Ok((
+                http::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::full(reply.to_string()))
+                    .expect("response"),
+                None,
+            ))
+        };
+        let connect = connect(send, 4096);
+        let gateway = Gateway::new()
+            .client::<Input, Output, ClientIo>(OpenAiTranscriptions)
+            .expect("client")
+            .provider(Provider::new(
+                "transcriptions",
+                ElevenLabsTranscriptions,
+                move |extensions: Extensions| connect(extensions),
+            ))
+            .expect("provider")
+            .target("transcriptions")
+            .expect("target");
+        for (format, expected) in [
+            ("srt", "1\n00:00:00,000 --> 00:00:01,250\nHello world!\n\n"),
+            (
+                "vtt",
+                "WEBVTT\n\n00:00:00.000 --> 00:00:01.250\nHello world!\n\n",
+            ),
+        ] {
+            let mut form = Writer::with_boundary("subtitle-test".into());
+            form.text("model", "scribe_v2");
+            form.text("response_format", format);
+            form.file("file", "hello.wav", "audio/wav", b"RIFF");
+            let request = http::Request::post("/v1/audio/transcriptions")
+                .header("content-type", form.content_type())
+                .body(Body::full(form.finish()))
+                .expect("request");
+            let (response, done) = handle(&gateway, request, 4096).await;
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let body = BodyExt::collect(response.into_body())
+                .await
+                .expect("body")
+                .to_bytes();
+            done.await.expect("complete");
+            assert_eq!(String::from_utf8_lossy(&body), expected, "{format}");
+        }
+    }
+
+    #[test]
+    fn a_reported_duration_is_preferred_to_word_timestamps() {
+        let mut transcript = Transcript::new("Hello");
+        transcript.duration = Some(2.5);
+        transcript.words.push(Word::new("Hello", 0.2, 1.0));
+        let events = [Output::Transcript(transcript)];
+        assert_eq!(
+            render(&events, "vtt").expect("WebVTT"),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.500\nHello\n\n"
+        );
     }
 
     #[test]
