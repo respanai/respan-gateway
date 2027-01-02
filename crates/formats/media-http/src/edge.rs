@@ -12,6 +12,7 @@ use respan_gateway_http::http::{
 };
 use respan_gateway_http::path::set_path;
 use respan_gateway_http::{Decoder, Encoder, ProviderIo, Sse, Whole};
+use respan_gateway_media::embedding::Embedding;
 use respan_gateway_media::video;
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -372,8 +373,9 @@ pub(crate) fn floats(vector: &[f32]) -> serde_json::Value {
 pub(crate) fn float_vector(v: &Value) -> Result<Vec<f32>, Fault> {
     let vector: Vec<f32> = v
         .as_array()
-        .into_iter()
-        .flatten()
+        .filter(|values| !values.is_empty())
+        .ok_or_else(|| Fault::upstream("an embedding vector must be a non-empty array"))?
+        .iter()
         .map(|n| n.as_f64().map(|n| n as f32))
         .collect::<Option<_>>()
         .ok_or_else(|| Fault::upstream("a vector is not numbers"))?;
@@ -381,6 +383,26 @@ pub(crate) fn float_vector(v: &Value) -> Result<Vec<f32>, Fault> {
         return Err(Fault::upstream("a vector holds non-finite numbers"));
     }
     Ok(vector)
+}
+
+/// Decodes and validates a batch of embedding vectors before any event is
+/// emitted. When `uniform` is set, every vector must share the same length.
+pub(crate) fn embedding_vectors<'a>(
+    vectors: impl IntoIterator<Item = &'a Value>,
+    uniform: bool,
+    mismatch: &str,
+) -> Result<Vec<Embedding>, Fault> {
+    let mut dimensions = None;
+    let mut staged = Vec::new();
+    for (at, value) in vectors.into_iter().enumerate() {
+        let vector = float_vector(value)?;
+        if uniform && vector.len() != *dimensions.get_or_insert(vector.len()) {
+            return Err(Fault::upstream(mismatch));
+        }
+        let at = u32::try_from(at).map_err(|_| Fault::upstream("too many vectors"))?;
+        staged.push(Embedding::new(at, vector));
+    }
+    Ok(staged)
 }
 
 /// The content of a video, chunk by chunk as it comes.
@@ -526,4 +548,44 @@ pub(crate) fn non_empty(v: &Value) -> Option<&str> {
 pub(crate) fn content_type(head: &mut ResponseHead, value: &'static str) {
     head.headers
         .insert(CONTENT_TYPE, HeaderValue::from_static(value));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use respan_gateway_core::FaultKind;
+    use serde_json::json;
+
+    #[test]
+    fn float_vector_rejects_empty_non_array_non_numeric_and_non_finite_values() {
+        for bad in [
+            json!([]),
+            json!(null),
+            json!("invalid"),
+            json!([1.0, "x"]),
+            json!([1e39]),
+        ] {
+            assert!(
+                float_vector(&bad).is_err_and(|f| f.is(FaultKind::Provider)),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            float_vector(&json!([0.5, -1.0])).expect("valid"),
+            [0.5, -1.0]
+        );
+    }
+
+    #[test]
+    fn embedding_vectors_enforce_uniform_dimensions_only_when_requested() {
+        let mixed = [json!([1.0, 2.0]), json!([3.0])];
+        assert!(
+            embedding_vectors(mixed.iter(), true, "mismatch")
+                .is_err_and(|f| f.is(FaultKind::Provider) && f.message().contains("mismatch"))
+        );
+        let decoded = embedding_vectors(mixed.iter(), false, "mismatch").expect("mixed allowed");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].index, 0);
+        assert_eq!(decoded[1].index, 1);
+    }
 }
