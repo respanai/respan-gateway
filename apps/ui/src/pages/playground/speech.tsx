@@ -53,7 +53,7 @@ export function SpeechTab() {
           }),
         });
         const audio = await res.blob();
-        const [contentType] = audio.type.split(";", 1);
+        const contentType = audio.type.split(";", 1)[0].trim().toLowerCase();
         const returnedFormat = formatsByContentType.get(contentType) ?? format;
         return { audio, voice: voice.trim(), format: returnedFormat, model: choice.model };
       }),
