@@ -1,4 +1,5 @@
 import { api as gateway, type Provider, type RequestRecord } from "@/lib/api";
+import { outcomeOf } from "@/lib/requests";
 
 /** A call to find the record of: in the client format `api`, for `model`, begun at `since`. */
 export interface Want {
@@ -48,7 +49,7 @@ export async function locateCall(want: Want): Promise<RequestRecord | undefined>
   for (let attempt = 0; attempt < 4; attempt++) {
     if (attempt > 0) await sleep(400);
     found = findCall(await gateway.requests(20), want) ?? found;
-    if (found && found.status !== null) break;
+    if (found && outcomeOf(found) !== "pending") break;
   }
   return found;
 }

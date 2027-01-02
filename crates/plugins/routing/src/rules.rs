@@ -132,8 +132,9 @@ pub enum Pick {
     /// As listed.
     #[default]
     First,
-    /// By price: input plus three times output, per million tokens; one
-    /// of unknown price last.
+    /// By price, grouped by unit: token-priced models first (input plus
+    /// three times output, per million tokens), then duration-only models
+    /// (per second), then models of unknown price.
     Cheapest,
     /// By the router's own record of each one's time to a response's head;
     /// one it has no recent record of first, so it gets one.
@@ -181,15 +182,47 @@ pub(crate) fn order<T>(
     match pick {
         Pick::First => {}
         Pick::Cheapest => {
-            let cost = |c: &T| {
+            // Token prices and duration rates have different units; group them
+            // separately and sort within each unit, matching the UI model list.
+            let key = |c: &T| {
                 let (candidate, model) = of(c);
-                catalog
+                let Some(p) = catalog
                     .get(&candidate.provider, model)
                     .and_then(|m| m.price)
-                    .map(|p| p.weight())
-                    .unwrap_or(f64::INFINITY)
+                else {
+                    return (2u8, f64::INFINITY);
+                };
+                let has_token = p.input > 0.0
+                    || p.output > 0.0
+                    || p.cached_input.is_some_and(|v| v > 0.0)
+                    || p.cache_write.is_some_and(|v| v > 0.0)
+                    || p.cache_write_long.is_some_and(|v| v > 0.0);
+                let duration = p
+                    .per_second
+                    .or(p.audio_video_per_second)
+                    .or(p.standby_per_second);
+                if !has_token && let Some(rate) = duration {
+                    (1, rate)
+                } else {
+                    let w = p.weight();
+                    let token_cost = if w > 0.0 {
+                        w
+                    } else {
+                        p.cached_input
+                            .into_iter()
+                            .chain(p.cache_write)
+                            .chain(p.cache_write_long)
+                            .find(|&v| v > 0.0)
+                            .unwrap_or(0.0)
+                    };
+                    (0, token_cost)
+                }
             };
-            candidates.sort_by(|a, b| cost(a).total_cmp(&cost(b)));
+            candidates.sort_by(|a, b| {
+                let (ga, ca) = key(a);
+                let (gb, cb) = key(b);
+                ga.cmp(&gb).then_with(|| ca.total_cmp(&cb))
+            });
         }
         Pick::Fastest => {
             let latency = |c: &T| {
@@ -314,6 +347,75 @@ mod tests {
         let stats = Stats::default();
         let got = names(Pick::Cheapest, &["dear", "unknown", "cheap"], &stats);
         assert_eq!(got, ["cheap", "dear", "unknown"]);
+    }
+
+    #[test]
+    fn cheapest_groups_token_duration_and_unknown_prices_by_unit() {
+        let stats = Stats::default();
+        let catalog = Catalog::default();
+        let model_with = |price| {
+            let mut model = Model::new("m");
+            model.price = Some(price);
+            model
+        };
+        let audio = |seconds| {
+            let mut price = Price::new(0.0, 0.0, None);
+            price.per_second = Some(seconds);
+            model_with(price)
+        };
+        catalog.set("dear_audio", [audio(0.0003)]);
+        catalog.set("cheap_audio", [audio(0.0001)]);
+        let ranked = |names: &[&str]| {
+            let candidates = names.iter().copied().map(Candidate::parse).collect();
+            order(Pick::Cheapest, candidates, |c| (c, "m"), &stats, &catalog)
+                .into_iter()
+                .map(|c| c.provider)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ranked(&["dear_audio", "unknown", "cheap_audio"]),
+            ["cheap_audio", "dear_audio", "unknown"]
+        );
+
+        catalog.set("tokens", [model_with(Price::new(0.5, 1.5, None))]);
+        catalog.set("cheap_tokens", [model_with(Price::new(0.1, 0.1, None))]);
+        let mut long_cache = Price::new(0.0, 0.0, None);
+        long_cache.cache_write_long = Some(1.0);
+        long_cache.per_second = Some(0.0001);
+        catalog.set("hybrid_long", [model_with(long_cache)]);
+        let mut av = Price::new(0.0, 0.0, None);
+        av.audio_video_per_second = Some(0.0002);
+        catalog.set("av_audio", [model_with(av)]);
+        let mut standby = Price::new(0.0, 0.0, None);
+        standby.standby_per_second = Some(0.0004);
+        catalog.set("standby_audio", [model_with(standby)]);
+        catalog.set("free_audio", [audio(0.0)]);
+
+        assert_eq!(
+            ranked(&[
+                "dear_audio",
+                "standby_audio",
+                "unknown",
+                "tokens",
+                "cheap_tokens",
+                "av_audio",
+                "cheap_audio",
+                "free_audio",
+                "hybrid_long"
+            ]),
+            [
+                "cheap_tokens",
+                "hybrid_long",
+                "tokens",
+                "free_audio",
+                "cheap_audio",
+                "av_audio",
+                "dear_audio",
+                "standby_audio",
+                "unknown"
+            ]
+        );
     }
 
     #[test]

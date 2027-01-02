@@ -53,7 +53,7 @@ const INCLUDABLE: &[&str] = &[
     "message.output_text.logprobs",
 ];
 /// What includes a reasoning item's encrypted content.
-const ENCRYPTED: &str = "reasoning.encrypted_content";
+pub(super) const ENCRYPTED: &str = "reasoning.encrypted_content";
 
 /// One request of the Conversations API.
 #[derive(Debug, Clone, PartialEq)]
