@@ -161,6 +161,20 @@ describe("VideoTab", () => {
     expect(await screen.findByText("No provider serves video yet")).toBeInTheDocument();
   });
 
+  it("shows an untyped provider 404 instead of provider setup guidance", async () => {
+    serve({
+      "GET /v1/models": models,
+      "POST /v1/videos": () =>
+        json({ error: { message: "no provider for gemini-omni-1.1-flash" } }, 404),
+    });
+    create();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Request failed · 404");
+    expect(alert).toHaveTextContent("no provider for gemini-omni-1.1-flash");
+    expect(screen.queryByText("No provider serves video yet")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "View providers" })).not.toBeInTheDocument();
+  });
+
   it("speaks Gemini Omni: an operation polled by its name, its video at the gateway", async () => {
     const name = "models/gemini-omni-1.1-flash/operations/omni_op1";
     const operation = (extra: object = {}) => () => json({ name, ...extra });
