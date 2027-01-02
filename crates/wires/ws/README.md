@@ -21,6 +21,10 @@ the vendors that speak them
 - `.with_binary_text(true)` accepts a provider's binary messages containing
   UTF-8 text, such as Gemini Live's JSON. These become text messages toward
   the client; invalid UTF-8 is a fault. Disabled by default.
+- `.with_first_frame_auth(Some(rewrite))` takes the bearer token out of the
+  upgrade's `Authorization` and hands it to `rewrite` with the first frame
+  sent, for a provider that reads its key there, such as Meta's Realtime Voice.
+  Disabled by default.
 - `CloseCode(u16)`: an extension on a `Fault` that picks the code the client is
   closed with, in place of 1011. A code no Close may carry (1004 to 1006,
   1015 to 2999, outside 1000 to 4999) is sent as 1011.
