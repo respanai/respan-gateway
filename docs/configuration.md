@@ -169,7 +169,9 @@ A route's `to` is a candidate or a list: `provider`, `provider/model`, or
 lack a capability, and `when` limits a route to certain client keys or
 kinds. A failed candidate falls back to the next (`tries`, `backoff`), and
 `hedge = "200ms"` races them instead. To see where a model would go and
-why, use `GET /ui/api/routes/explain?model=M`.
+why, use `GET /ui/api/routes/explain?model=M`. Exact route names
+reserve their model-list IDs; a provider model with the same ID is listed as
+`provider/model` unless that ID is also an exact route.
 
 When `gemini-embeddings` is served, `GET /v1beta/models` and its individual
 model endpoint describe embedding models with the `embedContent` method.

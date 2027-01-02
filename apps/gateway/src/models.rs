@@ -282,7 +282,7 @@ impl Models {
                 let kind = card.kind.as_deref().unwrap_or_else(|| kind_of(&card.id));
                 let (kind, format) = listing.kinds.iter().find(|(k, _)| *k == kind)?;
                 let mut model = serde_json::to_value(card).ok()?;
-                model["id"] = self.public_id(listing, kind, format, &card.id).into();
+                model["id"] = self.public_id(listing, kind, format, &card.id)?.into();
                 model["object"] = "model".into();
                 Some(model)
             })
@@ -290,15 +290,36 @@ impl Models {
         Ok(models)
     }
 
-    fn public_id(&self, listing: &Listing, kind: &'static str, format: &str, id: &str) -> String {
+    fn public_id(
+        &self,
+        listing: &Listing,
+        kind: &'static str,
+        format: &str,
+        id: &str,
+    ) -> Option<String> {
+        let is_route = |id: &str| {
+            self.routes
+                .rules()
+                .iter()
+                .any(|r| !r.is_glob() && r.name == id)
+        };
+        // An exact route has its own card, even when it sends the same
+        // model to this provider. Keep its id for the route.
         let route = self.routes.route(kind, format, Some(id));
         match route {
             Some(route)
-                if route.provider == listing.provider && route.model.as_deref() == Some(id) =>
+                if !is_route(id)
+                    && route.provider == listing.provider
+                    && route.model.as_deref() == Some(id) =>
             {
-                id.to_owned()
+                Some(id.to_owned())
             }
-            _ => format!("{}/{id}", listing.provider),
+            _ => {
+                let qualified = format!("{}/{id}", listing.provider);
+                // An exact route overrides even a qualified provider/model
+                // request, so there is no separate public model in that case.
+                (!is_route(&qualified)).then_some(qualified)
+            }
         }
     }
 }
@@ -629,6 +650,77 @@ mod tests {
                     .get("input_modalities")
                     .is_none()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exact_route_and_its_provider_model_have_distinct_public_ids() {
+        use axum::{Router, body::Body, routing::get};
+        use respan_gateway_http::{http::Request, http_body_util::BodyExt};
+        use tower::ServiceExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local provider listener");
+        let addr = listener.local_addr().expect("local provider address");
+        let upstream = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"object": "list", "data": [
+                    {"id": "gpt-local", "object": "model", "owned_by": "test"},
+                    {"id": "gpt-other", "object": "model", "owned_by": "test"}
+                ]}))
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, upstream)
+                .await
+                .expect("local provider");
+        });
+        for (extra_route, owner) in [
+            ("", "local"),
+            (
+                "[routes.\"local/gpt-local\"]\nto = \"local/gpt-other\"\n",
+                "routes",
+            ),
+        ] {
+            let config = crate::Config::parse(&format!(
+                r#"
+formats = ["openai-chat"]
+[providers.local]
+formats = ["openai-chat"]
+base_url = "http://{addr}/v1"
+key = "test"
+[routes.gpt-local]
+to = "local"
+{extra_route}[plugins.routing]
+listings = false
+"#
+            ))
+            .expect("gateway config");
+            let app = crate::App::new(config).expect("gateway");
+            let req = Request::builder()
+                .uri("/v1/models")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .expect("model request");
+            let response = app.router().oneshot(req).await.expect("model response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("response body")
+                .to_bytes();
+            let data: Value = serde_json::from_slice(&bytes).expect("response JSON");
+            let models = data["data"].as_array().expect("models");
+            let ids: Vec<_> = models
+                .iter()
+                .map(|m| m["id"].as_str().expect("model id"))
+                .collect();
+            assert_eq!(ids, ["gpt-local", "local/gpt-local", "gpt-other"], "{data}");
+            assert_eq!(models[0]["owned_by"], "routes");
+            assert_eq!(models[1]["owned_by"], owner);
         }
     }
 
