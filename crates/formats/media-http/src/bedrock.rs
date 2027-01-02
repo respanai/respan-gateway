@@ -18,10 +18,10 @@ use respan_gateway_http::http::header::{CONTENT_TYPE, HeaderValue};
 use respan_gateway_http::http::{self, request::Parts as RequestHead};
 use respan_gateway_http::path::{escape, set_path};
 use respan_gateway_http::{Connect, Decoder, Encoder, ProviderIo, Upstream, Whole};
-use respan_gateway_media::embedding::{Embedding, Input, InputType, Item, Output, Start};
+use respan_gateway_media::embedding::{Input, InputType, Item, Output, Start};
 use serde_json::{Value, json};
 
-use crate::edge::{bind_provider, float_vector, sends};
+use crate::edge::{bind_provider, embedding_vectors, sends};
 use std::sync::{Arc, OnceLock};
 
 const NAME: &str = "bedrock-embeddings";
@@ -223,17 +223,13 @@ fn read_response(
             let what = format!("Bedrock's answer holds {held} vectors for {asked} texts");
             return Err(Fault::upstream(what));
         }
+        let staged = embedding_vectors(
+            vectors,
+            true,
+            "Bedrock returned vectors of different dimensions",
+        )?;
         out.push(Output::Start(Start::new(model.clone())));
-        let mut dimensions = None;
-        for (at, vector) in vectors.into_iter().enumerate() {
-            let vector = float_vector(vector)?;
-            if vector.len() != *dimensions.get_or_insert(vector.len()) {
-                return Err(Fault::upstream(
-                    "Bedrock returned vectors of different dimensions",
-                ));
-            }
-            out.push(Output::Embedding(Embedding::new(at as u32, vector)));
-        }
+        out.extend(staged.into_iter().map(Output::Embedding));
         let counted = v["inputTextTokenCount"].as_u64().or(tokens);
         out.extend(counted.map(|n| Output::Usage(Usage::new(n, 0))));
         Ok(())
@@ -244,6 +240,7 @@ fn read_response(
 mod tests {
     use super::*;
     use respan_gateway_core::{FaultKind, Native};
+    use respan_gateway_media::embedding::Embedding;
 
     fn call(
         model: &str,
@@ -350,6 +347,7 @@ mod tests {
             .expect_err("empty vector");
         assert!(fault.is(FaultKind::Provider));
         assert!(fault.message().contains("non-empty array"));
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -361,6 +359,7 @@ mod tests {
             .decode(answer.to_string().into(), &mut out)
             .and_then(|()| decoder.end(Ok(()), &mut out));
         assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{out:?}");
+        assert!(out.is_empty());
     }
 
     #[test]

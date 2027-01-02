@@ -3,7 +3,7 @@
 //! [`embedding`](respan_gateway_media::embedding) kind, [`GeminiEmbeddings`].
 
 use super::{field, is_segment, refusal};
-use crate::edge::{bind_provider, float_vector, floats, sends};
+use crate::edge::{bind_provider, embedding_vectors, floats, sends};
 use respan_gateway_conversation::{Media, MediaSource, Usage};
 use respan_gateway_conversation_http::fields::{base64_bytes, invalid, merge_missing};
 use respan_gateway_conversation_http::gemini::{media_part, method_of};
@@ -16,7 +16,7 @@ use respan_gateway_http::http::{
 use respan_gateway_http::{All, ClientIo, Decoder, Encoder, ProviderIo, Whole, native::Json};
 use respan_gateway_http::{Connect, KeyIn, Upstream};
 use respan_gateway_media::embedding::{
-    Embedding, Input, InputType, Item, Modality, Output, Part, Parts, Start,
+    Input, InputType, Item, Modality, Output, Part, Parts, Start,
 };
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, OnceLock};
@@ -238,18 +238,13 @@ fn read_response(
             let what = format!("Gemini's answer holds {held} vectors for {asked} inputs");
             return Err(Fault::upstream(what));
         }
+        let staged = embedding_vectors(
+            embeddings.iter().map(|e| &e["values"]),
+            uniform,
+            "Gemini returned vectors of different dimensions",
+        )?;
         out.push(Output::Start(Start::new(model.clone())));
-        let mut dimensions = None;
-        for (at, embedding) in embeddings.iter().enumerate() {
-            let vector = float_vector(&embedding["values"])?;
-            if uniform && vector.len() != *dimensions.get_or_insert(vector.len()) {
-                return Err(Fault::upstream(
-                    "Gemini returned vectors of different dimensions",
-                ));
-            }
-            let at = u32::try_from(at).map_err(|_| Fault::upstream("too many vectors"))?;
-            out.push(Output::Embedding(Embedding::new(at, vector)));
-        }
+        out.extend(staged.into_iter().map(Output::Embedding));
         let counted = v["usageMetadata"]["promptTokenCount"].as_u64();
         out.extend(counted.map(|n| Output::Usage(Usage::new(n, 0))));
         let details = v["usageMetadata"]["promptTokenDetails"].as_array();
@@ -486,6 +481,7 @@ fn response_of(events: &[Output], batch: bool) -> Value {
 mod tests {
     use super::*;
     use respan_gateway_core::FaultKind;
+    use respan_gateway_media::embedding::Embedding;
 
     fn call(items: Vec<Item>, f: impl FnOnce(&mut Input)) -> Result<(String, Value), Fault> {
         let mut input = Input::new(items);
@@ -551,6 +547,7 @@ mod tests {
             .decode(answer.to_string().into(), &mut out)
             .and_then(|()| decoder.end(Ok(()), &mut out));
         assert!(result.is_err_and(|f| f.is(FaultKind::Provider)), "{out:?}");
+        assert!(out.is_empty());
     }
 
     #[test]
